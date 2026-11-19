@@ -18,6 +18,7 @@ from dipy.workflows.denoise import (
     MPPCAFlow,
     NLMeansFlow,
     Patch2SelfFlow,
+    choose_denoising_method,
     estimate_dwi_snr,
     select_denoising_method,
 )
@@ -215,6 +216,26 @@ def test_select_denoising_method():
     npt.assert_equal(method, "patch2self")
     method, _ = select_denoising_method(n_volumes=65, n_dwi=64, snr=3.0, min_snr=2.0)
     npt.assert_equal(method, "patch2self")
+
+
+@set_random_number_generator()
+def test_choose_denoising_method(rng=None):
+    data = rng.normal(100, 1, size=(10, 10, 10, 40)).astype(np.float32)
+    bvals = np.r_[0, np.full(39, 1000.0)]
+    npt.assert_equal(choose_denoising_method(data=data, bvals=bvals)[0], "patch2self")
+    method, reason = choose_denoising_method(data=data, bvals=None)
+    npt.assert_equal(method, "mppca")
+    npt.assert_equal(reason, "no b-values file for 'patch2self'")
+    npt.assert_equal(
+        choose_denoising_method(data=data, bvals=bvals, min_directions=50)[0],
+        "mppca",
+    )
+    npt.assert_equal(
+        choose_denoising_method(data=data[..., 0], bvals=None)[0], "nlmeans"
+    )
+    method, reason = choose_denoising_method(data=data, bvals=bvals, method="NLMeans")
+    npt.assert_equal(method, "nlmeans")
+    npt.assert_equal(reason, "requested in the configuration")
 
 
 @set_random_number_generator()
