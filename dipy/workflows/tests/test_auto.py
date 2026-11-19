@@ -189,6 +189,7 @@ def test_auto_config_file_left_untouched_by_conflicts():
         AutoFlow().run(
             [config_file, paths["dwi"], paths["bvals"], paths["bvecs"]],
             out_dir=out_dir,
+            continue_on_error=True,
         )
 
         npt.assert_equal(Path(config_file).read_text(encoding="utf-8"), text)
@@ -559,7 +560,7 @@ def test_auto_bids_keeps_outputs_named_like_their_derivative():
             encoding="utf-8",
         )
 
-        AutoFlow().run([config_file, root, deriv], bids=True)
+        AutoFlow().run([config_file, root, deriv], bids=True, continue_on_error=True)
 
         run = _summary(deriv)["runs"][0]
         npt.assert_equal(run["status"], "completed")
@@ -701,7 +702,10 @@ def test_auto_bids_smoke():
         deriv = os.path.join(tmp, "deriv")
 
         AutoFlow().run(
-            [root, deriv, "participant"], bids=True, pipeline_type="dti_only"
+            [root, deriv, "participant"],
+            bids=True,
+            pipeline_type="dti_only",
+            continue_on_error=True,
         )
 
         summary = _summary(deriv)

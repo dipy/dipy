@@ -10,6 +10,8 @@ import base64
 import contextlib
 import functools
 import glob
+import importlib
+import inspect
 import io
 import math
 import os
@@ -23,8 +25,14 @@ import trx.trx_file_memmap as tmm
 
 from dipy.align.bundlemin import distance_matrix_mdf
 from dipy.core.geometry import decompose_matrix
-from dipy.core.gradients import gradient_table
+from dipy.core.gradients import (
+    get_bval_indices,
+    gradient_table,
+    unique_bvals_tolerance,
+)
+from dipy.io.bids import _read_json, read_sidecar, split_extension
 from dipy.io.gradients import read_bvals_bvecs
+from dipy.io.image import load_nifti
 from dipy.io.streamline import load_tractogram
 from dipy.reconst.dti import tensor_prediction
 from dipy.segment.threshold import otsu
@@ -32,6 +40,9 @@ from dipy.tracking.streamline import set_number_of_points
 from dipy.tracking.utils import length
 from dipy.utils.logging import logger
 from dipy.utils.optpkg import optional_package
+from dipy.workflows.cli import cli_flows
+from dipy.workflows.denoise import choose_denoising_method
+from dipy.workflows.qc_rules import check_rules
 
 mpl_figure, has_mpl, _ = optional_package("matplotlib.figure")
 mpl_collections, _, _ = optional_package("matplotlib.collections")
@@ -57,7 +68,62 @@ QC_THRESHOLDS = {
     "short_streamline_fraction": 0.30,
     "slr_scale": (0.7, 1.3),
     "min_bundle_streamlines": 10,
+    "motion_rotation_deg": 2.0,
+    "motion_mean_fd_mm": 0.5,
+    "motion_volume_fd_mm": 0.5,
+    "volume_outlier_fraction": 0.03,
+    "volume_outlier_ratio": 3.0,
+    "motion_large_fd_mm": 2.0,
+    "long_streamline_mm": 50.0,
+    "white_matter_fa": 0.4,
 }
+
+# Radius, in mm, of the sphere on which rotations are turned into
+# displacements for the framewise displacement of Power et al. (2012).
+HEAD_RADIUS_MM = 50.0
+
+DENOISING_LABELS = {
+    "patch2self": "Patch2Self",
+    "mppca": "MP-PCA",
+    "lpca": "Local PCA",
+    "nlmeans": "Non-local means",
+}
+
+TRACKING_LABELS = {
+    "eudx": "EuDX (deterministic, on the fitted peaks)",
+    "deterministic": "Deterministic (maximum of the ODF)",
+    "det": "Deterministic (maximum of the ODF)",
+    "probabilistic": "Probabilistic (ODF sampling)",
+    "prob": "Probabilistic (ODF sampling)",
+    "closestpeaks": "Closest peaks",
+    "cp": "Closest peaks",
+    "ptt": "Parallel Transport Tractography",
+}
+
+# Sidecar key, label, unit and scale factor of the acquisition parameters
+# shown by the data information stage. BIDS stores times in seconds.
+ACQUISITION_FIELDS = (
+    ("Manufacturer", "Manufacturer", "", 1),
+    ("ManufacturersModelName", "Scanner model", "", 1),
+    ("MagneticFieldStrength", "Field strength", "T", 1),
+    ("SeriesDescription", "Series description", "", 1),
+    ("MRAcquisitionType", "Acquisition type", "", 1),
+    ("EchoTime", "Echo time (TE)", "ms", 1000),
+    ("RepetitionTime", "Repetition time (TR)", "s", 1),
+    ("FlipAngle", "Flip angle", "deg", 1),
+    ("PhaseEncodingDirection", "Phase encoding direction", "", 1),
+    ("TotalReadoutTime", "Total readout time", "ms", 1000),
+    ("EffectiveEchoSpacing", "Effective echo spacing", "ms", 1000),
+    ("ParallelReductionFactorInPlane", "In-plane acceleration", "", 1),
+    ("MultibandAccelerationFactor", "Multiband factor", "", 1),
+    ("SliceThickness", "Slice thickness", "mm", 1),
+    ("AcquisitionDuration", "Acquisition duration", "s", 1),
+)
+
+# Colors of the static and moved tractograms of the registration figure:
+# both bright on the black background and far apart in hue.
+ATLAS_COLOR = "#FFD400"
+MOVED_COLOR = "#FF2BD6"
 
 # Upper bounds are a little above free-water diffusivity at body temperature
 # (3.0e-3 mm2/s), so that partial-volume CSF does not warn on every subject.
@@ -210,7 +276,9 @@ def _plain(*, value):
     return value
 
 
-def _metric(*, name, value, unit="", ok=None, rule="", fail=False):
+def _metric(
+    *, name, value, unit="", ok=None, rule="", fail=False, help="", measures=None
+):
     """Build one metric record.
 
     Parameters
@@ -227,6 +295,12 @@ def _metric(*, name, value, unit="", ok=None, rule="", fail=False):
         Human-readable threshold.
     fail : bool, optional
         If True, a failed check is a FAIL instead of a WARN.
+    help : str, optional
+        One-line plain-language explanation shown under the metric name.
+    measures : dict, optional
+        Raw values checked by the hard QC rules, ``measure -> value``; see
+        ``dipy.workflows.qc_rules``. ``None`` values, measures the QC could
+        not compute, are dropped.
 
     Returns
     -------
@@ -239,13 +313,25 @@ def _metric(*, name, value, unit="", ok=None, rule="", fail=False):
         status = "PASS"
     else:
         status = "FAIL" if fail else "WARN"
-    return {
+    record = {
         "name": name,
         "value": _plain(value=value),
         "unit": unit,
         "status": status,
         "rule": rule,
     }
+    if help:
+        record["help"] = help
+    measures = {
+        key: _plain(value=v)
+        if not isinstance(v, (list, tuple, np.ndarray))
+        else [_plain(value=x) for x in np.ravel(v).tolist()]
+        for key, v in (measures or {}).items()
+    }
+    measures = {key: v for key, v in measures.items() if v is not None}
+    if measures:
+        record["measures"] = measures
+    return record
 
 
 def _fmt(*, values, precision=3):
@@ -261,6 +347,7 @@ def _map_metrics(*, name, values, bounds):
         _metric(
             name=f"{name} median [p1, p99]",
             value=f"{median:.4g} [{p1:.4g}, {p99:.4g}]",
+            measures={f"{name.lower()}_median": median},
         ),
         _metric(
             name=f"{name} voxels outside [{lo:g}, {hi:g}]",
@@ -268,11 +355,12 @@ def _map_metrics(*, name, values, bounds):
             unit="%",
             ok=outside <= limit,
             rule=f"≤ {100 * limit:g} %",
+            measures={f"{name.lower()}_outside": outside},
         ),
     ]
 
 
-def qc_result(*, metrics=(), figures=(), error=None, status=None):
+def qc_result(*, metrics=(), figures=(), error=None, status=None, summary=""):
     """Assemble a stage QC result.
 
     Parameters
@@ -286,11 +374,13 @@ def qc_result(*, metrics=(), figures=(), error=None, status=None):
         Error message or traceback shown on the stage page.
     status : str, optional
         Overall status. The worst metric status when ``None``.
+    summary : str, optional
+        Plain-language findings shown above the metrics table.
 
     Returns
     -------
     dict
-        ``{"status", "metrics", "figures", "error"}``.
+        ``{"status", "metrics", "figures", "error", "summary"}``.
     """
     metrics = list(metrics)
     if status is None:
@@ -302,6 +392,7 @@ def qc_result(*, metrics=(), figures=(), error=None, status=None):
         "metrics": metrics,
         "figures": [f for f in figures if f],
         "error": error,
+        "summary": summary,
     }
 
 
@@ -556,11 +647,15 @@ def _encode(*, title, fig, note=None):
 def _window(*, volume):
     """Display range and colormap; signed volumes get a diverging map.
 
-    A volume counts as signed only when a real share of it is negative: an
-    interpolated or denoised image undershoots on a few voxels, and those
-    must not turn it into a difference map.
+    A volume counts as signed only when a real share of it is negative, with
+    magnitudes comparable to the positive side: an interpolated or denoised
+    image undershoots a little on many background voxels, and those must not
+    turn it into a difference map.
     """
-    if np.mean(volume < 0) > 0.05:
+    negative = volume[volume < 0]
+    if negative.size > 0.05 * volume.size and np.percentile(
+        -negative, 99
+    ) > 0.1 * np.percentile(np.abs(volume), 99):
         vmax = float(np.percentile(np.abs(volume), 99)) or 1.0
         return -vmax, vmax, "RdBu_r"
     nonzero = volume[volume > 0]
@@ -572,6 +667,42 @@ def _window(*, volume):
     return float(vmin), float(vmax), "gray"
 
 
+def _axial_cuts(*, reference, n_cuts):
+    """Relative heights of axial cuts spread over the foreground of a volume."""
+    z = np.flatnonzero(foreground_mask(volume=reference).any(axis=(0, 1)))
+    lo, hi = (z[0], z[-1]) if z.size else (0, reference.shape[2] - 1)
+    return np.linspace(lo, hi, n_cuts + 2)[1:-1] / max(reference.shape[2] - 1, 1)
+
+
+def _unit_window(*, volume):
+    """``volume`` scaled to [0, 1] by its display window."""
+    vmin, vmax, _ = _window(volume=volume)
+    return np.clip((volume - vmin) / ((vmax - vmin) or 1.0), 0, 1)
+
+
+@_optional_figure
+def _fusion_mosaic(*, title, static, moving, n_cuts=7, note=None):
+    """Axial cuts of two co-registered volumes fused in green and magenta.
+
+    The static volume goes to the green channel and the moving one to red
+    and blue, so that matching structures come out gray or white and a
+    misalignment shows as green or magenta fringes. The pair stays readable
+    for the common forms of color blindness.
+    """
+    static = _unit_window(volume=np.nan_to_num(static))
+    moving = _unit_window(volume=np.nan_to_num(moving))
+    fractions = _axial_cuts(reference=static, n_cuts=n_cuts)
+    fig = mpl_figure.Figure(figsize=(1.8 * n_cuts, 2.0), facecolor="black")
+    axes = fig.subplots(1, n_cuts, squeeze=False)[0]
+    for ax, frac in zip(axes, fractions):
+        k = round(frac * (static.shape[2] - 1))
+        rgb = np.stack([moving[..., k], static[..., k], moving[..., k]], axis=-1)
+        ax.imshow(np.transpose(rgb, (1, 0, 2)), origin="lower", interpolation="nearest")
+        ax.set_axis_off()
+    fig.subplots_adjust(left=0, right=1, bottom=0, top=1, wspace=0.02)
+    return _encode(title=title, fig=fig, note=note)
+
+
 @_optional_figure
 def _mosaic(*, title, volumes, labels, overlay=None, n_cuts=7):
     """Axial cuts of several 3D volumes, one row per volume.
@@ -581,10 +712,7 @@ def _mosaic(*, title, volumes, labels, overlay=None, n_cuts=7):
     stay comparable.
     """
     volumes = [np.nan_to_num(v) for v in volumes]
-    ref = volumes[0]
-    z = np.flatnonzero(foreground_mask(volume=ref).any(axis=(0, 1)))
-    lo, hi = (z[0], z[-1]) if z.size else (0, ref.shape[2] - 1)
-    fractions = np.linspace(lo, hi, n_cuts + 2)[1:-1] / max(ref.shape[2] - 1, 1)
+    fractions = _axial_cuts(reference=volumes[0], n_cuts=n_cuts)
 
     fig = mpl_figure.Figure(
         figsize=(1.8 * n_cuts, 1.9 * len(volumes)), facecolor="black"
@@ -647,55 +775,177 @@ def _spectrum_figure(*, title, curves):
 
 
 @_optional_figure
-def _streamlines_figure(*, title, groups, max_streamlines=3000):
+def _streamlines_figure(
+    *, title, groups, max_streamlines=3000, colors=None, balanced=False
+):
     """Axial, coronal and sagittal projections of streamline groups.
 
     A single group is colored by streamline direction, several groups get
     one color each. At most about ``max_streamlines`` are drawn, shared
-    between groups in proportion to their size, and the figure carries a
-    note when that is a subsample.
+    between groups in proportion to their size, or equally with
+    ``balanced``, and the figure carries a note when that is a subsample.
+    Groups are drawn in turn a slice at a time, so that none of them hides
+    the others.
+
+    Parameters
+    ----------
+    title : str
+        Figure title.
+    groups : list of (str, sequence of ndarray)
+        Label and streamlines of each group.
+    max_streamlines : int, optional
+        Approximate number of streamlines drawn over all groups.
+    colors : sequence of str, optional
+        One color per group. Matplotlib's cycle when ``None``.
+    balanced : bool, optional
+        Draw as many streamlines of every group, so that a small group stays
+        visible next to a large one.
+
+    Returns
+    -------
+    dict or None
+        Figure record.
     """
     total = sum(len(s) for _, s in groups)
     rng = np.random.default_rng(0)
     fig = mpl_figure.Figure(figsize=(12, 4), facecolor="black")
     axes = fig.subplots(1, 3)
-    n_shown = 0
+    n_shown, layers = 0, []
     for i, (label, streamlines) in enumerate(groups):
-        n_keep = max(1, int(max_streamlines * len(streamlines) / total))
+        if balanced:
+            n_keep = max(1, max_streamlines // len(groups))
+        else:
+            n_keep = max(1, int(max_streamlines * len(streamlines) / total))
         keep = rng.choice(len(streamlines), min(n_keep, len(streamlines)), False)
         subset = [streamlines[k] for k in keep]
         n_shown += len(subset)
         if len(groups) == 1:
-            colors = [
+            color = [
                 np.abs(s[-1] - s[0]) / (np.linalg.norm(s[-1] - s[0]) or 1)
                 for s in subset
             ]
+        elif colors is not None:
+            color = colors[i]
         else:
-            colors = f"C{i % 10}"
-        for ax, dims in zip(axes, ([0, 1], [0, 2], [1, 2])):
-            ax.add_collection(
-                mpl_collections.LineCollection(
-                    [s[:, dims] for s in subset],
-                    colors=colors,
-                    linewidths=0.3,
-                    alpha=0.7,
-                    label=label,
+            color = f"C{i % 10}"
+        layers.append((label, subset, color))
+
+    n_slices = 4 if len(groups) > 1 else 1
+    for part in range(n_slices):
+        for label, subset, color in layers:
+            chunk = subset[part::n_slices]
+            if isinstance(color, list):
+                color = color[part::n_slices]
+            for ax, dims in zip(axes, ([0, 1], [0, 2], [1, 2])):
+                ax.add_collection(
+                    mpl_collections.LineCollection(
+                        [s[:, dims] for s in chunk],
+                        colors=color,
+                        linewidths=0.3,
+                        alpha=0.6 if len(groups) > 1 else 0.7,
+                        label=label if part == 0 else None,
+                    )
                 )
-            )
     for ax in axes:
         ax.autoscale()
         ax.set_aspect("equal")
         ax.set_axis_off()
     if 1 < len(groups) <= 15:
-        axes[-1].legend(fontsize=6, loc="upper right", framealpha=0.3)
+        legend = axes[-1].legend(
+            fontsize=7, loc="upper right", framealpha=0.3, labelcolor="white"
+        )
+        handles = getattr(legend, "legend_handles", None) or legend.legendHandles
+        for handle in handles:
+            handle.set_linewidth(3)
+            handle.set_alpha(1)
     fig.tight_layout()
-    note = (
-        f"Random sample of {n_shown:,} out of {total:,} streamlines, for display "
-        "only. The saved tractogram holds all of them."
-        if n_shown < total
-        else None
-    )
+    note = None
+    if n_shown < total:
+        share = "the same number from each group" if balanced else "in proportion"
+        note = (
+            f"Random sample of {n_shown:,} out of {total:,} streamlines ({share}), "
+            "for display only. The saved tractograms hold all of them."
+        )
     return _encode(title=title, fig=fig, note=note)
+
+
+@_optional_figure
+def _volume_bars(*, title, values, flagged, ylabel, threshold=None, note=None):
+    """Bar chart of one value per volume, flagged volumes highlighted."""
+    fig = mpl_figure.Figure(figsize=(max(5, 0.25 * len(values)), 2.8))
+    ax = fig.subplots()
+    index = np.arange(len(values))
+    colors = np.where(flagged, "#D62728", "#7F8C9B")
+    ax.bar(index, values, color=colors)
+    if threshold is not None:
+        ax.axhline(threshold, color="#D62728", linestyle="--", linewidth=1)
+    ax.set_xlabel("volume index")
+    ax.set_ylabel(ylabel)
+    ax.set_xticks(index[:: max(1, len(index) // 30)])
+    ax.tick_params(labelsize=7)
+    fig.tight_layout()
+    return _encode(title=title, fig=fig, note=note)
+
+
+@_optional_figure
+def _motion_figure(*, title, translations, rotations, displacement, threshold):
+    """Translations, rotations and framewise displacement along the volumes."""
+    fig = mpl_figure.Figure(figsize=(9, 6.4))
+    axes = fig.subplots(3, 1, sharex=True)
+    index = np.arange(len(translations))
+    for k, axis in enumerate("xyz"):
+        axes[0].plot(index, translations[:, k], marker=".", label=axis)
+        axes[1].plot(index, rotations[:, k], marker=".", label=axis)
+    axes[0].set_ylabel("translation (mm)")
+    axes[1].set_ylabel("rotation (deg)")
+    axes[2].bar(
+        index,
+        displacement,
+        color=np.where(displacement > threshold, "#D62728", "#7F8C9B"),
+    )
+    axes[2].axhline(threshold, color="#D62728", linestyle="--", linewidth=1)
+    axes[2].set_ylabel("framewise\ndisplacement (mm)")
+    axes[2].set_xlabel("volume index")
+    for ax in axes[:2]:
+        ax.axhline(0, color="#999999", linewidth=0.5)
+        ax.legend(fontsize=7, loc="upper right", ncols=3)
+    for ax in axes:
+        ax.tick_params(labelsize=7)
+    fig.tight_layout()
+    return _encode(title=title, fig=fig)
+
+
+@_optional_figure
+def _gradient_figure(*, title, bvals, bvecs, shells, tol):
+    """b-value of every volume and directions of the gradient scheme."""
+    fig = mpl_figure.Figure(figsize=(10, 3.6))
+    ax = fig.add_subplot(1, 2, 1)
+    ax.stem(np.arange(len(bvals)), bvals, basefmt=" ")
+    ax.set_xlabel("volume index")
+    ax.set_ylabel("b-value (s/mm²)")
+    ax.tick_params(labelsize=7)
+    ax3d = fig.add_subplot(1, 2, 2, projection="3d")
+    for i, shell in enumerate(shells):
+        idx = get_bval_indices(bvals, shell, tol=tol)
+        vecs = bvecs[idx]
+        vecs = vecs[np.linalg.norm(vecs, axis=1) > 0]
+        if not len(vecs):
+            continue
+        both = np.vstack([vecs, -vecs])
+        ax3d.scatter(*both.T, s=8, color=f"C{i % 10}", label=f"b={shell:g}")
+    ax3d.set_box_aspect((1, 1, 1))
+    ax3d.set_xlim(-1, 1)
+    ax3d.set_ylim(-1, 1)
+    ax3d.set_zlim(-1, 1)
+    ax3d.tick_params(labelsize=6)
+    ax3d.legend(fontsize=7, loc="upper left")
+    fig.tight_layout()
+    return _encode(
+        title=title,
+        fig=fig,
+        note="Each direction is drawn with its antipode: the scheme should cover "
+        "the sphere evenly.",
+    )
 
 
 @_optional_figure
@@ -718,8 +968,39 @@ def _profiles_figure(*, title, profiles, n_cols=4):
 
 
 # =============================================================================
-# Stage QC functions: (*, outputs, inputs, io_config) -> (metrics, figures)
+# Stage QC functions:
+# (*, outputs, inputs, io_config) -> (metrics, figures[, summary])
 # =============================================================================
+
+
+def _nonfinite_metric(*, path):
+    """Count of NaN and infinite voxels of an image, read one volume at a time.
+
+    Parameters
+    ----------
+    path : str
+        NIfTI image.
+
+    Returns
+    -------
+    dict
+        Metric record, a FAIL when any voxel is not finite.
+    """
+    img = nib.load(_first_path(value=path))
+    count = 0
+    if np.issubdtype(img.get_data_dtype(), np.floating):
+        volumes = img.shape[3] if img.ndim == 4 else 1
+        for i in range(volumes):
+            data = img.dataobj[..., i] if img.ndim == 4 else img.dataobj
+            count += int(np.count_nonzero(~np.isfinite(np.asanyarray(data))))
+    return _metric(
+        name="Non-finite voxels (NaN or infinite)",
+        value=count,
+        ok=count == 0,
+        rule="= 0",
+        fail=True,
+        measures={"nonfinite_voxels": count},
+    )
 
 
 def _before_after(*, before_path, after_path, inputs, io_config, ssim_min):
@@ -735,7 +1016,9 @@ def _before_after(*, before_path, after_path, inputs, io_config, ssim_min):
             value=ssim,
             ok=ssim >= ssim_min,
             rule=f"≥ {ssim_min}",
-        )
+            measures={"ssim": ssim},
+        ),
+        _nonfinite_metric(path=after_path),
     ]
     figure = _mosaic(
         title="Mean b0: before, after, difference (before − after)",
@@ -745,8 +1028,29 @@ def _before_after(*, before_path, after_path, inputs, io_config, ssim_min):
     return before, after, mask, metrics, [figure]
 
 
-def qc_denoise(*, outputs, inputs, io_config):
-    """SNR gain, SSIM and residual of denoising.
+def _denoising_method(*, inputs):
+    """Method ``dipy_denoise`` applied, recomputed from the stage inputs.
+
+    Only the stage's own b-values are used, as ``dipy_denoise`` does, so
+    that the choice matches the one of the run.
+    """
+    data, _ = load_nifti(_first_path(value=inputs["input_files"]))
+    bval_path = _first_path(value=inputs.get("bvalues_files") or "")
+    bvals = read_bvals_bvecs(bval_path, None)[0] if bval_path else None
+    if bvals is not None and data.ndim == 4 and len(bvals) != data.shape[-1]:
+        bvals = None
+    options = {
+        k: inputs[k]
+        for k in ("min_volumes", "min_directions", "min_snr", "b0_threshold")
+        if k in inputs
+    }
+    return choose_denoising_method(
+        data=data, bvals=bvals, method=str(inputs.get("method", "auto")), **options
+    )
+
+
+def qc_denoise(*, outputs, inputs, io_config, method=None):
+    """Algorithm, SNR gain, SSIM and residual of denoising.
 
     The SNR comparison is skipped (INFO) when either SNR is not finite, as
     happens on synthetic data with a constant background.
@@ -757,9 +1061,13 @@ def qc_denoise(*, outputs, inputs, io_config):
         Stage outputs, ``out_<param> -> path``; reads ``out_denoised``.
     inputs : dict
         Resolved stage parameters; reads ``input_files`` and, when present,
-        ``bvalues_files`` and ``b0_threshold``.
+        ``bvalues_files``, ``b0_threshold``, ``method`` and the method
+        selection thresholds.
     io_config : dict
         Pipeline ``[io]`` section, the fallback for the b-values.
+    method : str, optional
+        Method of a single-method workflow such as ``dipy_denoise_mppca``.
+        ``None`` recomputes the choice of ``dipy_denoise``.
 
     Returns
     -------
@@ -767,7 +1075,15 @@ def qc_denoise(*, outputs, inputs, io_config):
         Metric records.
     figures : list of dict
         Figure records.
+    summary : str
+        Algorithm used and why.
     """
+    if method is None:
+        method, reason = _denoising_method(inputs=inputs)
+    else:
+        reason = "the only method of this workflow"
+    label = DENOISING_LABELS.get(method, method)
+    summary = f"Denoised with {label} ({reason})."
     before, after, mask, metrics, figures = _before_after(
         before_path=inputs["input_files"],
         after_path=outputs["out_denoised"],
@@ -778,9 +1094,10 @@ def qc_denoise(*, outputs, inputs, io_config):
     snr_before = snr(volume=before, mask=mask)
     snr_after = snr(volume=after, mask=mask)
     tolerance = QC_THRESHOLDS["snr_drop_tolerance"]
-    ok = None
+    ok, ratio = None, None
     if math.isfinite(snr_before) and math.isfinite(snr_after):
         ok = snr_after >= (1 - tolerance) * snr_before
+        ratio = snr_after / snr_before if snr_before > 0 else None
     metrics += [
         _metric(name="SNR before (mean b0)", value=snr_before),
         _metric(
@@ -788,9 +1105,13 @@ def qc_denoise(*, outputs, inputs, io_config):
             value=snr_after,
             ok=ok,
             rule=f"≥ SNR before − {100 * tolerance:g} %",
+            measures={"snr_ratio": ratio},
         ),
     ]
-    return metrics, figures
+    metrics.insert(
+        0, _metric(name="Denoising algorithm", value=label, help=f"Chosen: {reason}.")
+    )
+    return metrics, figures, summary
 
 
 def qc_gibbs(*, outputs, inputs, io_config):
@@ -861,12 +1182,28 @@ def qc_bias_correction(*, outputs, inputs, io_config):
             value=cv_after,
             ok=cv_after <= cv_before,
             rule="≤ CV before",
+            measures={"cv_ratio": cv_after / cv_before if cv_before > 0 else None},
         ),
+        _nonfinite_metric(path=outputs["out_corrected"]),
     ]
     volumes, labels = [before, after], ["before", "after"]
     if _is_nifti(path=outputs.get("out_bias_field", "")):
-        volumes.append(_load_volume(path=outputs["out_bias_field"])[0])
+        field = _load_volume(path=outputs["out_bias_field"])[0]
+        while field.ndim > 3:
+            field = field[..., 0]
+        volumes.append(field)
         labels.append("bias field")
+        inside = np.abs(field[mask & np.isfinite(field)])
+        if inside.size and inside.min() > 0:
+            metrics.append(
+                _metric(
+                    name="Bias field max / min (foreground)",
+                    value=float(inside.max() / inside.min()),
+                    help="How much the estimated bias changes the intensity "
+                    "across the head; 1 means no correction.",
+                    measures={"bias_range": float(inside.max() / inside.min())},
+                )
+            )
     figures = [
         _mosaic(
             title="Mean b0 and estimated bias field", volumes=volumes, labels=labels
@@ -931,7 +1268,9 @@ def qc_reslice(*, outputs, inputs, io_config):
             unit="mm",
             ok=shift <= max(zooms_before),
             rule="≤ 1 original voxel",
+            measures={"fov_shift_voxels": shift / max(zooms_before)},
         ),
+        _nonfinite_metric(path=outputs["out_resliced"]),
     ]
     figures = [
         _mosaic(
@@ -987,6 +1326,7 @@ def qc_b0_extraction(*, outputs, inputs, io_config, max_rows=8):
             ok=idx.size > 0,
             rule="> 0",
             fail=True,
+            measures={"b0_volumes": int(idx.size)},
         ),
     ]
     if not idx.size:
@@ -1003,6 +1343,7 @@ def qc_b0_extraction(*, outputs, inputs, io_config, max_rows=8):
             value=cv,
             ok=cv <= QC_THRESHOLDS["b0_intensity_cv"],
             rule=f"≤ {QC_THRESHOLDS['b0_intensity_cv']}",
+            measures={"b0_cv": cv},
         )
     )
     shown = idx[:max_rows]
@@ -1040,9 +1381,12 @@ def qc_brain_mask(*, outputs, inputs, io_config):
     bvals, b0_threshold = _bvals(inputs=inputs, io_config=io_config)
     mask, affine = _load_volume(path=outputs["out_mask"])
     mask = mask > 0
-    n_components = int(ndimage.label(mask)[1])
+    labels, n_components = ndimage.label(mask)
+    sizes = np.bincount(labels.ravel())[1:]
+    largest = float(sizes.max() / sizes.sum()) if sizes.size else 0.0
     fraction = float(mask.mean())
     voxel_volume = abs(np.linalg.det(affine[:3, :3]))
+    volume_ml = float(mask.sum() * voxel_volume / 1000)
     fov_max = QC_THRESHOLDS["mask_fov_fraction"]
     metrics = [
         _metric(
@@ -1052,12 +1396,24 @@ def qc_brain_mask(*, outputs, inputs, io_config):
             rule="> 0",
             fail=True,
         ),
-        _metric(name="Mask volume", value=mask.sum() * voxel_volume / 1000, unit="mL"),
+        _metric(
+            name="Mask volume",
+            value=volume_ml,
+            unit="mL",
+            help="An adult brain is about 1100 to 1700 mL.",
+            measures={"volume_ml": volume_ml},
+        ),
         _metric(
             name="Connected components",
-            value=n_components,
+            value=int(n_components),
             ok=n_components == 1,
             rule="= 1",
+        ),
+        _metric(
+            name="Share of the mask in its largest component",
+            value=100 * largest,
+            unit="%",
+            measures={"largest_component": largest},
         ),
         _metric(
             name="Fraction of field of view",
@@ -1065,6 +1421,7 @@ def qc_brain_mask(*, outputs, inputs, io_config):
             unit="%",
             ok=fraction < fov_max,
             rule=f"< {100 * fov_max:g} %",
+            measures={"fov_fraction": fraction},
         ),
     ]
     figures = [
@@ -1149,7 +1506,7 @@ def _scatter(*, values, mask):
 
 
 def qc_dti(*, outputs, inputs, io_config):
-    """DTI metric ranges and tensor fit residual.
+    """DTI metric ranges, tensor fit residual and badly fitting volumes.
 
     The residual is computed on the brain-mask voxels only, so that neither
     the predicted signal nor the tensor parameters are held for the whole
@@ -1163,8 +1520,8 @@ def qc_dti(*, outputs, inputs, io_config):
         ``out_evec`` and ``out_s0`` when they exist.
     inputs : dict
         Resolved stage parameters; reads ``mask_files``, ``input_files``
-        and, when present, ``bvalues_files``, ``bvectors_files`` and
-        ``b0_threshold``.
+        and, when present, ``bvalues_files``, ``bvectors_files``,
+        ``b0_threshold`` and ``fit_method``.
     io_config : dict
         Pipeline ``[io]`` section, the fallback for the gradients.
 
@@ -1174,6 +1531,9 @@ def qc_dti(*, outputs, inputs, io_config):
         Metric records.
     figures : list of dict
         Figure records.
+    summary : str
+        Volumes that do not fit the tensor model, if any. Empty when the
+        residual cannot be computed.
     """
     mask = _load_mask(path=inputs["mask_files"])
     metrics, figures = _maps_qc(
@@ -1209,6 +1569,7 @@ def qc_dti(*, outputs, inputs, io_config):
             value=median,
             ok=median <= limit,
             rule=f"≤ {limit}; if not, consider fit_method='RESTORE'",
+            measures={"residual_nrmse": median},
         )
     )
     figures.append(
@@ -1218,7 +1579,109 @@ def qc_dti(*, outputs, inputs, io_config):
             labels=["NRMSE"],
         )
     )
-    return metrics, figures
+    outlier_metrics, outlier_figures, summary = _volume_outliers(
+        measured=measured,
+        predicted=predicted,
+        bvals=bvals,
+        b0_threshold=b0_threshold,
+        fit_method=str(inputs.get("fit_method", "WLS")),
+    )
+    return metrics + outlier_metrics, figures + outlier_figures, summary
+
+
+def _volume_outliers(*, measured, predicted, bvals, b0_threshold, fit_method):
+    """Volumes the tensor model does not explain, by the RESTORE outlier rule.
+
+    RESTORE treats a measurement as an outlier when it lies more than three
+    noise standard deviations from the model prediction. The noise level is
+    the robust (median absolute deviation) spread of all diffusion-weighted
+    residuals. A volume corrupted as a whole, by motion during the readout,
+    signal dropout or table vibration, holds far more outliers than the
+    others.
+
+    Parameters
+    ----------
+    measured, predicted : ndarray (n_voxels, n_volumes)
+        Signal in the brain mask and its tensor prediction.
+    bvals : ndarray
+        b-values.
+    b0_threshold : float
+        b-value at or below which a volume counts as a b0.
+    fit_method : str
+        Fit method of the stage, to word the advice.
+
+    Returns
+    -------
+    metrics : list of dict
+        Metric records.
+    figures : list of dict
+        Figure records.
+    summary : str
+        Plain-language verdict naming the volumes to consider removing.
+    """
+    residual = measured - predicted
+    dwi = bvals > b0_threshold
+    if not dwi.any():
+        return [], [], ""
+    spread = residual[:, dwi]
+    sigma = 1.4826 * float(np.median(np.abs(spread - np.median(spread))))
+    if not sigma > 0:
+        return [], [], ""
+    fraction = np.mean(np.abs(residual) > 3 * sigma, axis=0)
+    typical = float(np.median(fraction[dwi]))
+    limit = max(
+        QC_THRESHOLDS["volume_outlier_fraction"],
+        QC_THRESHOLDS["volume_outlier_ratio"] * typical,
+    )
+    flagged = dwi & (fraction > limit)
+    bad = np.flatnonzero(flagged)
+    listing = ", ".join(f"{i} ({100 * fraction[i]:.0f} %)" for i in bad) or "none"
+    metrics = [
+        _metric(
+            name="Volumes that do not fit the tensor model",
+            value=listing,
+            ok=not bad.size,
+            rule=f"outlier share ≤ {100 * limit:.0f} % of brain voxels",
+            help="Per volume, the share of brain voxels whose signal lies more "
+            "than 3 noise SD from the tensor prediction (the RESTORE outlier "
+            f"rule). Typical share here: {100 * typical:.1f} %.",
+            measures={"outlier_volumes": bad.size / int(dwi.sum())},
+        )
+    ]
+    restore = fit_method.upper() == "RESTORE"
+    if bad.size:
+        names = ", ".join(str(i) for i in bad)
+        summary = (
+            f"Volume{'s' if bad.size > 1 else ''} {names} "
+            f"{'do' if bad.size > 1 else 'does'} not fit the tensor model: "
+            "too many brain voxels are outliers compared with the other "
+            f"volumes. Inspect {'them' if bad.size > 1 else 'it'} in Skyline; "
+            "if it shows signal dropout, motion artifacts or striping, remove "
+            f"{'them' if bad.size > 1 else 'it'} from the DWI file and from the "
+            "b-values and b-vectors before fitting"
+            + (
+                ". RESTORE already down-weights their outlying voxels in this fit."
+                if restore
+                else ", or fit with fit_method='RESTORE', which down-weights "
+                "outlying measurements."
+            )
+        )
+    else:
+        summary = (
+            "Every diffusion-weighted volume fits the tensor model about as well "
+            "as the others: no volume needs to be removed."
+        )
+    figures = [
+        _volume_bars(
+            title="Share of brain voxels that are tensor-fit outliers, per volume",
+            values=100 * fraction,
+            flagged=flagged,
+            ylabel="outlier voxels (%)",
+            threshold=100 * limit,
+            note="Red bars are above the dashed limit: candidate volumes to remove.",
+        )
+    ]
+    return metrics, figures, summary
 
 
 def qc_force(*, outputs, inputs, io_config):
@@ -1265,6 +1728,23 @@ def qc_force(*, outputs, inputs, io_config):
                 title="Match uncertainty and ambiguity", volumes=volumes, labels=labels
             )
         )
+    fibers_path, fa_path = outputs.get("out_num_fibers", ""), outputs.get("out_fa", "")
+    if _is_nifti(path=fibers_path) and _is_nifti(path=fa_path):
+        fa_min = QC_THRESHOLDS["white_matter_fa"]
+        white = mask & (_load_volume(path=fa_path)[0] > fa_min)
+        if white.any():
+            multi = float(np.mean(_load_volume(path=fibers_path)[0][white] >= 2))
+            metrics.append(
+                _metric(
+                    name=f"White matter voxels (FA > {fa_min:g}) with 2+ fibers",
+                    value=100 * multi,
+                    unit="%",
+                    help="Crossings are common in white matter, but a large "
+                    "share in its most anisotropic voxels points at spurious "
+                    "peaks, which make peak-following tracking stop early.",
+                    measures={"multi_fiber_fraction": multi},
+                )
+            )
 
     if _is_nifti(path=outputs.get("out_predicted_signal", "")):
         bvals, b0_threshold = _bvals(inputs=inputs, io_config=io_config)
@@ -1282,6 +1762,7 @@ def qc_force(*, outputs, inputs, io_config):
                 _metric(
                     name="Signal matching error (median NRMSE)",
                     value=float(np.nanmedian(nrmse)),
+                    measures={"matching_nrmse": float(np.nanmedian(nrmse))},
                 )
             )
             figures.append(
@@ -1302,7 +1783,8 @@ def qc_tracking(*, outputs, inputs, io_config):
     outputs : dict
         Stage outputs, ``out_<param> -> path``; reads ``out_tractogram``.
     inputs : dict
-        Resolved stage parameters; unused.
+        Resolved stage parameters; reads ``tracking_method``, ``step_size``
+        and ``seed_density``, the ``dipy_track`` defaults otherwise.
     io_config : dict
         Pipeline ``[io]`` section; unused.
 
@@ -1312,26 +1794,48 @@ def qc_tracking(*, outputs, inputs, io_config):
         Metric records.
     figures : list of dict
         Figure records.
+    summary : str
+        Tracking method used.
     """
+    method = str(_stage_option(inputs=inputs, cli="dipy_track", name="tracking_method"))
+    label = TRACKING_LABELS.get(method.lower(), method)
+    settings = [
+        _metric(name="Tracking method", value=label),
+        _metric(
+            name="Step size",
+            value=_stage_option(inputs=inputs, cli="dipy_track", name="step_size"),
+            unit="mm",
+        ),
+        _metric(
+            name="Seeds per voxel",
+            value=int(
+                _stage_option(inputs=inputs, cli="dipy_track", name="seed_density")
+            )
+            ** 3,
+        ),
+    ]
     with _open_streamlines(path=outputs["out_tractogram"]) as streamlines:
-        metrics = [
+        metrics = settings + [
             _metric(
                 name="Streamlines",
                 value=len(streamlines),
                 ok=len(streamlines) > 0,
                 rule="> 0",
                 fail=True,
+                measures={"streamlines": len(streamlines)},
             )
         ]
         if not len(streamlines):
-            return metrics, []
+            return metrics, [], f"Tracking method: {label}."
         lengths = _lengths(streamlines=streamlines)
         figure = _streamlines_figure(
             title="Tractogram", groups=[("tractogram", streamlines)]
         )
     short_mm = QC_THRESHOLDS["short_streamline_mm"]
     short_max = QC_THRESHOLDS["short_streamline_fraction"]
+    long_mm = QC_THRESHOLDS["long_streamline_mm"]
     short = float(np.mean(lengths < short_mm))
+    long = float(np.mean(lengths > long_mm))
     metrics += [
         _metric(
             name="Length min / mean / median / max",
@@ -1344,6 +1848,7 @@ def qc_tracking(*, outputs, inputs, io_config):
                 ]
             ),
             unit="mm",
+            measures={"median_length_mm": float(np.median(lengths))},
         ),
         _metric(
             name=f"Streamlines shorter than {short_mm:g} mm",
@@ -1351,13 +1856,22 @@ def qc_tracking(*, outputs, inputs, io_config):
             unit="%",
             ok=short <= short_max,
             rule=f"≤ {100 * short_max:g} %",
+            measures={"short_fraction": short},
+        ),
+        _metric(
+            name=f"Streamlines longer than {long_mm:g} mm",
+            value=100 * long,
+            unit="%",
+            help="Long-range streamlines are those the bundle segmentation "
+            "needs; almost none means tracking stops too early.",
+            measures={"long_fraction": long},
         ),
     ]
     figures = [
         _histograms(title="Streamline length", values={"length (mm)": lengths}),
         figure,
     ]
-    return metrics, figures
+    return metrics, figures, f"Tracking method: {label}."
 
 
 def qc_register(*, outputs, inputs, io_config):
@@ -1387,18 +1901,25 @@ def qc_register(*, outputs, inputs, io_config):
     metrics = [
         _metric(name="Affine", value=np.array2string(affine, precision=3)),
         _metric(name="Translation", value=_fmt(values=translate), unit="mm"),
-        _metric(name="Rotation", value=_fmt(values=np.degrees(angles)), unit="deg"),
+        _metric(
+            name="Rotation",
+            value=_fmt(values=np.degrees(angles)),
+            unit="deg",
+            measures={"rotation_deg": float(np.abs(np.degrees(angles)).max())},
+        ),
         _metric(
             name="Scale",
             value=_fmt(values=scale),
             ok=bool(np.all((np.asarray(scale) >= lo) & (np.asarray(scale) <= hi))),
             rule=f"each in [{lo}, {hi}]",
+            measures={"scale": scale},
         ),
     ]
     centroid_paths = [
         outputs.get(key, "")
         for key in ("out_stat_centroids", "out_moving_centroids", "out_moved_centroids")
     ]
+    centroid_figure = None
     with contextlib.ExitStack() as stack:
         if all(os.path.exists(p) for p in centroid_paths):
             static, moving, moved = (
@@ -1406,6 +1927,13 @@ def qc_register(*, outputs, inputs, io_config):
             )
             before = _mean_min_mdf(a=static, b=moving)
             after = _mean_min_mdf(a=static, b=moved)
+            centroid_figure = _streamlines_figure(
+                title="Atlas centroids (yellow) and registered subject centroids "
+                "(magenta)",
+                groups=[("atlas", static), ("subject, registered", moved)],
+                colors=[ATLAS_COLOR, MOVED_COLOR],
+                balanced=True,
+            )
             metrics += [
                 _metric(name="Centroid distance before", value=before, unit="mm"),
                 _metric(
@@ -1414,11 +1942,15 @@ def qc_register(*, outputs, inputs, io_config):
                     unit="mm",
                     ok=after <= before,
                     rule="≤ distance before",
+                    measures={
+                        "centroid_distance_mm": after,
+                        "centroid_ratio": after / before if before > 0 else None,
+                    },
                 ),
             ]
         moved = stack.enter_context(_open_streamlines(path=outputs["out_moved"]))
         metrics.append(_metric(name="Moved streamlines", value=len(moved)))
-        groups = [("moved", moved)]
+        groups = [("subject, registered", moved)]
         atlas = _first_path(value=inputs.get("static_files", ""))
         if atlas:
             groups.insert(
@@ -1426,9 +1958,12 @@ def qc_register(*, outputs, inputs, io_config):
             )
         figures = [
             _streamlines_figure(
-                title="Atlas (static) and registered (moved) tractograms",
+                title="Atlas (yellow) and registered subject (magenta) tractograms",
                 groups=groups,
-            )
+                colors=[ATLAS_COLOR, MOVED_COLOR][-len(groups) :],
+                balanced=True,
+            ),
+            centroid_figure,
         ]
     return metrics, figures
 
@@ -1471,7 +2006,7 @@ def _bundles_qc(*, out_dir, stem, io_config):
     )
     min_count = QC_THRESHOLDS["min_bundle_streamlines"]
 
-    metrics, groups = [], []
+    metrics, groups, found = [], [], []
     with contextlib.ExitStack() as stack:
         for f in files:
             name = _bundle_name(path=f, stem=stem, known=known)
@@ -1490,13 +2025,27 @@ def _bundles_qc(*, out_dir, stem, io_config):
             )
             if len(streamlines):
                 groups.append((name, streamlines))
+            if len(streamlines) >= min_count:
+                found.append(name)
         figures = (
             [_streamlines_figure(title="Bundles", groups=groups)] if groups else []
         )
-    if not files:
-        metrics.append(
-            _metric(name="Bundles found", value=0, ok=False, rule="> 0", fail=True)
-        )
+    expected = len(known) or len(files)
+    metrics.insert(
+        0,
+        _metric(
+            name=f"Bundles with at least {min_count} streamlines",
+            value=f"{len(found)} of {expected}",
+            ok=bool(found),
+            rule="> 0",
+            fail=True,
+            measures={
+                "bundle_fraction": len(found) / expected if expected else 0.0,
+                "bundles": found,
+                "bundle_count": len(found),
+            },
+        ),
+    )
     return metrics, figures
 
 
@@ -1532,7 +2081,8 @@ def qc_label_bundles(*, outputs, inputs, io_config):
     outputs : dict
         Stage outputs, ``out_<param> -> path``; reads ``out_dir``.
     inputs : dict
-        Resolved stage parameters; unused.
+        Resolved stage parameters; reads ``labels_files``, the streamline
+        indices of the bundles RecoBundles recognized.
     io_config : dict
         Pipeline ``[io]`` section, read for ``bundle_atlas_dir``.
 
@@ -1543,9 +2093,31 @@ def qc_label_bundles(*, outputs, inputs, io_config):
     figures : list of dict
         Figure records.
     """
-    return _bundles_qc(
+    metrics, figures = _bundles_qc(
         out_dir=outputs["out_dir"], stem="recognized_orig", io_config=io_config
     )
+    labels = [
+        f
+        for pattern in np.ravel([inputs.get("labels_files") or []]).tolist()
+        for f in sorted(glob.glob(str(pattern)))
+    ]
+    min_count = QC_THRESHOLDS["min_bundle_streamlines"]
+    recognized = sum(len(np.load(f)) >= min_count for f in labels)
+    if labels:
+        missing = max(recognized - metrics[0]["measures"]["bundle_count"], 0)
+        metrics.insert(
+            1,
+            _metric(
+                name="Recognized bundles lost in native space",
+                value=int(missing),
+                ok=missing == 0,
+                rule="= 0",
+                help=f"Bundles RecoBundles found ({recognized}) that have fewer "
+                f"than {min_count} streamlines once mapped back to the subject.",
+                measures={"missing_bundles": int(missing)},
+            ),
+        )
+    return metrics, figures
 
 
 def qc_buan_profiles(*, outputs, inputs, io_config):
@@ -1576,7 +2148,12 @@ def qc_buan_profiles(*, outputs, inputs, io_config):
     nan_fraction = float(np.mean(np.isnan(np.concatenate(values)))) if values else 0.0
     metrics = [
         _metric(
-            name="Profiles", value=len(files), ok=bool(files), rule="> 0", fail=True
+            name="Profiles",
+            value=len(files),
+            ok=bool(files),
+            rule="> 0",
+            fail=True,
+            measures={"profiles": len(files)},
         ),
         _metric(
             name="Profile points that are NaN",
@@ -1584,6 +2161,7 @@ def qc_buan_profiles(*, outputs, inputs, io_config):
             unit="%",
             ok=nan_fraction == 0,
             rule="= 0 %",
+            measures={"nan_fraction": nan_fraction},
         ),
     ]
     figures = []
@@ -1594,6 +2172,548 @@ def qc_buan_profiles(*, outputs, inputs, io_config):
             )
         )
     return metrics, figures
+
+
+def _stage_option(*, inputs, cli, name):
+    """Value a stage ran with: its own setting, else the workflow default."""
+    if name in inputs:
+        return inputs[name]
+    module, class_name = cli_flows[cli]
+    run = getattr(importlib.import_module(module), class_name).run
+    return inspect.signature(run).parameters[name].default
+
+
+def _info_files(*, inputs, io_config):
+    """DWI, b-values and b-vectors files among the inputs of ``dipy_info``.
+
+    Files are told apart as ``dipy_info`` does, by extension and by ``bval``
+    or ``bvec`` in their name; the ``[io]`` section fills in what is missing.
+    """
+    found = {"dwi": None, "bvals": None, "bvecs": None}
+    values = inputs.get("input_files") or []
+    for value in values if isinstance(values, (list, tuple)) else [values]:
+        path = _first_path(value=value)
+        if path is None:
+            continue
+        name = Path(path).name.lower()
+        key = (
+            "bvals"
+            if "bval" in name
+            else "bvecs"
+            if "bvec" in name
+            else "dwi"
+            if _is_nifti(path=path)
+            else None
+        )
+        if key and found[key] is None:
+            found[key] = path
+    return tuple(
+        path or _first_path(value=io_config.get(key) or "")
+        for key, path in found.items()
+    )
+
+
+def _acquisition_metadata(*, dwi_path, io_config):
+    """JSON sidecar of the DWI: BIDS inheritance when known, else its sibling.
+
+    Returns
+    -------
+    sidecar : str or None
+        Nearest JSON file.
+    metadata : dict
+        Acquisition parameters, empty without a sidecar.
+    """
+    root = io_config.get("bids_folder")
+    if root:
+        try:
+            sidecar, metadata = read_sidecar(root=root, path=dwi_path)
+        except (OSError, ValueError):
+            sidecar, metadata = None, {}
+        if metadata:
+            return sidecar, metadata
+    stem, _ = split_extension(filename=dwi_path)
+    sidecar = Path(dwi_path).with_name(f"{stem}.json")
+    if not sidecar.is_file():
+        return None, {}
+    return str(sidecar), _read_json(path=sidecar)
+
+
+def _n_directions(*, bvecs, tol_deg=1.0):
+    """Distinct gradient directions, antipodal pairs counted once."""
+    kept = []
+    limit = np.cos(np.radians(tol_deg))
+    for v in bvecs:
+        if all(abs(float(v @ k)) < limit for k in kept):
+            kept.append(v)
+    return len(kept)
+
+
+def qc_info(*, outputs, inputs, io_config):
+    """Image, gradient scheme and acquisition parameters of the input data.
+
+    The same checks as ``dipy_info`` on the DWI, b-values and b-vectors,
+    kept in the report rather than only in the log, plus the acquisition
+    parameters of the JSON sidecar when there is one.
+
+    Parameters
+    ----------
+    outputs : dict
+        Stage outputs; unused.
+    inputs : dict
+        Resolved stage parameters; reads ``input_files`` and, when present,
+        ``b0_threshold``, ``bvecs_tol`` and ``bshell_thr``.
+    io_config : dict
+        Pipeline ``[io]`` section, the fallback for the input files and the
+        BIDS root used to find the sidecar.
+
+    Returns
+    -------
+    metrics : list of dict
+        Metric records.
+    figures : list of dict
+        Figure records.
+    summary : str
+        One-paragraph description of the data.
+    """
+    dwi, bval_path, bvec_path = _info_files(inputs=inputs, io_config=io_config)
+    b0_threshold = float(inputs.get("b0_threshold", B0_THRESHOLD))
+    bvecs_tol = float(inputs.get("bvecs_tol", 0.01))
+    shell_tol = float(inputs.get("bshell_thr", 100))
+    metrics, figures, sentences = [], [], []
+
+    n_volumes = None
+    if dwi:
+        img = nib.load(dwi)
+        n_volumes = img.shape[3] if img.ndim == 4 else 1
+        zooms = img.header.get_zooms()[:3]
+        metrics += [
+            _metric(name="DWI file", value=Path(dwi).name),
+            _metric(name="Dimensions", value=" × ".join(str(n) for n in img.shape)),
+            _metric(name="Voxel size", value=_fmt(values=zooms), unit="mm"),
+            _metric(name="Orientation", value="".join(nib.aff2axcodes(img.affine))),
+            _metric(name="Data type", value=str(img.get_data_dtype())),
+        ]
+        sentences.append(
+            f"{n_volumes} volumes of {' × '.join(str(n) for n in img.shape[:3])} "
+            f"voxels ({_fmt(values=zooms)} mm)"
+        )
+
+    bvals = None
+    if bval_path:
+        bvals = read_bvals_bvecs(bval_path, None)[0]
+        shells = unique_bvals_tolerance(bvals, tol=shell_tol)
+        counts = [len(get_bval_indices(bvals, b, tol=shell_tol)) for b in shells]
+        n_b0 = int(np.sum(bvals <= b0_threshold))
+        layout = ", ".join(f"b={b:g} × {c}" for b, c in zip(shells, counts))
+        metrics += [
+            _metric(
+                name="b-values",
+                value=len(bvals),
+                ok=n_volumes is None or len(bvals) == n_volumes,
+                rule="= number of volumes",
+                fail=True,
+                measures={
+                    "bvals_match_volumes": n_volumes is None or len(bvals) == n_volumes
+                },
+            ),
+            _metric(
+                name="Shells",
+                value=layout,
+                help="Distinct b-values (s/mm²) and how many volumes use each.",
+            ),
+            _metric(
+                name="b0 volumes",
+                value=n_b0,
+                ok=n_b0 > 0,
+                rule=f"> 0 (b ≤ {b0_threshold:g})",
+                fail=True,
+                measures={"b0_volumes": n_b0},
+                help="Volumes without diffusion weighting, the reference "
+                "signal of every model.",
+            ),
+        ]
+        sentences.append(
+            f"{n_b0} b0 and {len(bvals) - n_b0} diffusion-weighted ({layout})"
+        )
+
+    if bvec_path:
+        bvecs = np.asarray(read_bvals_bvecs(None, bvec_path)[1], dtype=float)
+        norms = np.linalg.norm(bvecs, axis=1)
+        weighted = (
+            bvals > b0_threshold
+            if bvals is not None and len(bvals) == len(bvecs)
+            else norms > 0
+        )
+        non_unit = int(np.sum(np.abs(norms[weighted] - 1) > bvecs_tol))
+        n_dirs = _n_directions(bvecs=bvecs[weighted] / norms[weighted, None])
+        metrics += [
+            _metric(
+                name="b-vectors",
+                value=len(bvecs),
+                ok=n_volumes is None or len(bvecs) == n_volumes,
+                rule="= number of volumes",
+                fail=True,
+                measures={
+                    "bvecs_match_volumes": n_volumes is None or len(bvecs) == n_volumes
+                },
+            ),
+            _metric(
+                name="Non-unit b-vectors (diffusion-weighted)",
+                value=non_unit,
+                ok=non_unit == 0,
+                rule=f"norm = 1 ± {bvecs_tol:g}",
+                measures={"non_unit_bvecs": non_unit},
+            ),
+            _metric(
+                name="Distinct gradient directions",
+                value=n_dirs,
+                measures={"directions": n_dirs},
+                help="Antipodal directions are the same measurement and count once.",
+            ),
+        ]
+        sentences.append(f"{n_dirs} distinct gradient directions")
+        if bvals is not None and len(bvals) == len(bvecs):
+            figures.append(
+                _gradient_figure(
+                    title="Gradient scheme",
+                    bvals=bvals,
+                    bvecs=bvecs,
+                    shells=unique_bvals_tolerance(bvals, tol=shell_tol),
+                    tol=shell_tol,
+                )
+            )
+
+    if dwi:
+        sidecar, metadata = _acquisition_metadata(dwi_path=dwi, io_config=io_config)
+        acquired = []
+        for key, label, unit, scale in ACQUISITION_FIELDS:
+            value = metadata.get(key)
+            if value is None or isinstance(value, (list, dict)):
+                continue
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                value = round(value * scale, 4)
+            metrics.append(
+                _metric(name=f"Acquisition: {label}", value=value, unit=unit)
+            )
+            acquired.append((key, value, unit))
+        if sidecar:
+            metrics.append(_metric(name="Acquisition sidecar", value=sidecar))
+        values = {key: (value, unit) for key, value, unit in acquired}
+        scanner = " ".join(
+            str(values[k][0])
+            for k in ("Manufacturer", "ManufacturersModelName")
+            if k in values
+        )
+        if "MagneticFieldStrength" in values:
+            scanner += f" {values['MagneticFieldStrength'][0]:g} T"
+        timing = ", ".join(
+            f"{name} {values[k][0]:g} {values[k][1]}"
+            for k, name in (("EchoTime", "TE"), ("RepetitionTime", "TR"))
+            if k in values and isinstance(values[k][0], (int, float))
+        )
+        if scanner.strip() or timing:
+            sentences.append(
+                "acquired on "
+                + (scanner.strip() or "an unknown scanner")
+                + (f" ({timing})" if timing else "")
+            )
+    summary = ("; ".join(sentences) + ".") if sentences else ""
+    return metrics, figures, summary[:1].upper() + summary[1:]
+
+
+def _motion_affines(*, path):
+    """Per-volume affines written by ``dipy_correct_motion``, (n, 4, 4)."""
+    values = np.loadtxt(path, comments="#", ndmin=2)
+    return np.moveaxis(values.reshape(4, 4, -1), -1, 0)
+
+
+def qc_motion(*, outputs, inputs, io_config):
+    """Head motion estimated by the motion correction, in plain terms.
+
+    Every volume is registered to the first one. Its affine is split into
+    a translation and a rotation, and the volume-to-volume movement is
+    summarized by the framewise displacement of Power et al. (2012): the
+    sum of the absolute changes of the three translations and of the three
+    rotations, the latter turned into millimeters on a 50 mm sphere, the
+    size of a head.
+
+    Parameters
+    ----------
+    outputs : dict
+        Stage outputs, ``out_<param> -> path``; reads ``out_affine`` and
+        ``out_moved``.
+    inputs : dict
+        Resolved stage parameters; unused.
+    io_config : dict
+        Pipeline ``[io]`` section; unused.
+
+    Returns
+    -------
+    metrics : list of dict
+        Metric records.
+    figures : list of dict
+        Figure records.
+    summary : str
+        Plain-language verdict on the head motion.
+    """
+    affines = _motion_affines(path=outputs["out_affine"])
+    rounded = np.allclose(affines, np.round(affines, 2)) and not np.allclose(
+        affines, np.eye(4)
+    )
+    parts = [decompose_matrix(a) for a in affines]
+    scales = np.array([p[0] for p in parts])
+    rotations = np.degrees(np.array([p[2] for p in parts]))
+    translations = np.array([p[3] for p in parts])
+    steps = np.abs(np.diff(translations, axis=0)).sum(1) + HEAD_RADIUS_MM * np.abs(
+        np.radians(np.diff(rotations, axis=0))
+    ).sum(1)
+    displacement = np.concatenate([[0.0], steps])
+
+    voxel = 2.0
+    moved = outputs.get("out_moved", "")
+    if _is_nifti(path=moved):
+        voxel = float(max(nib.load(moved).header.get_zooms()[:3]))
+    shift = np.linalg.norm(translations, axis=1)
+    turn = np.abs(rotations).max(1)
+    rot_max = QC_THRESHOLDS["motion_rotation_deg"]
+    fd_mean_max = QC_THRESHOLDS["motion_mean_fd_mm"]
+    fd_max = QC_THRESHOLDS["motion_volume_fd_mm"]
+    jumps = np.flatnonzero(displacement > fd_max) if not rounded else np.array([])
+    large_fd = QC_THRESHOLDS["motion_large_fd_mm"]
+    large_share = (
+        float(np.mean(displacement[1:] > large_fd))
+        if len(displacement) > 1 and not rounded
+        else None
+    )
+    mean_fd = float(displacement[1:].mean()) if len(displacement) > 1 else 0.0
+    worst_shift, worst_turn = int(np.argmax(shift)), int(np.argmax(turn))
+    metrics = [
+        _metric(
+            name="Largest head shift",
+            value=f"{shift[worst_shift]:.2f} (volume {worst_shift})",
+            unit="mm",
+            ok=bool(shift[worst_shift] <= voxel),
+            rule=f"≤ 1 voxel ({voxel:g} mm)",
+            help="How far the head moved from where it was in the first "
+            "volume, for the volume that moved most.",
+            measures={"shift_mm": float(shift[worst_shift])},
+        ),
+        _metric(
+            name="Largest head rotation",
+            value=f"{turn[worst_turn]:.2f} (volume {worst_turn})",
+            unit="deg",
+            ok=bool(turn[worst_turn] <= rot_max),
+            rule=f"≤ {rot_max:g} deg",
+            help="Largest tilt or turn of the head relative to the first volume.",
+            measures={"rotation_deg": float(turn[worst_turn])},
+        ),
+        _metric(
+            name="Mean framewise displacement",
+            value=mean_fd,
+            unit="mm",
+            ok=None if rounded else bool(mean_fd <= fd_mean_max),
+            rule=f"≤ {fd_mean_max:g} mm",
+            help="Average movement from one volume to the next, rotations "
+            "counted as the motion of a point on a 50 mm sphere (Power et al. "
+            "2012). Under 0.5 mm is usually considered low motion.",
+        ),
+        _metric(
+            name=f"Volumes that moved more than {fd_max:g} mm",
+            value="not computed"
+            if rounded
+            else ", ".join(str(i) for i in jumps) or "none",
+            ok=None if rounded else not jumps.size,
+            rule="none",
+            help="Volumes with a sudden movement since the previous one; check "
+            "them for blurring or signal loss.",
+        ),
+        _metric(
+            name=f"Share of volumes that moved more than {large_fd:g} mm",
+            value="not computed" if large_share is None else 100 * large_share,
+            unit="" if large_share is None else "%",
+            help="Sudden movements this large blur the volume beyond what "
+            "realignment can recover.",
+            measures={"large_fd_fraction": large_share},
+        ),
+        _metric(
+            name="Scaling range (eddy currents)",
+            value=f"{scales.min():.3f} – {scales.max():.3f}",
+            measures={"scale": [float(scales.min()), float(scales.max())]},
+            help="The affine also absorbs the stretch caused by eddy currents. "
+            "1 means no stretch; a few percent is common between b0 and "
+            "diffusion-weighted volumes.",
+        ),
+    ]
+    if jumps.size:
+        summary = (
+            f"Volume{'s' if jumps.size > 1 else ''} "
+            f"{', '.join(str(i) for i in jumps)} moved more than {fd_max:g} mm "
+            "since the previous volume. Motion correction realigned them, but "
+            "they may still be blurred or lose signal: check them, and consider "
+            "removing them if the tensor fit flags them too."
+        )
+    elif shift[worst_shift] > voxel or turn[worst_turn] > rot_max:
+        summary = (
+            "The head drifted slowly during the scan (largest shift "
+            f"{shift[worst_shift]:.2f} mm, rotation {turn[worst_turn]:.2f} deg). "
+            "Motion correction realigned the volumes."
+        )
+    else:
+        summary = (
+            f"Head motion is low: the head moved at most {shift[worst_shift]:.2f} "
+            f"mm and {turn[worst_turn]:.2f} deg from the first volume, and no "
+            f"volume moved more than {fd_max:g} mm from the previous one."
+        )
+    if rounded:
+        summary += (
+            " Caution: these affines were saved with two decimals, which rounds "
+            "rotations to steps of about 0.6 deg: the framewise displacement is "
+            "left unchecked. Motion correction now saves six decimals."
+        )
+    figures = [
+        _motion_figure(
+            title="Head motion per volume, relative to the first volume",
+            translations=translations,
+            rotations=rotations,
+            displacement=displacement,
+            threshold=fd_max,
+        )
+    ]
+    return metrics, figures, summary
+
+
+def _normalized_mutual_information(*, a, b, mask, bins=64):
+    """Studholme's normalized mutual information (H(a) + H(b)) / H(a, b).
+
+    1 for independent images, 2 for images that are one-to-one functions of
+    each other.
+    """
+    joint, _, _ = np.histogram2d(a[mask], b[mask], bins=bins)
+    joint = joint / joint.sum()
+
+    def entropy(p):
+        p = p[p > 0]
+        return -float(np.sum(p * np.log(p)))
+
+    return (entropy(joint.sum(1)) + entropy(joint.sum(0))) / entropy(joint)
+
+
+def qc_align(*, outputs, inputs, io_config):
+    """Overlap of a registered image with its static image.
+
+    Parameters
+    ----------
+    outputs : dict
+        Stage outputs, ``out_<param> -> path``; reads ``out_moved`` and,
+        when present, ``out_affine``.
+    inputs : dict
+        Resolved stage parameters; reads ``static_image_files`` and
+        ``moving_image_files``.
+    io_config : dict
+        Pipeline ``[io]`` section; unused.
+
+    Returns
+    -------
+    metrics : list of dict
+        Metric records.
+    figures : list of dict
+        Figure records.
+    """
+    static, _ = _load_volume(path=inputs["static_image_files"])
+    moved, _ = _load_volume(path=outputs["out_moved"])
+    while static.ndim > 3:
+        static = static[..., 0]
+    while moved.ndim > 3:
+        moved = moved[..., 0]
+    metrics = []
+    affine_path = outputs.get("out_affine", "")
+    if affine_path and os.path.exists(affine_path):
+        _, _, angles, translate, _ = decompose_matrix(np.loadtxt(affine_path))
+        metrics += [
+            _metric(
+                name="Translation",
+                value=_fmt(values=translate),
+                unit="mm",
+                measures={"translation_mm": float(np.linalg.norm(translate))},
+            ),
+            _metric(
+                name="Rotation",
+                value=_fmt(values=np.degrees(angles)),
+                unit="deg",
+                measures={"rotation_deg": float(np.abs(np.degrees(angles)).max())},
+            ),
+        ]
+    static_name = Path(_first_path(value=inputs["static_image_files"])).name
+    moving_name = Path(
+        _first_path(value=inputs.get("moving_image_files", "")) or outputs["out_moved"]
+    ).name
+    if static.shape != moved.shape:
+        metrics.append(
+            _metric(
+                name="Grid of the moved image",
+                value=f"{moved.shape} ≠ static {static.shape}",
+                ok=False,
+                rule="= static grid",
+                measures={"same_grid": False},
+            )
+        )
+        return metrics, [
+            _mosaic(
+                title="Static and moved images",
+                volumes=[static],
+                labels=[static_name],
+            )
+        ]
+    mask = foreground_mask(volume=static)
+    metrics.append(
+        _metric(
+            name="Grid of the moved image",
+            value="same as the static image",
+            measures={"same_grid": True},
+        )
+    )
+    metrics.append(
+        _metric(
+            name="Normalized mutual information",
+            value=_normalized_mutual_information(a=static, b=moved, mask=mask),
+            help="Shared information between the two images in the head: 1 "
+            "when unrelated, higher when better aligned. Compare between "
+            "subjects of the same study rather than to a fixed value.",
+        )
+    )
+    figures = [
+        _fusion_mosaic(
+            title=f"{static_name} (green) and {moving_name} after alignment (magenta)",
+            static=static,
+            moving=moved,
+            note="The two images have opposite contrasts: fluid is bright on "
+            "the b0 and dark on the T1. With a good alignment the green "
+            "ventricles and sulci sit exactly in the dark gaps of the magenta "
+            "brain, with no shift along the brain outline.",
+        ),
+        _mosaic(
+            title=f"{static_name} with the tissue boundaries of the aligned "
+            f"{moving_name} (orange)",
+            volumes=[np.clip(static, 0, None)],
+            labels=[static_name],
+            overlay=_tissue_boundary(volume=moved),
+        ),
+    ]
+    return metrics, figures
+
+
+def _tissue_boundary(*, volume):
+    """Tissue of a structural image, without the dark fluid and bone.
+
+    Its outline follows the ventricles, the sulci and the surface of the
+    brain, edges that a b0 image shows too, with the opposite contrast.
+    """
+    smooth = ndimage.gaussian_filter(volume, 1.0)
+    head = smooth > otsu(smooth)
+    if not head.any():
+        return head
+    tissue = smooth > 0.5 * otsu(smooth[head])
+    return ndimage.binary_opening(tissue, iterations=1)
 
 
 def qc_generic(*, outputs, inputs, io_config, max_outputs=6):
@@ -1643,12 +2763,15 @@ def qc_generic(*, outputs, inputs, io_config, max_outputs=6):
 
 
 QC_FUNCS = {
+    "dipy_info": qc_info,
     "dipy_denoise": qc_denoise,
-    "dipy_denoise_patch2self": qc_denoise,
-    "dipy_denoise_mppca": qc_denoise,
-    "dipy_denoise_lpca": qc_denoise,
-    "dipy_denoise_nlmeans": qc_denoise,
+    "dipy_denoise_patch2self": functools.partial(qc_denoise, method="patch2self"),
+    "dipy_denoise_mppca": functools.partial(qc_denoise, method="mppca"),
+    "dipy_denoise_lpca": functools.partial(qc_denoise, method="lpca"),
+    "dipy_denoise_nlmeans": functools.partial(qc_denoise, method="nlmeans"),
     "dipy_gibbs_ringing": qc_gibbs,
+    "dipy_correct_motion": qc_motion,
+    "dipy_align_affine": qc_align,
     "dipy_correct_biasfield": qc_bias_correction,
     "dipy_reslice": qc_reslice,
     "dipy_extract_b0": qc_b0_extraction,
@@ -1686,8 +2809,45 @@ def run_stage_qc(*, cli, outputs, inputs, io_config):
     """
     func = QC_FUNCS.get(cli, qc_generic)
     try:
-        metrics, figures = func(outputs=outputs, inputs=inputs, io_config=io_config)
+        metrics, figures, *summary = func(
+            outputs=outputs, inputs=inputs, io_config=io_config
+        )
     except Exception:
         logger.warning(f"QC for '{cli}' failed:\n{traceback.format_exc()}")
         return qc_result(error=traceback.format_exc(), status="ERROR")
-    return qc_result(metrics=metrics, figures=figures)
+    return qc_result(
+        metrics=metrics, figures=figures, summary=summary[0] if summary else ""
+    )
+
+
+def apply_rules(*, qc, rules):
+    """Check a stage QC result against its hard rules.
+
+    The status is recomputed from the metrics, so that a result read back
+    from an earlier run follows the rules of this run. A broken rule makes
+    the status FAIL.
+
+    Parameters
+    ----------
+    qc : dict
+        QC result from ``qc_result``, possibly loaded from an earlier run.
+    rules : dict
+        ``rule -> limit``, from ``dipy.workflows.qc_rules.stage_rules``.
+
+    Returns
+    -------
+    dict
+        Copy of ``qc`` with ``rules``, one record per rule from
+        ``check_rules``, and ``broken``, the records of the broken rules.
+    """
+    measures = {}
+    for metric in qc.get("metrics", []):
+        measures.update(metric.get("measures", {}))
+    results = check_rules(rules=rules, measures=measures) if measures else []
+    broken = [r for r in results if r["ok"] is False]
+    status = qc["status"]
+    if qc.get("metrics") and not qc.get("error"):
+        status = max((m["status"] for m in qc["metrics"]), key=STATUS_LEVELS.index)
+    if broken:
+        status = max(status, "FAIL", key=STATUS_LEVELS.index)
+    return {**qc, "status": status, "rules": results, "broken": broken}
