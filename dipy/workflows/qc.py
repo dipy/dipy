@@ -34,7 +34,7 @@ from dipy.io.bids import _read_json, read_sidecar, split_extension
 from dipy.io.gradients import read_bvals_bvecs
 from dipy.io.image import load_nifti
 from dipy.io.streamline import load_tractogram
-from dipy.reconst.dti import tensor_prediction
+from dipy.reconst.dti import color_fa, tensor_prediction
 from dipy.segment.threshold import otsu
 from dipy.tracking.streamline import set_number_of_points
 from dipy.tracking.utils import length
@@ -136,6 +136,33 @@ METRIC_RANGES = {
     "ak": (0.0, 3.0),
     "rk": (0.0, 3.0),
 }
+
+# Colormap of each scalar map in the mosaics. FA stays gray, the reference
+# contrast readers know; diffusivities, kurtosis and error maps get a
+# perceptually uniform map, read against the color bar of their row.
+METRIC_COLORMAPS = {
+    "fa": "gray",
+    "md": "viridis",
+    "ad": "viridis",
+    "rd": "viridis",
+    "mk": "magma",
+    "ak": "magma",
+    "rk": "magma",
+    "uncertainty": "inferno",
+    "ambiguity": "inferno",
+    "nrmse": "inferno",
+}
+
+MASK_METHOD_LABELS = {
+    "mindgrab": "MindGrab (deep learning, any modality)",
+    "synthseg": "SynthSeg (deep learning, any modality)",
+    "evac": "EVAC+ (deep learning, T1-weighted)",
+    "median_otsu": "Median Otsu (intensity threshold on the b0)",
+}
+
+# Rotations of an affine about the x (left-right), y (posterior-anterior)
+# and z (inferior-superior) axes, in the order decompose_matrix returns them.
+ROTATION_NAMES = ("pitch", "roll", "yaw")
 
 
 # =============================================================================
@@ -704,33 +731,54 @@ def _fusion_mosaic(*, title, static, moving, n_cuts=7, note=None):
 
 
 @_optional_figure
-def _mosaic(*, title, volumes, labels, overlay=None, n_cuts=7):
+def _mosaic(*, title, volumes, labels, overlay=None, cmaps=None, n_cuts=7):
     """Axial cuts of several 3D volumes, one row per volume.
 
     Cuts are spread over the foreground extent of the first volume and taken
     at the same relative height in every row, so rows on different grids
-    stay comparable.
+    stay comparable. A 4D volume with three channels is shown as RGB.
+    ``cmaps`` gives the colormap of each row, None letting ``_window``
+    choose; a row in color gets a color bar.
     """
     volumes = [np.nan_to_num(v) for v in volumes]
-    fractions = _axial_cuts(reference=volumes[0], n_cuts=n_cuts)
+    cmaps = cmaps or [None] * len(volumes)
+    fractions = _axial_cuts(
+        reference=volumes[0] if volumes[0].ndim == 3 else volumes[0].sum(-1),
+        n_cuts=n_cuts,
+    )
 
     fig = mpl_figure.Figure(
         figsize=(1.8 * n_cuts, 1.9 * len(volumes)), facecolor="black"
     )
     axes = fig.subplots(len(volumes), n_cuts, squeeze=False)
-    for row, (volume, label) in enumerate(zip(volumes, labels)):
-        vmin, vmax, cmap = _window(volume=volume)
+    for row, (volume, label, cmap) in enumerate(zip(volumes, labels, cmaps)):
+        rgb = volume.ndim == 4
+        if not rgb:
+            vmin, vmax, auto = _window(volume=volume)
+            cmap = cmap or auto
         for col, frac in enumerate(fractions):
-            k = int(round(frac * (volume.shape[2] - 1)))
+            k = round(frac * (volume.shape[2] - 1))
             ax = axes[row, col]
-            ax.imshow(
-                volume[..., k].T,
-                cmap=cmap,
-                vmin=vmin,
-                vmax=vmax,
-                origin="lower",
-                interpolation="nearest",
-            )
+            if rgb:
+                image = ax.imshow(
+                    np.clip(np.transpose(volume[:, :, k], (1, 0, 2)), 0, 1),
+                    origin="lower",
+                    interpolation="nearest",
+                )
+            else:
+                cut = volume[..., k].T
+                if cmap not in ("gray", "RdBu_r"):
+                    # zero is the background left by the mask, not a value
+                    cut = np.ma.masked_equal(cut, 0)
+                    ax.set_facecolor("black")
+                image = ax.imshow(
+                    cut,
+                    cmap=cmap,
+                    vmin=vmin,
+                    vmax=vmax,
+                    origin="lower",
+                    interpolation="nearest",
+                )
             if overlay is not None and overlay[..., k].any():
                 ax.contour(
                     overlay[..., k].T, levels=[0.5], colors="#E87722", linewidths=0.8
@@ -745,6 +793,12 @@ def _mosaic(*, title, volumes, labels, overlay=None, n_cuts=7):
             va="top",
             transform=axes[row, 0].transAxes,
         )
+        if not rgb and cmap not in ("gray", "RdBu_r"):
+            cax = axes[row, -1].inset_axes([0.86, 0.1, 0.06, 0.8])
+            bar = fig.colorbar(image, cax=cax)
+            bar.ax.tick_params(labelsize=6, colors="white", length=2)
+            bar.ax.yaxis.get_offset_text().set(color="white", fontsize=6)
+            bar.outline.set_edgecolor("white")
     fig.subplots_adjust(left=0, right=1, bottom=0, top=1, wspace=0.02, hspace=0.02)
     return _encode(title=title, fig=fig)
 
@@ -893,10 +947,15 @@ def _motion_figure(*, title, translations, rotations, displacement, threshold):
     fig = mpl_figure.Figure(figsize=(9, 6.4))
     axes = fig.subplots(3, 1, sharex=True)
     index = np.arange(len(translations))
-    for k, axis in enumerate("xyz"):
+    for k, (axis, name) in enumerate(zip("xyz", ROTATION_NAMES)):
         axes[0].plot(index, translations[:, k], marker=".", label=axis)
-        axes[1].plot(index, rotations[:, k], marker=".", label=axis)
+        axes[1].plot(index, rotations[:, k], marker=".", label=f"{name} (about {axis})")
     axes[0].set_ylabel("translation (mm)")
+    axes[0].set_title(
+        "x: left-right, y: posterior-anterior, z: inferior-superior; pitch "
+        "nods the head, roll tilts it to a shoulder, yaw turns it",
+        fontsize=8,
+    )
     axes[1].set_ylabel("rotation (deg)")
     axes[2].bar(
         index,
@@ -1358,8 +1417,8 @@ def qc_b0_extraction(*, outputs, inputs, io_config, max_rows=8):
     return metrics, figures
 
 
-def qc_brain_mask(*, outputs, inputs, io_config):
-    """Volume, connectivity and coverage of the brain mask.
+def qc_brain_mask(*, outputs, inputs, io_config, cli="dipy_brain_mask"):
+    """Masking method, volume, connectivity and coverage of the brain mask.
 
     Parameters
     ----------
@@ -1370,6 +1429,9 @@ def qc_brain_mask(*, outputs, inputs, io_config):
         ``bvalues_files`` and ``b0_threshold``.
     io_config : dict
         Pipeline ``[io]`` section, the fallback for the b-values.
+    cli : str, optional
+        CLI of the stage, which tells the masking method: ``dipy_median_otsu``
+        or ``dipy_brain_mask``, read for its ``method``.
 
     Returns
     -------
@@ -1378,6 +1440,11 @@ def qc_brain_mask(*, outputs, inputs, io_config):
     figures : list of dict
         Figure records.
     """
+    method = (
+        "median_otsu"
+        if cli == "dipy_median_otsu"
+        else str(_stage_option(inputs=inputs, cli=cli, name="method")).lower()
+    )
     bvals, b0_threshold = _bvals(inputs=inputs, io_config=io_config)
     mask, affine = _load_volume(path=outputs["out_mask"])
     mask = mask > 0
@@ -1389,6 +1456,12 @@ def qc_brain_mask(*, outputs, inputs, io_config):
     volume_ml = float(mask.sum() * voxel_volume / 1000)
     fov_max = QC_THRESHOLDS["mask_fov_fraction"]
     metrics = [
+        _metric(
+            name="Masking method",
+            value=MASK_METHOD_LABELS.get(method, method),
+            help="Method that computed the brain mask, set by the 'method' "
+            "option of dipy_brain_mask.",
+        ),
         _metric(
             name="Mask voxels",
             value=int(mask.sum()),
@@ -1424,9 +1497,14 @@ def qc_brain_mask(*, outputs, inputs, io_config):
             measures={"fov_fraction": fraction},
         ),
     ]
+    background = (
+        "mean b0"
+        if nib.load(_first_path(value=inputs["input_files"])).ndim == 4
+        else "input image"
+    )
     figures = [
         _mosaic(
-            title="Brain mask contour over the mean b0",
+            title=f"Brain mask contour over the {background}",
             volumes=[
                 _mean_b0(
                     path=inputs["input_files"],
@@ -1434,7 +1512,7 @@ def qc_brain_mask(*, outputs, inputs, io_config):
                     b0_threshold=b0_threshold,
                 )
             ],
-            labels=["mean b0"],
+            labels=[background],
             overlay=mask,
         )
     ]
@@ -1465,6 +1543,7 @@ def _maps_qc(*, outputs, mask, keys):
             title="Metric maps",
             volumes=list(volumes.values()),
             labels=list(volumes.keys()),
+            cmaps=[METRIC_COLORMAPS.get(k.lower()) for k in volumes],
         ),
     ]
     return metrics, figures
@@ -1541,6 +1620,19 @@ def qc_dti(*, outputs, inputs, io_config):
     )
 
     evals_path, evecs_path = outputs.get("out_eval", ""), outputs.get("out_evec", "")
+    fa_path = outputs.get("out_fa", "")
+    if _is_nifti(path=fa_path) and _is_nifti(path=evecs_path):
+        fa = np.clip(np.nan_to_num(_load_volume(path=fa_path)[0]), 0, 1) * mask
+        rgb = color_fa(fa, _load_volume(path=evecs_path)[0])
+        bright = np.percentile(rgb.max(-1)[mask], 95) if mask.any() else 1.0
+        figures.append(
+            _mosaic(
+                title="Direction-encoded color FA (red: left-right, green: "
+                "anterior-posterior, blue: inferior-superior)",
+                volumes=[np.clip(rgb / (bright or 1.0), 0, 1)],
+                labels=["color FA"],
+            )
+        )
     if not (_is_nifti(path=evals_path) and _is_nifti(path=evecs_path)):
         return metrics, figures
     bvals, bvecs, b0_threshold = _gradients(inputs=inputs, io_config=io_config)
@@ -1577,6 +1669,7 @@ def qc_dti(*, outputs, inputs, io_config):
             title="Tensor fit residual (NRMSE)",
             volumes=[_scatter(values=nrmse, mask=mask)],
             labels=["NRMSE"],
+            cmaps=[METRIC_COLORMAPS["nrmse"]],
         )
     )
     outlier_metrics, outlier_figures, summary = _volume_outliers(
@@ -1725,7 +1818,10 @@ def qc_force(*, outputs, inputs, io_config):
     if volumes:
         figures.append(
             _mosaic(
-                title="Match uncertainty and ambiguity", volumes=volumes, labels=labels
+                title="Match uncertainty and ambiguity",
+                volumes=volumes,
+                labels=labels,
+                cmaps=[METRIC_COLORMAPS[label] for label in labels],
             )
         )
     fibers_path, fa_path = outputs.get("out_num_fibers", ""), outputs.get("out_fa", "")
@@ -1770,6 +1866,7 @@ def qc_force(*, outputs, inputs, io_config):
                     title="Signal matching error (NRMSE)",
                     volumes=[_scatter(values=nrmse, mask=mask)],
                     labels=["NRMSE"],
+                    cmaps=[METRIC_COLORMAPS["nrmse"]],
                 )
             )
     return metrics, figures
@@ -2500,11 +2597,16 @@ def qc_motion(*, outputs, inputs, io_config):
         ),
         _metric(
             name="Largest head rotation",
-            value=f"{turn[worst_turn]:.2f} (volume {worst_turn})",
+            value=f"{turn[worst_turn]:.2f} "
+            f"({ROTATION_NAMES[int(np.argmax(np.abs(rotations[worst_turn])))]}, "
+            f"volume {worst_turn})",
             unit="deg",
             ok=bool(turn[worst_turn] <= rot_max),
             rule=f"≤ {rot_max:g} deg",
-            help="Largest tilt or turn of the head relative to the first volume.",
+            help="Largest rotation of the head relative to the first volume: "
+            "pitch nods it (about the left-right axis), roll tilts it to a "
+            "shoulder (about the front-back axis), yaw turns it (about the "
+            "up-down axis).",
             measures={"rotation_deg": float(turn[worst_turn])},
         ),
         _metric(
@@ -2631,15 +2733,21 @@ def qc_align(*, outputs, inputs, io_config):
         _, _, angles, translate, _ = decompose_matrix(np.loadtxt(affine_path))
         metrics += [
             _metric(
-                name="Translation",
+                name="Translation (x, y, z)",
                 value=_fmt(values=translate),
                 unit="mm",
                 measures={"translation_mm": float(np.linalg.norm(translate))},
             ),
             _metric(
                 name="Rotation",
-                value=_fmt(values=np.degrees(angles)),
+                value=", ".join(
+                    f"{name} {angle:.3g}"
+                    for name, angle in zip(ROTATION_NAMES, np.degrees(angles))
+                ),
                 unit="deg",
+                help="Pitch nods the head (about the left-right axis), roll "
+                "tilts it to a shoulder (about the front-back axis), yaw turns "
+                "it (about the up-down axis).",
                 measures={"rotation_deg": float(np.abs(np.degrees(angles)).max())},
             ),
         ]
@@ -2776,7 +2884,7 @@ QC_FUNCS = {
     "dipy_reslice": qc_reslice,
     "dipy_extract_b0": qc_b0_extraction,
     "dipy_brain_mask": qc_brain_mask,
-    "dipy_median_otsu": qc_brain_mask,
+    "dipy_median_otsu": functools.partial(qc_brain_mask, cli="dipy_median_otsu"),
     "dipy_fit_dti": qc_dti,
     "dipy_fit_force": qc_force,
     "dipy_track": qc_tracking,

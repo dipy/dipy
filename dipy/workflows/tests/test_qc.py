@@ -118,6 +118,10 @@ def test_brain_mask_qc():
             io_config=paths,
         )
         statuses = _statuses(result)
+        npt.assert_equal(
+            _metric_value(result, "Masking method"),
+            qc.MASK_METHOD_LABELS["mindgrab"],
+        )
         assert statuses["Connected components"] == "WARN"
         assert statuses["Fraction of field of view"] == "PASS"
         assert result["status"] == "WARN"
@@ -1073,6 +1077,9 @@ def test_median_otsu_gets_brain_mask_qc(tmp_path):
     )
     assert result["status"] != "ERROR", result["error"]
     assert _statuses(result)["Connected components"] == "PASS"
+    npt.assert_equal(
+        _metric_value(result, "Masking method"), qc.MASK_METHOD_LABELS["median_otsu"]
+    )
 
 
 def test_b0_extraction_qc_on_3d_input(tmp_path):
@@ -1356,6 +1363,7 @@ def test_motion_qc_explains_head_motion(tmp_path):
     )
     statuses = _statuses(result)
     assert _metric_value(result, "Volumes that moved more than 0.5 mm") == "4, 5"
+    assert "volume 0)" in _metric_value(result, "Largest head rotation")
     assert statuses["Volumes that moved more than 0.5 mm"] == "WARN"
     assert statuses["Largest head shift"] == "PASS"
     assert all(m.get("help") for m in result["metrics"])

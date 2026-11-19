@@ -139,13 +139,6 @@ input_files = "${bias_correction.out_corrected}"
 order = "lanczos2"
 
 [[pipeline]]
-name = "b0_extraction"
-cli = "dipy_extract_b0"
-input_files = "${reslice.out_resliced}"
-bvalues_files = "${io.bvals}"
-b0_threshold = 50
-
-[[pipeline]]
 name = "brain_mask"
 cli = "dipy_brain_mask"
 input_files = "${reslice.out_resliced}"
@@ -154,6 +147,13 @@ median_radius = 2
 numpass = 5
 finalize_mask = true
 save_masked = true
+
+[[pipeline]]
+name = "b0_extraction"
+cli = "dipy_extract_b0"
+input_files = "${brain_mask.out_masked}"
+bvalues_files = "${io.bvals}"
+b0_threshold = 50
 """)
 
 # =============================================================================
@@ -414,13 +414,6 @@ input_files = "${bias_correction.out_corrected}"
 order = "lanczos2"
 
 [[pipeline]]
-name = "b0_extraction"
-cli = "dipy_extract_b0"
-input_files = "${reslice.out_resliced}"
-bvalues_files = "${io.bvals}"
-b0_threshold = 50
-
-[[pipeline]]
 name = "brain_mask"
 cli = "dipy_brain_mask"
 input_files = "${reslice.out_resliced}"
@@ -430,12 +423,32 @@ numpass = 5
 finalize_mask = true
 save_masked = true
 
+# Read from the skull-stripped DWI: the b0 is the static image of the T1
+# registration, which has to see brain only on both sides. Skull and scalp
+# are bright on the T1 and dark on the b0, and would pull the alignment.
+[[pipeline]]
+name = "b0_extraction"
+cli = "dipy_extract_b0"
+input_files = "${brain_mask.out_masked}"
+bvalues_files = "${io.bvals}"
+b0_threshold = 50
+
 # T1 to diffusion space, skipped when no T1 image is given.
+[[pipeline]]
+name = "t1_brain_mask"
+cli = "dipy_brain_mask"
+input_files = "${io.t1w}"
+finalize_mask = true
+save_masked = true
+out_mask = "t1w_brain_mask.nii.gz"
+out_masked = "t1w_brain.nii.gz"
+optional = true
+
 [[pipeline]]
 name = "t1_registration"
 cli = "dipy_align_affine"
 static_image_files = "${b0_extraction.out_b0}"
-moving_image_files = "${io.t1w}"
+moving_image_files = "${t1_brain_mask.out_masked}"
 transform = "rigid"
 out_moved = "t1w_dwispace.nii.gz"
 out_affine = "t1w_to_dwi_affine.txt"

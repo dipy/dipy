@@ -1330,7 +1330,8 @@ def test_full_pipeline_skips_t1_registration_without_t1():
             {
                 **no_opposite_pe,
                 "synb0_correction": "no value for io.pe_dir, io.t1w",
-                "t1_registration": "no value for io.t1w",
+                "t1_brain_mask": "no value for io.t1w",
+                "t1_registration": "needs the skipped stage(s) t1_brain_mask",
             },
         )
 
