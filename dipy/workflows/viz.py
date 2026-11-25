@@ -191,7 +191,7 @@ class SkylineFlow(Workflow):
             shm_coeffs=odfs,
             sh_basis=sh_basis,
             is_cluster=cluster,
-            is_light_version=not streamlines_as_tubes,
+            streamlines_as_tubes=streamlines_as_tubes,
             glass_brain=glass_brain,
             bg_color=bg_color,
             tract_colors=tract_colors,
