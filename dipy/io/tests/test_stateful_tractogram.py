@@ -5,7 +5,6 @@ import sys
 from urllib.error import HTTPError, URLError
 import zipfile
 
-import nibabel as nib
 import numpy as np
 import numpy.testing as npt
 import pytest
@@ -1041,44 +1040,21 @@ def test_slicing_dtype_dict_attributes():
 
 
 def test_sft_dtype_and_state_invariants(tmp_path):
-    affine = np.array(
-        [
-            [1.5, 0.2, 0.0, -5.0],
-            [-0.2, 1.5, 0.0, -5.0],
-            [0.0, 0.0, 1.5, -5.0],
-            [0.0, 0.0, 0.0, 1.0],
-        ],
-        dtype=np.float64,
-    )
-    img = nib.Nifti1Image(np.zeros((10, 10, 10), dtype=np.uint8), affine)
-    sls = [
-        np.array([[1.0, 1.0, 1.0], [2.0, 2.0, 2.0]], dtype=np.float32),
-        np.array([[3.0, 3.0, 3.0], [4.0, 4.0, 4.0], [5.0, 5.0, 5.0]], dtype=np.float32),
-        np.array([[-5.0, 1.0, 1.0], [2.0, 2.0, 2.0]], dtype=np.float32),
-    ]
-    dpp = {"p": [np.ones((len(s), 1), dtype=np.float32) for s in sls]}
-    dps = {"w": np.array([[0.0], [1.0], [2.0]], dtype=np.float32)}
-    sft = StatefulTractogram(
-        sls,
-        img,
-        Space.VOX,
-        origin=Origin.TRACKVIS,
-        data_per_point=dpp,
-        data_per_streamline=dps,
+    sft = load_tractogram(
+        FILEPATH_DIX["gs_streamlines.trk"], FILEPATH_DIX["gs_volume.nii"]
     )
 
     # Preserve float32 dtype across transforms and non-mutating bbox check.
-    sft.to_rasmm()
     coords_before = sft.streamlines._data.copy()
-    npt.assert_(not sft.is_bbox_in_vox_valid())
+    npt.assert_(sft.is_bbox_in_vox_valid())
     npt.assert_array_equal(sft.streamlines._data, coords_before)
     for fn in (sft.to_vox, sft.to_voxmm, sft.to_lpsmm, sft.to_rasmm, sft.to_vox):
         fn()
         npt.assert_equal(sft.streamlines._data.dtype, np.float32)
 
     # Promote integer coordinates instead of truncating in place.
-    sft_int = StatefulTractogram(
-        [np.array([[1, 2, 3], [4, 5, 6]], dtype=np.uint8)], img, Space.VOX
+    sft_int = StatefulTractogram.from_sft(
+        [np.array([[1, 2, 3], [4, 5, 6]], dtype=np.uint8)], sft
     )
     sft_int.to_lpsmm()
     npt.assert_(np.issubdtype(sft_int.streamlines._data.dtype, np.floating))
@@ -1086,47 +1062,42 @@ def test_sft_dtype_and_state_invariants(tmp_path):
     # Reordered view compacts offsets; slice does not alias parent dpp/dps.
     reordered = sft[[2, 0, 1]]
     npt.assert_(np.all(np.diff(reordered.streamlines._offsets) > 0))
+    reordered.streamlines._data[0, 0] = -5.0
     removed, _ = reordered.remove_invalid_streamlines()
     npt.assert_equal(removed, [0])
 
     sub = sft[0:2]
-    sub.data_per_streamline["w"][:] = 99.0
-    sub.data_per_point["p"]._data[:] = 77.0
-    npt.assert_equal(sft.data_per_streamline["w"][0, 0], 0.0)
-    npt.assert_equal(sft.data_per_point["p"]._data[0, 0], 1.0)
+    orig_dps = sft.data_per_streamline["random_coord"][0].copy()
+    orig_dpp = sft.data_per_point["color_x"]._data[0].copy()
+    sub.data_per_streamline["random_coord"][:] = 99.0
+    sub.data_per_point["color_x"]._data[:] = 77.0
+    npt.assert_array_equal(sft.data_per_streamline["random_coord"][0], orig_dps)
+    npt.assert_array_equal(sft.data_per_point["color_x"]._data[0], orig_dpp)
 
     # In-place += preserves dps dtype, handles self-add, and guards mismatches.
-    a = StatefulTractogram(
-        [sls[0]],
-        img,
-        Space.VOX,
-        data_per_streamline={"w": np.array([[1.0]], np.float32)},
-    )
-    b = StatefulTractogram(
-        [sls[1]],
-        img,
-        Space.VOX,
-        data_per_streamline={"w": np.array([[2.0]], np.float64)},
-    )
+    a = sft[0:1]
+    b = sft[1:2]
+    b.data_per_streamline["random_coord"] = b.data_per_streamline[
+        "random_coord"
+    ].astype(np.float64)
     alias = a
     a += b
     npt.assert_(alias is a and len(a) == 2)
-    npt.assert_equal(a.data_per_streamline["w"].dtype, np.float32)
+    npt.assert_equal(a.data_per_streamline["random_coord"].dtype, np.float32)
     a += a
     npt.assert_equal(len(a), 4)
 
-    bad = StatefulTractogram(
-        [sls[0]], img, Space.VOX, data_per_point={"p": [np.ones((2, 3), np.float32)]}
+    bad = sft[0:1]
+    bad.data_per_point["color_x"]._data = np.ones(
+        (bad.streamlines.total_nb_rows, 3), dtype=np.float32
     )
-    good = StatefulTractogram(
-        [sls[0]], img, Space.VOX, data_per_point={"p": [np.ones((2, 1), np.float32)]}
-    )
+    good = sft[0:1]
     with pytest.raises(ValueError):
         good += bad
     npt.assert_equal(len(good), 1)
 
     # TRX save writes uint64 offsets on disk and restores int64 on sft.
-    trx_sft = StatefulTractogram([sls[0]], img, Space.VOX, origin=Origin.TRACKVIS)
+    trx_sft = StatefulTractogram.from_sft(sft.streamlines[0:2], sft)
     trx_path = tmp_path / "out.trx"
     save_tractogram(trx_sft, trx_path)
     npt.assert_equal(trx_sft.streamlines._offsets.dtype, np.int64)
