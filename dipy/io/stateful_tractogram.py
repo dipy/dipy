@@ -55,10 +55,11 @@ def _ensure_float_positions(streamlines):
 
 def _apply_affine_inplace(streamlines, affine):
     # Transform points in chunks to preserve dtype and limit peak RAM.
-    _ensure_float_positions(streamlines)
     data = streamlines._data
     if data.size == 0 or np.array_equal(affine, np.eye(4)):
         return
+    _ensure_float_positions(streamlines)
+    data = streamlines._data
     work_dtype = np.result_type(data.dtype, np.float32)
     rot = np.ascontiguousarray(affine[:3, :3].T, dtype=work_dtype)
     trans = np.asarray(affine[:3, 3], dtype=work_dtype)
@@ -673,7 +674,7 @@ class StatefulTractogram:
         output : bool
             Are the streamlines within the volume of the associated reference
         """
-        if not self.streamlines:
+        if not self.streamlines or self._tractogram.streamlines._data.size == 0:
             return True
 
         data = self._tractogram.streamlines._data
@@ -877,6 +878,7 @@ class StatefulTractogram:
         """Unsafe function to transform vertices"""
         if self._space == Space.LPSMM:
             if self._tractogram.streamlines._data.size > 0:
+                _ensure_float_positions(self._tractogram.streamlines)
                 self._tractogram.streamlines._data[:, :2] *= -1
             self._space = Space.RASMM
             logger.debug("Moved vertices from lpsmm to rasmm.")
@@ -887,6 +889,7 @@ class StatefulTractogram:
         """Unsafe function to transform vertices"""
         if self._space == Space.RASMM:
             if self._tractogram.streamlines._data.size > 0:
+                _ensure_float_positions(self._tractogram.streamlines)
                 self._tractogram.streamlines._data[:, :2] *= -1
             self._space = Space.LPSMM
             logger.debug("Moved vertices from lpsmm to rasmm.")

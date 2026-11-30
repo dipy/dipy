@@ -417,8 +417,6 @@ def save_tractogram(
                 if offsets.min() < 0:
                     raise ValueError("TRX offsets cannot contain negative values.")
                 target_dtype = np.uint64 if offsets.dtype.itemsize > 4 else np.uint32
-                if offsets.max() > np.iinfo(target_dtype).max:
-                    target_dtype = np.uint64
             logger.warning(
                 "TRX requires uint32/uint64 offsets; casting %s to %s.",
                 offsets.dtype,
