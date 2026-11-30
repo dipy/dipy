@@ -396,7 +396,9 @@ def get_reference_info(reference):
             header = nib.streamlines.load(reference, lazy_load=True).header
             is_trk = True
         elif ext == ".trx":
-            header = trx_file_memmap.load(reference).header
+            trx_obj = trx_file_memmap.load(reference)
+            header = trx_obj.header
+            trx_obj.close()
             is_trx = True
     elif isinstance(reference, trx_file_memmap.TrxFile):
         header = reference.header

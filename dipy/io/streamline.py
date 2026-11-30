@@ -529,11 +529,10 @@ def load_tractogram(
         sft = trx_obj.to_sft()
         trx_obj.close()
     else:
-        sft = StatefulTractogram(
+        # Attach loaded streamlines directly to avoid an extra full copy.
+        sft = StatefulTractogram([], reference, from_space, origin=from_origin)
+        sft._tractogram = Tractogram(
             streamlines,
-            reference,
-            from_space,
-            origin=from_origin,
             data_per_point=data_per_point,
             data_per_streamline=data_per_streamline,
         )

@@ -914,7 +914,7 @@ def test_init_dtype_dict_attributes():
         FILEPATH_DIX["gs_streamlines.trk"], FILEPATH_DIX["gs_volume.nii"]
     )
     dtype_dict = {
-        "positions": np.float64,
+        "positions": np.float32,
         "offsets": np.int_,
         "dpp": {"color_x": np.float32, "color_y": np.float32, "color_z": np.float32},
         "dps": {"random_coord": np.float32},
