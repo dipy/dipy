@@ -31,7 +31,8 @@ from dipy.io.gradients import read_bvals_bvecs
 from dipy.io.image import load_nifti, save_nifti
 from dipy.io.stateful_tractogram import Space, StatefulTractogram
 from dipy.io.streamline import save_tractogram
-from dipy.reconst.dti import TensorModel, tensor_prediction
+from dipy.reconst.dti import TensorModel, fractional_anisotropy, tensor_prediction
+from dipy.testing.decorators import set_random_number_generator
 from dipy.workflows import qc, report
 from dipy.workflows.cli import cli_flows
 from dipy.workflows.combined_workflow import (
@@ -1005,6 +1006,91 @@ def test_dti_qc_uses_stage_gradients(tmp_path):
     assert _metric_value(stage, name) < _metric_value(io_only, name)
 
 
+def test_dti_qc_counts_nonfinite_map_voxels(tmp_path):
+    paths = _dti_phantom(tmp_path)
+    mask, affine = load_nifti(paths["mask"])
+    mask = mask > 0
+    fa = np.where(mask, 0.3, 0).astype(np.float32)
+    inputs = {"input_files": paths["dwi"], "mask_files": paths["mask"]}
+    name = "Brain voxels with NaN or infinite map values"
+    rules = stage_rules(cli="dipy_fit_dti")
+
+    def check(volume):
+        path = str(tmp_path / "fa.nii.gz")
+        save_nifti(path, volume, affine)
+        return qc.apply_rules(
+            qc=qc.run_stage_qc(
+                cli="dipy_fit_dti",
+                outputs={"out_fa": path},
+                inputs=inputs,
+                io_config={},
+            ),
+            rules=rules,
+        )
+
+    result = check(fa)
+    assert _metric_value(result, name) == "FA 0"
+    assert _statuses(result)[name] == "PASS"
+    assert not result["broken"]
+
+    fa[~mask] = np.nan
+    assert not check(fa)["broken"]
+
+    inside = np.argwhere(mask)
+    fa[tuple(inside[: len(inside) // 10].T)] = np.nan
+    fa[tuple(inside[-1])] = np.inf
+    result = check(fa)
+    assert _metric_value(result, name) == f"FA {len(inside) // 10 + 1}"
+    assert _statuses(result)[name] == "WARN"
+    assert [r["rule"] for r in result["broken"]] == ["max_nonfinite_fraction"]
+
+
+def test_dti_qc_measures_snr_in_corpus_callosum(tmp_path):
+    paths = _dti_phantom(tmp_path)
+    evals, affine = load_nifti(paths["evals"])
+    fa = str(tmp_path / "fa.nii.gz")
+    save_nifti(fa, fractional_anisotropy(evals).astype(np.float32), affine)
+    outputs = {"out_fa": fa, "out_eval": paths["evals"], "out_evec": paths["evecs"]}
+    inputs = {
+        "input_files": paths["dwi"],
+        "mask_files": paths["mask"],
+        "bvalues_files": paths["bvals"],
+        "bvectors_files": paths["bvecs"],
+    }
+    name = "b0 SNR in the corpus callosum"
+    rules = stage_rules(cli="dipy_fit_dti")
+
+    def check(dwi):
+        return qc.apply_rules(
+            qc=qc.run_stage_qc(
+                cli="dipy_fit_dti",
+                outputs=outputs,
+                inputs={**inputs, "input_files": dwi},
+                io_config={},
+            ),
+            rules=rules,
+        )
+
+    result = check(paths["dwi"])
+    npt.assert_allclose(_metric_value(result, name), 1000 / (20 / np.sqrt(2)), rtol=0.2)
+    assert _statuses(result)[name] == "PASS"
+    shells = _metric_value(
+        result, "Diffusion-weighted SNR in the corpus callosum (worst – best)"
+    )
+    worst, best = map(float, shells.removeprefix("b=1000: ").split(" – "))
+    assert worst < best
+
+    data, _ = load_nifti(paths["dwi"])
+    rng = np.random.default_rng(3)
+    data[..., :2] += rng.normal(scale=800, size=data[..., :2].shape)
+    noisy = str(tmp_path / "noisy.nii.gz")
+    save_nifti(noisy, data.astype(np.float32), affine)
+    result = check(noisy)
+    assert _metric_value(result, name) < rules["min_snr_cc_b0"]
+    assert _statuses(result)[name] == "WARN"
+    assert "min_snr_cc_b0" in [r["rule"] for r in result["broken"]]
+
+
 def test_dti_residual_matches_full_volume_computation(tmp_path):
     paths = _dti_phantom(tmp_path)
     result = qc.run_stage_qc(
@@ -1313,6 +1399,109 @@ def test_info_qc_reports_gradients_and_acquisition(tmp_path):
     assert _statuses(result)["b-values"] == "FAIL"
 
 
+def test_info_qc_measures_neighboring_dwi_correlation(tmp_path):
+    paths = _phantom(tmp_path)
+    inputs = {"input_files": [paths["dwi"], paths["bvals"], paths["bvecs"]]}
+    name = "Neighboring DWI correlation (NDC)"
+    rules = stage_rules(cli="dipy_info")
+
+    result = qc.apply_rules(
+        qc=qc.run_stage_qc(cli="dipy_info", outputs={}, inputs=inputs, io_config={}),
+        rules=rules,
+    )
+    ndc = _metric_value(result, name)
+    assert ndc >= qc.QC_THRESHOLDS["ndc"]
+    assert _statuses(result)[name] == "PASS"
+    assert not result["broken"]
+
+    scaled = str(tmp_path / "scaled.bvec")
+    np.savetxt(scaled, 2 * np.loadtxt(paths["bvecs"]), fmt="%.6f")
+    result = qc.run_stage_qc(
+        cli="dipy_info",
+        outputs={},
+        inputs={"input_files": [paths["dwi"], paths["bvals"], scaled]},
+        io_config={},
+    )
+    npt.assert_almost_equal(_metric_value(result, name), ndc)
+
+    data, affine = load_nifti(paths["dwi"])
+    rng = np.random.default_rng(0)
+    data[..., 2:] = rng.permuted(data[..., 2:].reshape(-1, 12), axis=0).reshape(
+        data[..., 2:].shape
+    )
+    shuffled = str(tmp_path / "shuffled.nii.gz")
+    save_nifti(shuffled, data, affine)
+    result = qc.apply_rules(
+        qc=qc.run_stage_qc(
+            cli="dipy_info",
+            outputs={},
+            inputs={"input_files": [shuffled, paths["bvals"], paths["bvecs"]]},
+            io_config={},
+        ),
+        rules=rules,
+    )
+    assert _metric_value(result, name) < rules["min_ndc"]
+    assert _statuses(result)[name] == "WARN"
+    assert "min_ndc" in [r["rule"] for r in result["broken"]]
+
+
+def test_info_qc_flags_outlier_slices(tmp_path):
+    paths = _phantom(tmp_path)
+    data, affine = load_nifti(paths["dwi"])
+    brain = data[..., 0] > 500
+    rng = np.random.default_rng(1)
+    data[..., 2:] = brain[..., None] * 450 + np.abs(
+        rng.normal(scale=20, size=data[..., 2:].shape)
+    )
+    name = "Volumes with outlier slices (dropout or spikes)"
+    rules = stage_rules(cli="dipy_info")
+
+    def broken(result):
+        return [r["rule"] for r in result["broken"]]
+
+    def check(volume, sidecar=None):
+        path = tmp_path / "dwi.nii.gz"
+        save_nifti(str(path), volume, affine)
+        json_path = tmp_path / "dwi.json"
+        json_path.unlink(missing_ok=True)
+        if sidecar:
+            json_path.write_text(json.dumps(sidecar), encoding="utf-8")
+        return qc.apply_rules(
+            qc=qc.run_stage_qc(
+                cli="dipy_info",
+                outputs={},
+                inputs={"input_files": [str(path), paths["bvals"], paths["bvecs"]]},
+                io_config={},
+            ),
+            rules=rules,
+        )
+
+    result = check(data)
+    assert _metric_value(result, name) == "none"
+    assert _statuses(result)[name] == "PASS"
+
+    dropout = data.copy()
+    dropout[:, :, 8, 5] *= 0.4
+    result = check(dropout)
+    assert _metric_value(result, name) == "5 (slice 8)"
+    assert _statuses(result)[name] == "WARN"
+    assert "max_slice_outlier_fraction" not in broken(result)
+
+    dropout[:, :, 7, 9] *= 1.6
+    assert _metric_value(check(dropout), name) == "5 (slice 8); 9 (slice 7)"
+
+    dropout[:, :, 4:12, 2:] *= 0.4
+    dropout[..., 2:4] = data[..., 2:4]
+    result = check(dropout)
+    assert "max_slice_outlier_fraction" in broken(result)
+
+    sagittal = data.copy()
+    sagittal[12, :, :, 5] *= 0.4
+    assert _metric_value(check(sagittal), name) == "none"
+    result = check(sagittal, sidecar={"SliceEncodingDirection": "i-"})
+    assert _metric_value(result, name) == "5 (slice 12)"
+
+
 def test_denoise_qc_names_the_algorithm(tmp_path):
     paths = _phantom(tmp_path)
     inputs = {"input_files": paths["dwi"], "bvalues_files": paths["bvals"]}
@@ -1382,6 +1571,30 @@ def test_motion_qc_explains_head_motion(tmp_path):
     )
     assert _statuses(result)["Mean framewise displacement"] == "INFO"
     assert "two decimals" in result["summary"]
+    checked = qc.apply_rules(qc=result, rules={"max_mean_fd_mm": 1.0})
+    assert checked["rules"][0]["ok"] is None
+
+
+def test_motion_qc_mean_framewise_displacement_rule(tmp_path):
+    affines = [np.eye(4) for _ in range(5)]
+    for k in range(1, 5):
+        affines[k][:3, 3] = [1.5123 * (k % 2), 0, 0]
+    path = str(tmp_path / "affine.txt")
+    _write_motion_affines(path, affines)
+    result = qc.apply_rules(
+        qc=qc.run_stage_qc(
+            cli="dipy_correct_motion",
+            outputs={"out_affine": path},
+            inputs={},
+            io_config={},
+        ),
+        rules=stage_rules(cli="dipy_correct_motion"),
+    )
+    npt.assert_almost_equal(
+        _metric_value(result, "Mean framewise displacement"), 1.5123
+    )
+    assert _statuses(result)["Mean framewise displacement"] == "WARN"
+    assert [r["rule"] for r in result["broken"]] == ["max_mean_fd_mm"]
 
 
 def test_align_qc_overlays_the_images(tmp_path):
@@ -1511,3 +1724,32 @@ def test_one_skyline_button_opens_every_output(tmp_path):
     assert skyline_targets(url) == volumes
     assert "Open all 2 files in Skyline" in items
     assert items.count("<button") == 1
+
+
+@set_random_number_generator(0)
+def test_volume_outliers_compare_each_shell(rng=None):
+    # a low b shell keeps more signal, hence larger residuals, than the others
+    bvals = np.array([0] * 2 + [300] * 6 + [1000] * 10 + [2000] * 10, dtype=float)
+    noise = np.where(bvals == 300, 30.0, 10.0)
+    predicted = np.full((2000, bvals.size), 500.0)
+    measured = predicted + rng.normal(size=predicted.shape) * noise
+
+    metrics, _, _ = qc._volume_outliers(
+        measured=measured,
+        predicted=predicted,
+        bvals=bvals,
+        b0_threshold=50,
+        fit_method="WLS",
+    )
+    npt.assert_equal(metrics[0]["value"], "none")
+
+    measured[:600, 20] += 200
+    metrics, _, _ = qc._volume_outliers(
+        measured=measured,
+        predicted=predicted,
+        bvals=bvals,
+        b0_threshold=50,
+        fit_method="WLS",
+    )
+    assert metrics[0]["value"].startswith("20 (")
+    npt.assert_almost_equal(metrics[0]["measures"]["outlier_volumes"], 1 / 26)

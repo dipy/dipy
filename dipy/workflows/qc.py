@@ -35,7 +35,9 @@ from dipy.io.gradients import read_bvals_bvecs
 from dipy.io.image import load_nifti
 from dipy.io.streamline import load_tractogram
 from dipy.reconst.dti import color_fa, tensor_prediction
+from dipy.segment.mask import bounding_box, clean_cc_mask
 from dipy.segment.threshold import otsu
+from dipy.stats.qc import neighboring_dwi_correlation
 from dipy.tracking.streamline import set_number_of_points
 from dipy.tracking.utils import length
 from dipy.utils.logging import logger
@@ -76,6 +78,10 @@ QC_THRESHOLDS = {
     "motion_large_fd_mm": 2.0,
     "long_streamline_mm": 50.0,
     "white_matter_fa": 0.4,
+    "ndc": 0.4,
+    "slice_outlier_z": 4.0,
+    "slice_outlier_change": 0.2,
+    "cc_snr_b0": 5.0,
 }
 
 # Radius, in mm, of the sphere on which rotations are turned into
@@ -925,13 +931,19 @@ def _streamlines_figure(
 
 @_optional_figure
 def _volume_bars(*, title, values, flagged, ylabel, threshold=None, note=None):
-    """Bar chart of one value per volume, flagged volumes highlighted."""
+    """Bar chart of one value per volume, flagged volumes highlighted.
+
+    ``threshold`` is one value, or one per volume drawn as a step line (NaN
+    where a volume has none).
+    """
     fig = mpl_figure.Figure(figsize=(max(5, 0.25 * len(values)), 2.8))
     ax = fig.subplots()
     index = np.arange(len(values))
     colors = np.where(flagged, "#D62728", "#7F8C9B")
     ax.bar(index, values, color=colors)
-    if threshold is not None:
+    if np.ndim(threshold):
+        ax.step(index, threshold, where="mid", color="#D62728", linestyle="--")
+    elif threshold is not None:
         ax.axhline(threshold, color="#D62728", linestyle="--", linewidth=1)
     ax.set_xlabel("volume index")
     ax.set_ylabel(ylabel)
@@ -1519,21 +1531,58 @@ def qc_brain_mask(*, outputs, inputs, io_config, cli="dipy_brain_mask"):
     return metrics, figures
 
 
+def _nonfinite_maps_metric(*, counts, n_voxels):
+    """Brain voxels where a scalar map is NaN or infinite.
+
+    Parameters
+    ----------
+    counts : dict
+        ``map name -> count`` of non-finite voxels inside the brain mask.
+    n_voxels : int
+        Voxels of the brain mask.
+
+    Returns
+    -------
+    dict
+        Metric record, measuring the fraction of the brain mask for the
+        worst map.
+    """
+    worst = max(counts.values())
+    return _metric(
+        name="Brain voxels with NaN or infinite map values",
+        value=", ".join(f"{name} {count}" for name, count in counts.items()),
+        ok=worst == 0,
+        rule="= 0",
+        help="Voxels where the model fit failed. Range checks and "
+        "histograms leave them out, and they propagate through later "
+        "stages.",
+        measures={"nonfinite_fraction": worst / n_voxels if n_voxels else 0.0},
+    )
+
+
 def _maps_qc(*, outputs, mask, keys):
     """Range metrics, histograms and mosaic of scalar diffusion maps."""
-    metrics, values, volumes = [], {}, {}
+    metrics, values, volumes, nonfinite = [], {}, {}, {}
     for key in keys:
         path = outputs.get(f"out_{key}", "")
         if not _is_nifti(path=path):
             continue
         data, _ = _load_volume(path=path)
-        vals = data[mask & np.isfinite(data)]
+        finite = np.isfinite(data)
+        nonfinite[key.upper()] = int(np.count_nonzero(mask & ~finite))
+        vals = data[mask & finite]
         if not vals.size:
             continue
         values[key.upper()] = vals
         volumes[key.upper()] = np.nan_to_num(data * mask)
         metrics += _map_metrics(
             name=key.upper(), values=vals, bounds=METRIC_RANGES[key]
+        )
+    if nonfinite:
+        metrics.append(
+            _nonfinite_maps_metric(
+                counts=nonfinite, n_voxels=int(np.count_nonzero(mask))
+            )
         )
     if not values:
         return metrics, []
@@ -1584,6 +1633,114 @@ def _scatter(*, values, mask):
     return volume
 
 
+def _corpus_callosum(*, rgb, mask):
+    """Corpus callosum: left-right fibers in the middle of the brain.
+
+    As in the DIPY example on SNR in the corpus callosum, the voxels of the
+    central half of the brain-mask bounding box whose color FA is mostly
+    red (R ≥ 0.6, G and B ≤ 0.1), reduced to their largest connected
+    component.
+
+    Parameters
+    ----------
+    rgb : ndarray
+        Color FA, the last axis holding R, G and B.
+    mask : ndarray of bool
+        Brain mask.
+
+    Returns
+    -------
+    ndarray of bool
+        Corpus callosum voxels, empty when none is found.
+    """
+    if not mask.any():
+        return np.zeros(mask.shape, dtype=bool)
+    mins, maxs = (np.array(bound) for bound in bounding_box(mask))
+    quarter = (maxs - mins) // 4
+    box = np.zeros(mask.shape, dtype=bool)
+    box[tuple(slice(lo, hi) for lo, hi in zip(mins + quarter, maxs - quarter))] = True
+    left_right = (
+        box & mask & (rgb[..., 0] >= 0.6) & (rgb[..., 1] <= 0.1) & (rgb[..., 2] <= 0.1)
+    )
+    if not left_right.any():
+        return left_right
+    return clean_cc_mask(left_right) > 0
+
+
+def _cc_snr_metrics(*, signal, bvals, bvecs, b0_threshold, shell_tol=100):
+    """SNR of the b0 and of each shell in the corpus callosum, as MRIQC.
+
+    The noise is the robust spread (normalized median absolute deviation)
+    of the mean b0 across the corpus callosum, a white matter region of
+    nearly uniform signal. A shell has its worst SNR along the gradient
+    closest to left-right, which the callosal fibers attenuate most, and
+    its best along the gradient furthest from it.
+
+    Parameters
+    ----------
+    signal : ndarray (n_voxels, n_volumes)
+        Signal of the corpus callosum voxels.
+    bvals : ndarray
+        b-values.
+    bvecs : ndarray
+        b-vectors.
+    b0_threshold : float
+        b-value at or below which a volume counts as a b0.
+    shell_tol : float
+        b-values closer than this belong to the same shell.
+
+    Returns
+    -------
+    list of dict
+        Metric records, empty when the corpus callosum is too small or
+        its b0 has no spread.
+    """
+    if signal.shape[0] < 10:
+        return []
+    b0 = _b0_indices(bvals=bvals, n_volumes=signal.shape[1], threshold=b0_threshold)
+    mean_b0 = signal[:, b0].mean(axis=1)
+    sigma = 1.4826 * float(np.median(np.abs(mean_b0 - np.median(mean_b0))))
+    if not sigma > 0:
+        return []
+    snr_b0 = float(mean_b0.mean()) / sigma
+    limit = QC_THRESHOLDS["cc_snr_b0"]
+    metrics = [
+        _metric(
+            name="b0 SNR in the corpus callosum",
+            value=snr_b0,
+            ok=snr_b0 >= limit,
+            rule=f"≥ {limit:g}",
+            help=f"Mean b0 signal of the {signal.shape[0]} corpus callosum "
+            "voxels over the spread of that signal across them. A low value "
+            "means noisy data, which biases FA upward and makes peaks noisy.",
+            measures={"snr_cc_b0": snr_b0},
+        )
+    ]
+    weighted = bvals > b0_threshold
+    if not weighted.any():
+        return metrics
+    norms = np.linalg.norm(bvecs, axis=1)
+    lateral = np.abs(bvecs[:, 0]) / np.where(norms > 0, norms, 1)
+    ranges = []
+    for shell in unique_bvals_tolerance(bvals[weighted], tol=shell_tol):
+        idx = get_bval_indices(bvals, shell, tol=shell_tol)
+        idx = idx[weighted[idx]]
+        means = signal[:, idx].mean(axis=0) / sigma
+        order = np.argsort(lateral[idx])
+        ranges.append(f"b={shell:g}: {means[order[-1]]:.1f} – {means[order[0]]:.1f}")
+    metrics.append(
+        _metric(
+            name="Diffusion-weighted SNR in the corpus callosum (worst – best)",
+            value="; ".join(ranges),
+            help="Per shell, the SNR along the gradient closest to left-right, "
+            "where the callosal fibers attenuate the signal most, and furthest "
+            "from it. Under about 2 the signal reaches the noise floor, which "
+            "is expected at high b-values for the worst direction.",
+        )
+    )
+    return metrics
+
+
 def qc_dti(*, outputs, inputs, io_config):
     """DTI metric ranges, tensor fit residual and badly fitting volumes.
 
@@ -1621,6 +1778,7 @@ def qc_dti(*, outputs, inputs, io_config):
 
     evals_path, evecs_path = outputs.get("out_eval", ""), outputs.get("out_evec", "")
     fa_path = outputs.get("out_fa", "")
+    rgb = None
     if _is_nifti(path=fa_path) and _is_nifti(path=evecs_path):
         fa = np.clip(np.nan_to_num(_load_volume(path=fa_path)[0]), 0, 1) * mask
         rgb = color_fa(fa, _load_volume(path=evecs_path)[0])
@@ -1637,6 +1795,14 @@ def qc_dti(*, outputs, inputs, io_config):
         return metrics, figures
     bvals, bvecs, b0_threshold = _gradients(inputs=inputs, io_config=io_config)
     measured = _load_volume(path=inputs["input_files"])[0][mask]
+    if rgb is not None:
+        cc = _corpus_callosum(rgb=rgb, mask=mask)
+        metrics += _cc_snr_metrics(
+            signal=measured[cc[mask]],
+            bvals=bvals,
+            bvecs=bvecs,
+            b0_threshold=b0_threshold,
+        )
     evals = _load_volume(path=evals_path)[0][mask]
     evecs = _load_volume(path=evecs_path)[0][mask]
     if _is_nifti(path=outputs.get("out_s0", "")):
@@ -1682,15 +1848,19 @@ def qc_dti(*, outputs, inputs, io_config):
     return metrics + outlier_metrics, figures + outlier_figures, summary
 
 
-def _volume_outliers(*, measured, predicted, bvals, b0_threshold, fit_method):
+def _volume_outliers(
+    *, measured, predicted, bvals, b0_threshold, fit_method, shell_tol=100
+):
     """Volumes the tensor model does not explain, by the RESTORE outlier rule.
 
     RESTORE treats a measurement as an outlier when it lies more than three
     noise standard deviations from the model prediction. The noise level is
-    the robust (median absolute deviation) spread of all diffusion-weighted
-    residuals. A volume corrupted as a whole, by motion during the readout,
-    signal dropout or table vibration, holds far more outliers than the
-    others.
+    the robust (median absolute deviation) spread of the residuals of each
+    shell, and each volume is compared with the others of its shell: a low
+    b-value keeps more signal, hence larger residuals, and the tensor fits
+    a high b-value worse. A volume corrupted as a whole, by motion during
+    the readout, signal dropout or table vibration, holds far more outliers
+    than the others of its shell.
 
     Parameters
     ----------
@@ -1702,6 +1872,8 @@ def _volume_outliers(*, measured, predicted, bvals, b0_threshold, fit_method):
         b-value at or below which a volume counts as a b0.
     fit_method : str
         Fit method of the stage, to word the advice.
+    shell_tol : float, optional
+        b-values closer than this belong to the same shell.
 
     Returns
     -------
@@ -1716,19 +1888,28 @@ def _volume_outliers(*, measured, predicted, bvals, b0_threshold, fit_method):
     dwi = bvals > b0_threshold
     if not dwi.any():
         return [], [], ""
-    spread = residual[:, dwi]
-    sigma = 1.4826 * float(np.median(np.abs(spread - np.median(spread))))
-    if not sigma > 0:
+    fraction = np.zeros(bvals.size)
+    limits = np.full(bvals.size, np.inf)
+    typical = {}
+    for shell in unique_bvals_tolerance(bvals[dwi], tol=shell_tol):
+        idx = get_bval_indices(bvals, shell, tol=shell_tol)
+        spread = residual[:, idx]
+        sigma = 1.4826 * float(np.median(np.abs(spread - np.median(spread))))
+        if not sigma > 0:
+            continue
+        fraction[idx] = np.mean(np.abs(spread) > 3 * sigma, axis=0)
+        typical[int(round(shell))] = float(np.median(fraction[idx]))
+        limits[idx] = max(
+            QC_THRESHOLDS["volume_outlier_fraction"],
+            QC_THRESHOLDS["volume_outlier_ratio"] * typical[int(round(shell))],
+        )
+    if not typical:
         return [], [], ""
-    fraction = np.mean(np.abs(residual) > 3 * sigma, axis=0)
-    typical = float(np.median(fraction[dwi]))
-    limit = max(
-        QC_THRESHOLDS["volume_outlier_fraction"],
-        QC_THRESHOLDS["volume_outlier_ratio"] * typical,
-    )
-    flagged = dwi & (fraction > limit)
+    flagged = dwi & (fraction > limits)
     bad = np.flatnonzero(flagged)
     listing = ", ".join(f"{i} ({100 * fraction[i]:.0f} %)" for i in bad) or "none"
+    shares = ", ".join(f"b={b} {100 * t:.1f} %" for b, t in typical.items())
+    limit = float(limits[np.isfinite(limits)].max())
     metrics = [
         _metric(
             name="Volumes that do not fit the tensor model",
@@ -1737,7 +1918,9 @@ def _volume_outliers(*, measured, predicted, bvals, b0_threshold, fit_method):
             rule=f"outlier share ≤ {100 * limit:.0f} % of brain voxels",
             help="Per volume, the share of brain voxels whose signal lies more "
             "than 3 noise SD from the tensor prediction (the RESTORE outlier "
-            f"rule). Typical share here: {100 * typical:.1f} %.",
+            "rule), compared with the other volumes of its shell: the noise "
+            "and the tensor misfit grow with the b-value. Typical share per "
+            f"shell here: {shares}.",
             measures={"outlier_volumes": bad.size / int(dwi.sum())},
         )
     ]
@@ -1770,8 +1953,9 @@ def _volume_outliers(*, measured, predicted, bvals, b0_threshold, fit_method):
             values=100 * fraction,
             flagged=flagged,
             ylabel="outlier voxels (%)",
-            threshold=100 * limit,
-            note="Red bars are above the dashed limit: candidate volumes to remove.",
+            threshold=100 * np.where(np.isfinite(limits), limits, np.nan),
+            note="Red bars are above the dashed limit of their shell: candidate "
+            "volumes to remove.",
         )
     ]
     return metrics, figures, summary
@@ -2345,6 +2529,202 @@ def _n_directions(*, bvecs, tol_deg=1.0):
     return len(kept)
 
 
+def _ndc(*, data, mask, bvals, bvecs, b0_threshold):
+    """Neighboring DWI correlation of a DWI inside its head foreground.
+
+    The b-vectors are normalized first: DSI schemes scale them by the
+    q-space radius, which ``gradient_table`` rejects, while the b-values
+    already carry that radius.
+
+    Parameters
+    ----------
+    data : ndarray
+        4D DWI.
+    mask : ndarray of bool
+        Head foreground.
+    bvals : ndarray
+        b-values, one per volume.
+    bvecs : ndarray
+        b-vectors, one per volume.
+    b0_threshold : float
+        b-value at or below which a volume counts as a b0.
+
+    Returns
+    -------
+    float or None
+        Mean correlation of each diffusion-weighted volume with its
+        nearest q-space neighbor, ``None`` when there are fewer than two
+        diffusion-weighted volumes or the correlation is undefined.
+    """
+    weighted = bvals > b0_threshold
+    norms = np.linalg.norm(bvecs, axis=1)
+    if np.count_nonzero(weighted & (norms > 0)) < 2:
+        return None
+    unit = bvecs / np.where(norms > 0, norms, 1)[:, None]
+    gtab = gradient_table(bvals, bvecs=unit, b0_threshold=b0_threshold)
+    if np.count_nonzero(mask) < 2:
+        return None
+    with np.errstate(invalid="ignore", divide="ignore"):
+        ndc = float(neighboring_dwi_correlation(data, gtab, mask=mask))
+    return ndc if np.isfinite(ndc) else None
+
+
+def _slice_outliers(*, data, mask, bvals, shell_tol, axis):
+    """Slices whose mean signal departs from the other volumes of the shell.
+
+    Within a shell, the mean signal of a slice barely changes from one
+    gradient direction to the next. Following the slice-wise outlier
+    replacement of FSL eddy, a slice of a volume is an outlier when its
+    mean lies more than ``QC_THRESHOLDS["slice_outlier_z"]`` robust
+    standard deviations from the shell median of that slice. It must also
+    differ from it by more than ``QC_THRESHOLDS["slice_outlier_change"]``,
+    so that the tight spread of clean data does not flag small changes.
+    Darker slices are signal dropout, brighter ones spikes.
+
+    Parameters
+    ----------
+    data : ndarray
+        4D DWI, in voxel order.
+    mask : ndarray of bool
+        Head foreground.
+    bvals : ndarray
+        b-values, one per volume.
+    shell_tol : float
+        b-values closer than this belong to the same shell.
+    axis : int
+        Voxel axis along which the slices were acquired.
+
+    Returns
+    -------
+    slices : ndarray of int
+        Indices of the slices holding enough of the head to be checked.
+    flagged : ndarray of bool, shape (n_slices, n_volumes)
+        Outlier slices.
+    checked : ndarray of bool, shape (n_volumes,)
+        Volumes compared with their shell; those of shells with fewer than
+        three volumes are not, and are never flagged.
+    """
+    data, mask = np.moveaxis(data, axis, 2), np.moveaxis(mask, axis, 2)
+    counts = mask.sum(axis=(0, 1))
+    slices = np.flatnonzero(counts >= max(20, 0.1 * counts.max()))
+    means = (
+        np.einsum(
+            "xyzv,xyz->zv", data[:, :, slices], mask[:, :, slices].astype(data.dtype)
+        )
+        / counts[slices, None]
+    )
+    flagged = np.zeros(means.shape, dtype=bool)
+    checked = np.zeros(means.shape[1], dtype=bool)
+    for shell in unique_bvals_tolerance(bvals, tol=shell_tol):
+        idx = get_bval_indices(bvals, shell, tol=shell_tol)
+        if idx.size < 3:
+            continue
+        checked[idx] = True
+        shell_means = means[:, idx]
+        median = np.median(shell_means, axis=1, keepdims=True)
+        spread = 1.4826 * np.median(np.abs(shell_means - median), axis=1, keepdims=True)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            z = np.abs(shell_means - median) / spread
+            change = np.abs(shell_means / median - 1)
+        flagged[:, idx] = (z > QC_THRESHOLDS["slice_outlier_z"]) & (
+            change > QC_THRESHOLDS["slice_outlier_change"]
+        )
+    return slices, flagged, checked
+
+
+def _raw_dwi_metrics(*, path, bvals, bvecs, b0_threshold, shell_tol, metadata):
+    """NDC and slice outliers of the raw DWI, read once.
+
+    Parameters
+    ----------
+    path : str
+        4D DWI.
+    bvals : ndarray
+        b-values, one per volume.
+    bvecs : ndarray
+        b-vectors, one per volume.
+    b0_threshold : float
+        b-value at or below which a volume counts as a b0.
+    shell_tol : float
+        b-values closer than this belong to the same shell.
+    metadata : dict
+        JSON sidecar, read for ``SliceEncodingDirection``.
+
+    Returns
+    -------
+    metrics : list of dict
+        Metric records.
+    figures : list of dict
+        Figure records.
+    """
+    data = np.asarray(nib.load(path).dataobj, dtype=np.float32)
+    idx = _b0_indices(bvals=bvals, n_volumes=data.shape[-1], threshold=b0_threshold)
+    mask = foreground_mask(volume=data[..., idx].mean(axis=-1))
+    metrics, figures = [], []
+
+    ndc = _ndc(
+        data=data, mask=mask, bvals=bvals, bvecs=bvecs, b0_threshold=b0_threshold
+    )
+    if ndc is not None:
+        ndc_min = QC_THRESHOLDS["ndc"]
+        metrics.append(
+            _metric(
+                name="Neighboring DWI correlation (NDC)",
+                value=ndc,
+                ok=ndc >= ndc_min,
+                rule=f"≥ {ndc_min:g}",
+                help="Mean correlation, inside the head, between each "
+                "diffusion-weighted volume and the one of nearest gradient. "
+                "Motion, signal dropout and vibration lower it; under 0.4 "
+                "points at poor data (Yeh et al. 2019). It is also lower for "
+                "high b-values, whose signal is closer to the noise.",
+                measures={"ndc": ndc},
+            )
+        )
+
+    direction = str(metadata.get("SliceEncodingDirection", "k"))[:1]
+    axis = "ijk".index(direction) if direction in ("i", "j", "k") else 2
+    slices, flagged, checked = _slice_outliers(
+        data=data, mask=mask, bvals=bvals, shell_tol=shell_tol, axis=axis
+    )
+    if slices.size and checked.any():
+        bad = np.flatnonzero(flagged.any(axis=0))
+        listing = (
+            "; ".join(
+                f"{v} (slice{'s' if flagged[:, v].sum() > 1 else ''} "
+                f"{', '.join(str(s) for s in slices[flagged[:, v]])})"
+                for v in bad
+            )
+            or "none"
+        )
+        z_max = QC_THRESHOLDS["slice_outlier_z"]
+        change = QC_THRESHOLDS["slice_outlier_change"]
+        metrics.append(
+            _metric(
+                name="Volumes with outlier slices (dropout or spikes)",
+                value=listing,
+                ok=not bad.size,
+                rule="none",
+                help="Slices whose mean signal lies more than "
+                f"{z_max:g} robust SD and {100 * change:g} % away from the same "
+                "slice in the other volumes of the shell. A dark slice is signal "
+                "dropout, usually motion during the diffusion encoding; a bright "
+                "one is a spike. Inspect the volume and consider removing it.",
+                measures={"slice_outlier_fraction": float(flagged[:, checked].mean())},
+            )
+        )
+        if bad.size:
+            figures.append(
+                _volume_bars(
+                    title="Outlier slices per volume",
+                    values=flagged.sum(axis=0),
+                    flagged=flagged.any(axis=0),
+                    ylabel="outlier slices",
+                )
+            )
+    return metrics, figures
+
+
 def qc_info(*, outputs, inputs, io_config):
     """Image, gradient scheme and acquisition parameters of the input data.
 
@@ -2469,6 +2849,22 @@ def qc_info(*, outputs, inputs, io_config):
             ),
         ]
         sentences.append(f"{n_dirs} distinct gradient directions")
+        if (
+            dwi
+            and n_volumes > 1
+            and bvals is not None
+            and len(bvals) == len(bvecs) == n_volumes
+        ):
+            raw_metrics, raw_figures = _raw_dwi_metrics(
+                path=dwi,
+                bvals=bvals,
+                bvecs=bvecs,
+                b0_threshold=b0_threshold,
+                shell_tol=shell_tol,
+                metadata=_acquisition_metadata(dwi_path=dwi, io_config=io_config)[1],
+            )
+            metrics += raw_metrics
+            figures += raw_figures
         if bvals is not None and len(bvals) == len(bvecs):
             figures.append(
                 _gradient_figure(
@@ -2618,6 +3014,7 @@ def qc_motion(*, outputs, inputs, io_config):
             help="Average movement from one volume to the next, rotations "
             "counted as the motion of a point on a 50 mm sphere (Power et al. "
             "2012). Under 0.5 mm is usually considered low motion.",
+            measures={"mean_fd_mm": None if rounded else mean_fd},
         ),
         _metric(
             name=f"Volumes that moved more than {fd_max:g} mm",

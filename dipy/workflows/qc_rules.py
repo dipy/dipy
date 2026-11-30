@@ -46,6 +46,8 @@ QC_RULES = {
         "min_b0_volumes": 1,
         "max_non_unit_bvecs": 0,
         "min_directions": 6,
+        "min_ndc": 0.3,
+        "max_slice_outlier_fraction": 0.01,
     },
     "dipy_denoise": _DENOISE_RULES,
     "dipy_denoise_patch2self": _DENOISE_RULES,
@@ -56,6 +58,7 @@ QC_RULES = {
     "dipy_correct_motion": {
         "max_shift_mm": 5.0,
         "max_rotation_deg": 5.0,
+        "max_mean_fd_mm": 1.0,
         "max_large_fd_fraction": 0.50,
         "min_scale": 0.8,
         "max_scale": 1.2,
@@ -80,12 +83,15 @@ QC_RULES = {
         "max_fa_median": 0.60,
         "max_residual_nrmse": 0.30,
         "max_outlier_volumes": 0.20,
+        "max_nonfinite_fraction": 0.001,
+        "min_snr_cc_b0": 3.0,
     },
     "dipy_fit_force": {
         "min_fa_median": 0.10,
         "max_fa_median": 0.60,
         "max_matching_nrmse": 0.30,
         "max_multi_fiber_fraction": 0.70,
+        "max_nonfinite_fraction": 0.001,
     },
     "dipy_track": {
         "min_streamlines": 50000,
