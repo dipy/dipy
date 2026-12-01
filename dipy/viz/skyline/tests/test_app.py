@@ -17,6 +17,7 @@ import numpy.testing as npt
 import pytest
 
 from dipy.data import default_sphere
+from dipy.desktop.constants import MAX_FILES
 from dipy.direction.peaks import PeaksAndMetrics
 from dipy.io.image import save_nifti
 from dipy.io.peaks import load_pam, save_pam
@@ -1670,6 +1671,14 @@ def test_global_position_preserves_unsynchronized_shared_state_without_affine(
     )
 
 
+def _wait_for_images(viewer, count):
+    deadline = time.monotonic() + 10
+    while len(viewer._image_visualizations) < count and time.monotonic() < deadline:
+        process_async_callbacks()
+        viewer._drain_pending_visualizations()
+        time.sleep(0.01)
+
+
 def test_files_received_from_other_launches_load_into_the_viewer(
     make_skyline, tmp_path
 ):
@@ -1681,10 +1690,72 @@ def test_files_received_from_other_launches_load_into_the_viewer(
     viewer._open_pending_files()
 
     assert viewer._pending_open_paths == []
-    deadline = time.monotonic() + 10
-    while len(viewer._image_visualizations) < 2 and time.monotonic() < deadline:
-        process_async_callbacks()
-        viewer._drain_pending_visualizations()
-        time.sleep(0.01)
+    _wait_for_images(viewer, 2)
     assert len(viewer._image_visualizations) == 2
     assert viewer._image_visualizations[-1].name == "second.nii.gz"
+
+
+def test_dropped_files_load_into_the_viewer(make_skyline, tmp_path):
+    path = tmp_path / "dropped.nii.gz"
+    save_nifti(str(path), _volume(seed=4), AFFINE)
+    viewer = make_skyline(images=[_image_input()])
+
+    viewer.handle_drop([str(path), str(path)])
+
+    assert viewer._pending_open_paths == [str(path)]
+    viewer._open_pending_files()
+    _wait_for_images(viewer, 2)
+    assert viewer._image_visualizations[-1].name == "dropped.nii.gz"
+
+
+def test_dropped_files_wait_while_a_batch_is_loading(make_skyline, tmp_path):
+    path = tmp_path / "dropped.nii.gz"
+    save_nifti(str(path), _volume(seed=4), AFFINE)
+    viewer = make_skyline()
+    viewer._loading_total = 1
+
+    viewer.handle_drop([str(path)])
+    viewer._open_pending_files()
+
+    assert viewer._pending_open_paths == [str(path)]
+
+
+@pytest.mark.parametrize("kind", ["text", "folder", "relative"])
+def test_dropped_files_skyline_cannot_open_are_skipped_with_a_warning(
+    make_skyline, tmp_path, caplog, kind
+):
+    good = tmp_path / "good.nii.gz"
+    save_nifti(str(good), _volume(seed=4), AFFINE)
+    bad = {
+        "text": tmp_path / "notes.txt",
+        "folder": tmp_path / "folder.nii.gz",
+        "relative": "rel.nii.gz",
+    }[kind]
+    if kind == "text":
+        bad.write_text("x")
+    elif kind == "folder":
+        bad.mkdir()
+    viewer = make_skyline()
+
+    with caplog.at_level(logging.WARNING):
+        viewer.handle_drop([str(bad), str(good)])
+
+    assert viewer._pending_open_paths == [str(good)]
+    assert "Skyline cannot open" in caplog.text
+
+
+def test_dropping_more_than_the_file_limit_keeps_the_first_files(
+    make_skyline, tmp_path, caplog
+):
+    paths = []
+    for index in range(MAX_FILES + 1):
+        path = tmp_path / f"file{index}.nii.gz"
+        path.touch()
+        paths.append(str(path))
+    viewer = make_skyline()
+
+    with caplog.at_level(logging.WARNING):
+        viewer.handle_drop(paths)
+
+    assert viewer._pending_open_paths == paths[:MAX_FILES]
+    assert f"at most {MAX_FILES} files" in caplog.text

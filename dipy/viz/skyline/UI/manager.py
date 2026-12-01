@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from functools import partial
+import time
 
 from dipy.utils.optpkg import optional_package
 from dipy.viz.skyline.UI.elements import (
@@ -13,6 +14,7 @@ from dipy.viz.skyline.UI.elements import (
     render_section_header,
     thin_slider,
     toggle_button,
+    warning_message,
 )
 from dipy.viz.skyline.UI.theme import FONT, FONT_AWESOME, THEME
 from dipy.viz.skyline.io import SH_BASES, _validate_sh_basis
@@ -38,6 +40,7 @@ _SH_BASIS_LABELS = (
     "Tournier07 (MRtrix 0.2)",
     "Tournier19 (MRtrix3)",
 )
+_NOTICE_SECONDS = 8.0
 
 
 class UIManager:
@@ -166,6 +169,8 @@ class UIWindow:
         self.logo_size = (32, 32)
         self._title_text = "DIPY SKYLINE"
         self._show_loader = False
+        self._notice = None
+        self._notice_deadline = 0.0
         self._loading_message = "Loading..."
         self.render_callback = render_callback
         if render_callback is None or not isinstance(render_callback, Callable):
@@ -420,6 +425,11 @@ class UIWindow:
         imgui.set_cursor_screen_pos(org_start)
         imgui.dummy((available_width, self.logo_size[1] + spacing * 5 + 1))
         imgui.pop_id()
+        if self._notice is not None:
+            if time.monotonic() < self._notice_deadline:
+                warning_message(self._notice)
+            else:
+                self._notice = None
         self._render_global_slice_controls()
 
         imgui.begin_child(
@@ -645,6 +655,19 @@ class UIWindow:
         else:
             return
         self.snapshot_callback(snapshot_path)
+
+    def show_notice(self, message, *, duration=_NOTICE_SECONDS):
+        """Show a warning below the sidebar header, replacing any previous one.
+
+        Parameters
+        ----------
+        message : str
+            Text of the warning.
+        duration : float, optional
+            Seconds the warning stays visible.
+        """
+        self._notice = message
+        self._notice_deadline = time.monotonic() + duration
 
     def update_loader(self, *, show, message=None):
         """Toggle the modal loading overlay.

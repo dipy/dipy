@@ -51,6 +51,10 @@ which opens automatically. ::
 
 ``dipy_skyline run`` does the same.
 
+You can also drag files from the file manager and drop them on the Skyline
+window. Files of a format Skyline cannot open are skipped and a warning appears
+at the top of the sidebar.
+
 
 -----------------------------------------
 Open Skyline from the desktop and reports
