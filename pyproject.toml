@@ -174,7 +174,7 @@ cu13 = [
 ]
 cu12 = [
     "nvidia-cuda-runtime-cu12",
-    "cuda-python<13",
+    "cuda-python<14",
     "cuda-core[cu12]",
     "cuda-cccl[cu12]",
 ]
