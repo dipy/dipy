@@ -706,7 +706,7 @@ def split_filename_extension(filename):
     filename = Path(filename)
 
     extensions = filename.suffixes
-    if len(extensions) > 1 and extensions[-1] == ".gz":
+    if len(extensions) > 1 and extensions[-1].lower() == ".gz":
         name = filename.with_suffix("").with_suffix("").name
         extension = "".join(extensions[-2:])  # e.g., .nii.gz
     elif len(extensions) >= 1:
