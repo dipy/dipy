@@ -109,9 +109,9 @@ class Skyline:
         Unsupported values are logged and use latest Descoteaux07.
     is_cluster : bool, optional
         Whether to cluster the tractograms.
-    is_light_version : bool, optional
-        Whether to render tractograms as ``"Line"`` instead of ``"Tube"``,
-        which improves performance for large tractograms.
+    streamlines_as_tubes : bool, optional
+        Whether to render tractograms as ``"Tube"`` instead of ``"Line"``.
+        Lines are the default because tubes can be slow for large tractograms.
     glass_brain : bool, optional
         Whether to render surfaces black with the ``"basic"`` material at
         25% opacity and default the background to white.
@@ -181,7 +181,7 @@ class Skyline:
         sh_coeffs=None,
         sh_basis="descoteaux07",
         is_cluster=False,
-        is_light_version=False,
+        streamlines_as_tubes=False,
         glass_brain=False,
         bg_color=None,
         tract_colors=None,
@@ -248,9 +248,9 @@ class Skyline:
             Unsupported values are logged and use latest Descoteaux07.
         is_cluster : bool, optional
             Whether to cluster the tractograms.
-        is_light_version : bool, optional
-            Whether to render tractograms as ``"Line"`` instead of ``"Tube"``,
-            which improves performance for large tractograms.
+        streamlines_as_tubes : bool, optional
+            Whether to render tractograms as ``"Tube"`` instead of ``"Line"``.
+            Lines are the default because tubes can be slow for large tractograms.
         glass_brain : bool, optional
             Whether to render surfaces black with the ``"basic"`` material at
             25% opacity and default the background to white.
@@ -382,7 +382,7 @@ class Skyline:
             self._pending_sync_requests = []
             self._pending_scene_ops = []
             self._is_cluster = is_cluster
-            self._is_light_version = is_light_version
+            self._streamlines_as_tubes = streamlines_as_tubes
             self._glass_brain = glass_brain
             self._tractogram_help = False
             self.window.renderer.add_event_handler(self.handle_key_events, "key_down")
@@ -1185,7 +1185,7 @@ class Skyline:
                 idx,
                 is_cluster=is_cluster if is_cluster is not None else self._is_cluster,
                 thr=self._cluster_thr,
-                line_type="Line" if self._is_light_version else "Tube",
+                line_type="Tube" if self._streamlines_as_tubes else "Line",
                 render_callback=self.request_refresh,
                 colormap=self._color_gen,
                 tract_colors=self._tract_colors,
@@ -1579,7 +1579,7 @@ def skyline_from_files(
     shm_coeffs=None,
     sh_basis="descoteaux07",
     is_cluster=False,
-    is_light_version=False,
+    streamlines_as_tubes=False,
     glass_brain=False,
     bg_color=None,
     tract_colors=None,
@@ -1629,9 +1629,9 @@ def skyline_from_files(
         Unsupported values are logged and use latest Descoteaux07.
     is_cluster : bool, optional
         Whether to cluster the tractograms.
-    is_light_version : bool, optional
-        Whether to render tractograms as ``"Line"`` instead of ``"Tube"``,
-        which improves performance for large tractograms.
+    streamlines_as_tubes : bool, optional
+        Whether to render tractograms as ``"Tube"`` instead of ``"Line"``.
+        Lines are the default because tubes can be slow for large tractograms.
     glass_brain : bool, optional
         Whether to render surfaces black with the ``"basic"`` material at
         25% opacity and default the background to white.
@@ -1695,7 +1695,7 @@ def skyline_from_files(
         initial_shm_coeffs=shm_coeffs,
         sh_basis=sh_basis,
         is_cluster=is_cluster,
-        is_light_version=is_light_version,
+        streamlines_as_tubes=streamlines_as_tubes,
         glass_brain=glass_brain,
         bg_color=bg_color,
         tract_colors=tract_colors,
@@ -1720,7 +1720,7 @@ def skyline(
     sh_coeffs=None,
     sh_basis="descoteaux07",
     is_cluster=False,
-    is_light_version=False,
+    streamlines_as_tubes=False,
     glass_brain=False,
     bg_color=None,
     tract_colors=None,
@@ -1787,9 +1787,9 @@ def skyline(
         Unsupported values are logged and use latest Descoteaux07.
     is_cluster : bool, optional
         Whether to cluster the tractograms.
-    is_light_version : bool, optional
-        Whether to render tractograms as ``"Line"`` instead of ``"Tube"``,
-        which improves performance for large tractograms.
+    streamlines_as_tubes : bool, optional
+        Whether to render tractograms as ``"Tube"`` instead of ``"Line"``.
+        Lines are the default because tubes can be slow for large tractograms.
     glass_brain : bool, optional
         Whether to render surfaces black with the ``"basic"`` material at
         25% opacity and default the background to white.
@@ -1865,7 +1865,7 @@ def skyline(
         tractograms=tractograms,
         sh_coeffs=sh_coeffs,
         is_cluster=is_cluster,
-        is_light_version=is_light_version,
+        streamlines_as_tubes=streamlines_as_tubes,
         glass_brain=glass_brain,
         bg_color=bg_color,
         tract_colors=tract_colors,
