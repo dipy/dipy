@@ -4,6 +4,8 @@
 tractograms must load before any matching reference image is available.
 """
 
+import h5py
+import nibabel as nib
 import numpy as np
 
 from dipy.io.image import load_nifti
@@ -31,6 +33,100 @@ EMERGENCY_REF = create_nifti_header(
     mni_2009c["affine"], mni_2009c["dims"], mni_2009c["vox_size"]
 )
 SH_BASES = ("descoteaux07", "descoteaux07_legacy", "tournier07", "tournier19")
+# Ways of loading a file, named after the ``load_files`` argument that carries it.
+FILE_TYPE_LABELS = {
+    "filenames": "Image",
+    "rois": "ROI",
+    "peaks": "Peaks",
+    "shm_coeffs": "ODFs",
+}
+_NIFTI_TYPES = ("filenames", "rois", "peaks", "shm_coeffs")
+_PAM5_TYPES = ("peaks", "shm_coeffs")
+_EXTENSION_TYPES = {".nii": _NIFTI_TYPES, ".nii.gz": _NIFTI_TYPES, ".pam5": _PAM5_TYPES}
+_MIN_ODF_SH_ORDER = 4
+
+
+def file_types(fname):
+    """List the ways a file can be loaded when its extension is shared.
+
+    Parameters
+    ----------
+    fname : str
+        Path of the file.
+
+    Returns
+    -------
+    tuple of str
+        Keys of ``FILE_TYPE_LABELS`` the extension supports, the default first,
+        which is how ``load_files`` loads it from ``fnames``. Empty when the
+        extension has a single meaning.
+    """
+    return _EXTENSION_TYPES.get(split_filename_extension(fname)[1].lower(), ())
+
+
+def _holds_sh_coeffs(fname):
+    """Tell whether a file looks like it stores SH coefficients, reading no data.
+
+    Parameters
+    ----------
+    fname : str
+        Path of a NIfTI or ``.pam5`` file.
+
+    Returns
+    -------
+    bool
+        True for a ``.pam5`` with a ``shm_coeff`` dataset, or a 4D NIfTI whose
+        last axis has the size of an SH order 4 or higher. False when the file
+        cannot be read: loading it reports the error.
+    """
+    try:
+        if split_filename_extension(fname)[1].lower() == ".pam5":
+            with h5py.File(fname, "r") as pam_file:
+                return "shm_coeff" in pam_file["pam"]
+        shape = nib.load(fname).shape
+        return len(shape) == 4 and calculate_max_order(shape[-1]) >= _MIN_ODF_SH_ORDER
+    except (OSError, KeyError, ValueError, nib.filebasedimages.ImageFileError):
+        return False
+
+
+def default_file_type(fname):
+    """Pick the type to preselect for a file whose extension is shared.
+
+    Parameters
+    ----------
+    fname : str
+        Path of a file that ``file_types`` lists types for.
+
+    Returns
+    -------
+    str
+        ``"shm_coeffs"`` when the file looks like SH coefficients, otherwise
+        the first key of ``file_types(fname)``.
+    """
+    return "shm_coeffs" if _holds_sh_coeffs(fname) else file_types(fname)[0]
+
+
+def choose_file_type(selected, options, fname, kind, *, apply_all=False):
+    """Record the type chosen for a file, and optionally for the others.
+
+    Parameters
+    ----------
+    selected : dict
+        Chosen type of each path; updated in place.
+    options : dict
+        Types each path supports, as returned by ``file_types``.
+    fname : str
+        Path whose type is chosen.
+    kind : str
+        Chosen key of ``FILE_TYPE_LABELS``.
+    apply_all : bool, optional
+        Also give ``kind`` to every other path that supports it.
+    """
+    selected[fname] = kind
+    if apply_all:
+        for other, supported in options.items():
+            if kind in supported:
+                selected[other] = kind
 
 
 def _validate_sh_basis(sh_basis):

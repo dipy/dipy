@@ -131,7 +131,7 @@ def checked_file(text):
         raise _cannot_open(text, "the file cannot be read") from err
     if not is_file:
         raise _cannot_open(text, "no such file")
-    if not path.name.endswith(SKYLINE_FORMATS):
+    if not path.name.lower().endswith(SKYLINE_FORMATS):
         raise _cannot_open(text, "unsupported file type")
     return path
 

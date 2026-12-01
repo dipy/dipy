@@ -1,5 +1,6 @@
 import logging
 
+import h5py
 import nibabel as nib
 import numpy as np
 import numpy.testing as npt
@@ -13,6 +14,9 @@ from dipy.io.stateful_tractogram import Space, StatefulTractogram
 from dipy.io.streamline import save_tractogram
 from dipy.viz.skyline.io import (
     EMERGENCY_REF,
+    choose_file_type,
+    default_file_type,
+    file_types,
     load_files,
     load_npy,
 )
@@ -461,3 +465,91 @@ def test_load_npy_returns_none_and_logs_on_failure(tmp_path, caplog):
 
     assert result is None
     assert "Error loading numpy file" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "fname, expected",
+    [
+        ("vol.nii", ("filenames", "rois", "peaks", "shm_coeffs")),
+        ("VOL.NII", ("filenames", "rois", "peaks", "shm_coeffs")),
+        ("VOL.NII.GZ", ("filenames", "rois", "peaks", "shm_coeffs")),
+        ("odf.pam5", ("peaks", "shm_coeffs")),
+        ("ODF.PAM5", ("peaks", "shm_coeffs")),
+        ("tracts.trk", ()),
+        ("lh.gii.gz", ()),
+        ("notes.txt", ()),
+    ],
+)
+def test_file_types_lists_every_type_an_extension_can_load_as(fname, expected):
+    assert file_types(fname) == expected
+
+
+def test_choose_file_type_changes_only_the_chosen_file_by_default():
+    options = {"a.nii": file_types("a.nii"), "b.nii.gz": file_types("b.nii.gz")}
+    selected = {"a.nii": "filenames", "b.nii.gz": "filenames"}
+
+    choose_file_type(selected, options, "a.nii", "rois")
+
+    assert selected == {"a.nii": "rois", "b.nii.gz": "filenames"}
+
+
+def test_choose_file_type_applies_to_the_files_that_support_it():
+    options = {
+        "a.nii": file_types("a.nii"),
+        "b.pam5": file_types("b.pam5"),
+        "c.nii.gz": file_types("c.nii.gz"),
+    }
+    selected = {"a.nii": "filenames", "b.pam5": "peaks", "c.nii.gz": "filenames"}
+
+    choose_file_type(selected, options, "a.nii", "rois", apply_all=True)
+    assert selected == {"a.nii": "rois", "b.pam5": "peaks", "c.nii.gz": "rois"}
+
+    choose_file_type(selected, options, "c.nii.gz", "shm_coeffs", apply_all=True)
+    assert set(selected.values()) == {"shm_coeffs"}
+
+
+@pytest.mark.parametrize(
+    "name, shape, expected",
+    [
+        ("vol.nii.gz", (2, 2, 2), "filenames"),
+        ("vol.nii.gz", (2, 2, 2, 1), "filenames"),
+        ("tensor.nii.gz", (2, 2, 2, 6), "filenames"),
+        ("dwi.nii.gz", (2, 2, 2, 7), "filenames"),
+        ("shm.nii.gz", (2, 2, 2, 15), "shm_coeffs"),
+        ("SHM.NII", (2, 2, 2, 45), "shm_coeffs"),
+    ],
+)
+def test_default_file_type_preselects_odfs_for_sh_coefficient_volumes(
+    tmp_path, name, shape, expected
+):
+    path = str(tmp_path / name)
+    save_nifti(path, np.zeros(shape, dtype=np.float32), AFFINE)
+
+    assert default_file_type(path) == expected
+
+
+def test_default_file_type_preselects_odfs_for_pam5_with_sh_coefficients(tmp_path):
+    with_sh = _pam5(tmp_path)
+    pam = load_pam(with_sh)
+    pam.shm_coeff = None
+    without_sh = str(tmp_path / "no_sh.pam5")
+    save_pam(without_sh, pam, affine=AFFINE)
+
+    assert default_file_type(with_sh) == "shm_coeffs"
+    assert default_file_type(without_sh) == "peaks"
+
+
+@pytest.mark.parametrize("name", ["broken.nii.gz", "broken.pam5"])
+def test_default_file_type_falls_back_for_unreadable_files(tmp_path, name):
+    path = tmp_path / name
+    path.write_text("not a real file")
+
+    assert default_file_type(str(path)) == file_types(str(path))[0]
+
+
+def test_default_file_type_falls_back_for_hdf5_files_that_are_not_pam5(tmp_path):
+    path = str(tmp_path / "other.pam5")
+    with h5py.File(path, "w") as other:
+        other.create_group("not_pam")
+
+    assert default_file_type(path) == "peaks"

@@ -1664,9 +1664,9 @@ def test_global_position_preserves_unsynchronized_shared_state_without_affine(
     )
 
 
-def _wait_for_images(viewer, count):
+def _wait_for_visualizations(viewer, count):
     deadline = time.monotonic() + 10
-    while len(viewer._image_visualizations) < count and time.monotonic() < deadline:
+    while len(viewer.visualizations) < count and time.monotonic() < deadline:
         process_async_callbacks()
         viewer._drain_pending_visualizations()
         time.sleep(0.01)
@@ -1683,13 +1683,14 @@ def test_files_received_from_other_launches_load_into_the_viewer(
     viewer._open_pending_files()
 
     assert viewer._pending_open_paths == []
-    _wait_for_images(viewer, 2)
+    _wait_for_visualizations(viewer, 2)
     assert len(viewer._image_visualizations) == 2
     assert viewer._image_visualizations[-1].name == "second.nii.gz"
 
 
-def test_dropped_files_load_into_the_viewer(make_skyline, tmp_path):
-    path = tmp_path / "dropped.nii.gz"
+@pytest.mark.parametrize("name", ["dropped.nii.gz", "DROPPED.NII", "DROPPED.NII.GZ"])
+def test_dropped_files_load_into_the_viewer(make_skyline, tmp_path, name):
+    path = tmp_path / name
     save_nifti(str(path), _volume(seed=4), AFFINE)
     viewer = make_skyline(images=[_image_input()])
 
@@ -1697,8 +1698,8 @@ def test_dropped_files_load_into_the_viewer(make_skyline, tmp_path):
 
     assert viewer._pending_open_paths == [str(path)]
     viewer._open_pending_files()
-    _wait_for_images(viewer, 2)
-    assert viewer._image_visualizations[-1].name == "dropped.nii.gz"
+    _wait_for_visualizations(viewer, 2)
+    assert viewer._image_visualizations[-1].name == name
 
 
 def test_dropped_files_wait_while_a_batch_is_loading(make_skyline, tmp_path):
@@ -1752,3 +1753,48 @@ def test_dropping_more_than_the_file_limit_keeps_the_first_files(
 
     assert viewer._pending_open_paths == paths[:MAX_FILES]
     assert f"at most {MAX_FILES} files" in caplog.text
+
+
+def test_files_are_loaded_as_the_chosen_types(make_skyline, tmp_path):
+    image = tmp_path / "as_image.nii.gz"
+    roi = tmp_path / "as_roi.nii.gz"
+    peaks = tmp_path / "as_peaks.nii.gz"
+    odfs = tmp_path / "as_odfs.nii.gz"
+    save_nifti(str(image), _volume(seed=5), AFFINE)
+    save_nifti(str(roi), _volume(seed=5), AFFINE)
+    save_nifti(str(peaks), np.zeros((4, 4, 4, 6), dtype=np.float32), AFFINE)
+    save_nifti(str(odfs), np.zeros((2, 2, 2, 15), dtype=np.float32), AFFINE)
+    viewer = make_skyline()
+
+    viewer._open_typed_files(
+        {
+            str(image): "filenames",
+            str(roi): "rois",
+            str(peaks): "peaks",
+            str(odfs): "shm_coeffs",
+        },
+        "tournier19",
+        filenames=[],
+    )
+
+    _wait_for_visualizations(viewer, 4)
+    assert len(viewer._image_visualizations) == 1
+    assert len(viewer._roi_visualizations) == 1
+    assert len(viewer._peak_visualizations) == 1
+    assert len(viewer._sh_glyph_visualizations) == 1
+    glyph = viewer._sh_glyph_visualizations[0]
+    assert "Input SH basis: tournier19" in glyph._info.splitlines()
+    assert viewer._awaiting_file_types is False
+
+
+def test_cancelling_the_type_choice_still_loads_the_other_files(make_skyline, tmp_path):
+    kept = tmp_path / "kept.nii.gz"
+    save_nifti(str(kept), _volume(seed=6), AFFINE)
+    viewer = make_skyline()
+    viewer._awaiting_file_types = True
+
+    viewer._open_typed_files(None, "descoteaux07", filenames=[str(kept)])
+
+    _wait_for_visualizations(viewer, 1)
+    assert [v.name for v in viewer.visualizations] == ["kept.nii.gz"]
+    assert viewer._awaiting_file_types is False

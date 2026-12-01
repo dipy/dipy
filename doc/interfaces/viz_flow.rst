@@ -30,8 +30,8 @@ Every command in this tutorial opens the same window: the 3D scene on the
 right and a control panel on the left. The top of the panel has three buttons:
 
 * **Add Visualization** opens a menu to load *3D/4D Images*, *Peaks*, *ODFs*,
-  *Surfaces*, *Tractograms* or *ROIs* through a file dialog. For *ODFs*, pick
-  the *Input SH basis* before *Select files...*.
+  *Surfaces*, *Tractograms* or *ROIs* through a file dialog. The *Input SH
+  basis* under *ODFs* is the basis that ODF files are read with.
 * **Change Background Color** sets the scene background.
 * **Take Snapshot** saves the current view as a PNG file.
 
@@ -53,7 +53,15 @@ which opens automatically. ::
 
 You can also drag files from the file manager and drop them on the Skyline
 window. Files of a format Skyline cannot open are skipped and a warning appears
-at the top of the sidebar.
+at the top of the sidebar. NIfTI files (``.nii``, ``.nii.gz``) can be loaded as
+an image, ROI, peaks or ODFs, and ``.pam5`` files as peaks or ODFs, so a dialog
+asks the type of each one. It preselects ODFs for a 4D NIfTI file with 15, 28,
+45, ... volumes (SH order 4 and above) and for a ``.pam5`` file that stores SH
+coefficients. ODFs open with the *Input SH basis* of the *Add Visualization*
+menu, ``descoteaux07`` unless ``--sh_basis`` says otherwise; the dialog names
+it. *Apply to all* gives the type you pick to every file that supports it, and
+*Cancel* skips those files. The same applies to files opened in an existing
+window from another launch.
 
 
 -----------------------------------------

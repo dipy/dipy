@@ -306,6 +306,9 @@ def test_read_img_arr_or_path(rng=None):
         (Path("my_brain_2025.nii.gz"), "my_brain_2025", ".nii.gz"),
         (".my.file-name.gii.gz", ".my.file-name", ".gii.gz"),
         (Path(".my.file-name.gii.gz"), ".my.file-name", ".gii.gz"),
+        ("SCAN.NII", "SCAN", ".NII"),
+        ("SCAN.NII.GZ", "SCAN", ".NII.GZ"),
+        (Path("scan.Nii.Gz"), "scan", ".Nii.Gz"),
     ],
 )
 def test_split_filename_extension(filename, expected_name, expected_extension):

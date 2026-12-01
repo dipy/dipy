@@ -4,6 +4,7 @@ Expose the ``Skyline`` class and the ``skyline``/``skyline_from_files``
 functions used to construct and launch the FURY-based multi-modal viewer.
 """
 
+from functools import partial
 import os
 import time
 
@@ -20,7 +21,12 @@ from dipy.viz import actor as viz_actor
 from dipy.viz.skyline.UI.manager import UIWindow
 from dipy.viz.skyline.UI.theme import LOGO_SMALL
 from dipy.viz.skyline.compute import process_async_callbacks, run_async
-from dipy.viz.skyline.io import _valid_shm_coeffs, _validate_sh_basis, load_files
+from dipy.viz.skyline.io import (
+    _valid_shm_coeffs,
+    _validate_sh_basis,
+    file_types,
+    load_files,
+)
 
 fury_trip_msg = (
     "Skyline requires Fury version 2.1.0 or higher."
@@ -329,6 +335,7 @@ class Skyline:
         self._sh_basis = sh_basis
         self._window_server = None
         self._pending_open_paths = []
+        self._awaiting_file_types = False
         self._shown_files = []
         previous_fury_offscreen = os.environ.get("FURY_OFFSCREEN")
         try:
@@ -633,14 +640,58 @@ class Skyline:
             self.UI_window.show_notice(notice)
 
     def _open_pending_files(self):
-        """Load the files received from other launches once loading is idle.
+        """Load the files received from other launches or dropped here.
 
-        A batch in progress owns the loading counters, so the received files
-        wait until it finishes.
+        A batch in progress owns the loading counters, so the files wait until
+        it finishes, and so do they while a type choice is open. When the
+        sidebar exists, files whose extension several types share are not
+        loaded until it asks which type each one is.
         """
-        if self._pending_open_paths and self._loading_total == 0:
-            paths, self._pending_open_paths = self._pending_open_paths, []
+        if (
+            not self._pending_open_paths
+            or self._loading_total
+            or self._awaiting_file_types
+        ):
+            return
+        paths, self._pending_open_paths = self._pending_open_paths, []
+        options = {path: file_types(path) for path in paths}
+        shared = {path: kinds for path, kinds in options.items() if kinds}
+        if shared and self.UI_window is not None:
+            self._awaiting_file_types = True
+            self.UI_window.ask_file_types(
+                shared,
+                partial(
+                    self._open_typed_files,
+                    filenames=[path for path in paths if path not in shared],
+                ),
+            )
+        else:
             self._append_visualization(filenames=paths)
+
+    def _open_typed_files(self, kinds, sh_basis, *, filenames):
+        """Load files once their types are chosen.
+
+        Parameters
+        ----------
+        kinds : dict or None
+            Chosen ``dipy.viz.skyline.io.FILE_TYPE_LABELS`` key of each file
+            whose type was asked, or None when the choice was cancelled and
+            those files are dropped.
+        sh_basis : str
+            SH basis the files chosen as ODFs are read with.
+        filenames : list of str
+            Files loaded as detected from their extension.
+        """
+        self._awaiting_file_types = False
+        batch = {
+            "filenames": list(filenames),
+            "rois": [],
+            "peaks": [],
+            "shm_coeffs": [],
+        }
+        for path, kind in (kinds or {}).items():
+            batch[kind].append(path)
+        self._append_visualization(**batch, sh_basis=sh_basis)
 
     def draw_ui(self):
         """Draw the ImGui overlay for a single frame.
@@ -658,6 +709,7 @@ class Skyline:
                 len(self.visualizations) == 0
                 and self._loading_total == 0
                 and not self._pending_open_paths
+                and not self._awaiting_file_types
             )
             self.UI_window.render()
         finally:
