@@ -1392,9 +1392,9 @@ class ConvertSHFlow(Workflow):
             image affine.
 
         legacy : bool, optional
-            False (``--no-legacy``) if the DIPY SH use the non-legacy
+            Use ``--no-legacy`` if the DIPY SH use the non-legacy
             ``descoteaux07`` basis, which requires ``--to_mrtrix`` or
-            ``--from_mrtrix``. (default True)
+            ``--from_mrtrix``. Legacy basis if not set.
 
         full_basis : bool, optional
             True if the SH include odd orders.
@@ -1409,6 +1409,8 @@ class ConvertSHFlow(Workflow):
 
         if to_mrtrix and from_mrtrix:
             raise ValueError("Use only one of to_mrtrix and from_mrtrix.")
+        if legacy is False and not (to_mrtrix or from_mrtrix):
+            raise ValueError("--no-legacy requires --to_mrtrix or --from_mrtrix.")
         direction = to_mrtrix if (to_mrtrix or from_mrtrix) else None
         io_it = self.get_io_iterator()
 

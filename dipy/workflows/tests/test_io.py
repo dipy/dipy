@@ -499,6 +499,7 @@ def test_convert_sh_flow(tmp_path):
     npt.assert_raises(
         ValueError, ConvertSHFlow().run, filepath_in, to_mrtrix=True, from_mrtrix=True
     )
+    npt.assert_raises(ValueError, ConvertSHFlow().run, filepath_in, legacy=False)
 
 
 def test_convert_tractogram_flow(tmp_path):

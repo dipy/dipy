@@ -55,6 +55,13 @@ DIPY 1.13.0 changes
 - The ``vox_factor`` parameter of ``ResliceFlow.run`` (``--vox_factor``) is
   deprecated since 1.13.0, ignored, and removed in 1.15.0.
 
+- ``dipy_convert_tensors`` (``ConvertTensorsFlow``) now reorients the tensors
+  with the image affine: MRtrix3 tensors are in world space, DIPY and ANTs
+  tensors in the voxel frame, FSL tensors in the voxel frame with the first axis
+  flipped when the affine determinant is positive. Outputs differ from previous
+  releases for ``mrtrix`` with oblique or non-RAS images, and for ``fsl`` with a
+  positive affine determinant.
+
 - ``ResliceFlow.run`` options after ``input_files`` are now keyword-only. Passing
   them positionally from Python keeps working and warns until 2.0.0. The command
   line is unchanged.
