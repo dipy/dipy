@@ -51,22 +51,30 @@ def load_torch_model(model, state, device):
     return model.to(device).eval()
 
 
-def run_torch_model(model, x):
-    """Run a PyTorch network for inference on NumPy data.
+def run_torch_model(model, *inputs):
+    """Run a PyTorch network for inference, without autograd tracking.
 
     Parameters
     ----------
     model : torch.nn.Module
         Network, on the device to run it on.
-    x : np.ndarray
-        Network input.
+    *inputs : np.ndarray or torch.Tensor
+        Network inputs. They are moved to the device and cast to the dtype of the
+        network parameters.
 
     Returns
     -------
     np.ndarray
         Network output.
     """
-    device = next(model.parameters()).device
-    with torch.no_grad():
-        x = torch.from_numpy(np.ascontiguousarray(x, dtype=np.float32)).to(device)
-        return model(x).cpu().numpy()
+    parameter = next(model.parameters())
+    with torch.inference_mode():
+        tensors = [
+            torch.as_tensor(
+                np.ascontiguousarray(x) if isinstance(x, np.ndarray) else x,
+                dtype=parameter.dtype,
+                device=parameter.device,
+            )
+            for x in inputs
+        ]
+        return model(*tensors).cpu().numpy()

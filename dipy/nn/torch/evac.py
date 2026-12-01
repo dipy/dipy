@@ -5,6 +5,7 @@ import numpy as np
 
 from dipy.align.reslice import reslice
 from dipy.data import get_fnames
+from dipy.nn.torch.utils import run_torch_model
 from dipy.nn.utils import (
     normalize,
     recover_img,
@@ -529,9 +530,7 @@ class EVACPlus:
         np.ndarray (batch, ...)
             Predicted brain mask
         """
-        # Move input tensors to correct device (no-op when device=cpu)
-        x_test = [t.to(self.device) for t in x_test]
-        return self.model(*x_test)[:, 0].detach().cpu().numpy()
+        return run_torch_model(self.model, *x_test)[:, 0]
 
     def predict(
         self,
