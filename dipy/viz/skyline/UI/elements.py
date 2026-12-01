@@ -327,7 +327,7 @@ def loading(title, message, show):
 
 
 def warning_message(message):
-    """Draw a warning icon with primary-colored text.
+    """Draw a warning icon with primary-colored text, wrapped to the window.
 
     Parameters
     ----------
@@ -337,7 +337,9 @@ def warning_message(message):
     warning_icon = icons_fontawesome_6.ICON_FA_TRIANGLE_EXCLAMATION
     imgui.text_colored(THEME["primary"], warning_icon)
     imgui.same_line(0, 4)
+    imgui.push_text_wrap_pos(0.0)
     imgui.text_colored(THEME["primary"], message)
+    imgui.pop_text_wrap_pos()
 
 
 def color_picker(

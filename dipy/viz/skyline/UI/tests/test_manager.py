@@ -428,6 +428,37 @@ def test_update_loader_toggles_the_overlay_and_message(ui):
     assert window._loading_message == "Loading Files..."
 
 
+def _drawn_vertices(ui, window):
+    ui.frame(window.render)
+    ui.frame(window.render)
+    return imgui.get_draw_data().total_vtx_count
+
+
+def test_show_notice_draws_until_it_expires(ui):
+    window = _window()
+    empty = _drawn_vertices(ui, window)
+
+    window.show_notice("Skyline cannot open 'a.txt': unsupported file type")
+    shown = _drawn_vertices(ui, window)
+    window.show_notice("Skyline cannot open 'a.txt'", duration=0)
+    expired = _drawn_vertices(ui, window)
+
+    assert shown > empty
+    assert expired == empty
+
+
+def test_dropping_an_unsupported_file_shows_a_notice(ui, import_viewer, tmp_path):
+    window = _window()
+    import_viewer.UI_window = window
+    empty = _drawn_vertices(ui, window)
+    bad = tmp_path / "notes.txt"
+    bad.write_text("x")
+
+    import_viewer.handle_drop([str(bad)])
+
+    assert _drawn_vertices(ui, window) > empty
+
+
 def test_render_draws_an_empty_sidebar(ui):
     window = _window()
 

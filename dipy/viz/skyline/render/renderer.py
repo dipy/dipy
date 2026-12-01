@@ -510,6 +510,22 @@ def create_window(
     return show_m
 
 
+def set_drop_callback(show_m, callback):
+    """Call a function with the paths of files dropped on a standalone window.
+
+    Parameters
+    ----------
+    show_m : ShowManager
+        Window created by ``create_window`` with ``visualizer_type="standalone"``.
+    callback : callable
+        Called as ``callback(paths)`` with the list of dropped paths, from the
+        render loop. Replaces a previous callback.
+    """
+    glfw.set_drop_callback(
+        show_m.window._window, lambda _window, paths: callback(paths)
+    )
+
+
 def focus_window(show_m):
     """Bring a standalone Skyline window to the front.
 

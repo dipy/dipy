@@ -9,8 +9,10 @@ import time
 
 import numpy as np
 
+from dipy.desktop.constants import MAX_FILES
 from dipy.desktop.dialogs import window_title
 from dipy.desktop.ipc import WindowServer
+from dipy.desktop.links import checked_file
 from dipy.io.utils import split_filename_extension
 from dipy.utils.logging import logger
 from dipy.utils.optpkg import optional_package
@@ -42,6 +44,7 @@ if has_fury_v2:
         create_window,
         focus_window,
         is_window_focused,
+        set_drop_callback,
         slice_slider_bounds,
         slice_slider_values_from_state,
         slice_state_from_slider_values,
@@ -411,6 +414,7 @@ class Skyline:
                 )
                 self.window._imgui.set_gui(self.draw_ui)
                 if self._visualizer_type == "standalone":
+                    set_drop_callback(self.window, self.handle_drop)
                     loop.call_later(_WINDOW_POLL_SECONDS, self._poll_window_server)
             else:
                 self.UI_window = None
@@ -591,6 +595,42 @@ class Skyline:
             self._shown_files = names
             self.window.window.set_title(window_title(names))
         loop.call_later(_WINDOW_POLL_SECONDS, self._poll_window_server)
+
+    def handle_drop(self, paths):
+        """Queue the files dropped on the window for loading.
+
+        Files that Skyline cannot open are skipped, logged and, when the UI
+        exists, announced in the sidebar. The others load once loading is
+        idle, like the files received from other launches.
+
+        Parameters
+        ----------
+        paths : list of str
+            Paths of the dropped files and folders. Only the first
+            ``MAX_FILES`` are considered.
+        """
+        errors = []
+        if len(paths) > MAX_FILES:
+            errors.append(
+                f"Skyline opens at most {MAX_FILES} files at a time; "
+                f"{len(paths) - MAX_FILES} ignored."
+            )
+            paths = paths[:MAX_FILES]
+        for text in paths:
+            try:
+                path = str(checked_file(text))
+            except ValueError as err:
+                errors.append(str(err))
+                continue
+            if path not in self._pending_open_paths:
+                self._pending_open_paths.append(path)
+        for error in errors:
+            logger.warning(error)
+        if errors and self.UI_window is not None:
+            notice = errors[0]
+            if len(errors) > 1:
+                notice += f" (+{len(errors) - 1} more)"
+            self.UI_window.show_notice(notice)
 
     def _open_pending_files(self):
         """Load the files received from other launches once loading is idle.
