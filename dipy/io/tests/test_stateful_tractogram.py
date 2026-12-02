@@ -909,6 +909,23 @@ def test_create_from_sft():
             "should not modify the new one",
         )
 
+    # Verify dpp/dps buffers are not aliased when copied via from_sft.
+    sft_trk = load_tractogram(
+        FILEPATH_DIX["gs_streamlines.trk"], FILEPATH_DIX["gs_volume.nii"]
+    )
+    sft_trk_copy = StatefulTractogram.from_sft(
+        sft_trk.streamlines,
+        sft_trk,
+        data_per_point=sft_trk.data_per_point,
+        data_per_streamline=sft_trk.data_per_streamline,
+    )
+    orig_dps = sft_trk.data_per_streamline["random_coord"][0].copy()
+    orig_dpp = sft_trk.data_per_point["color_x"]._data[0].copy()
+    sft_trk_copy.data_per_streamline["random_coord"][0] = 123
+    sft_trk_copy.data_per_point["color_x"]._data[0] = 456
+    npt.assert_array_equal(sft_trk.data_per_streamline["random_coord"][0], orig_dps)
+    npt.assert_array_equal(sft_trk.data_per_point["color_x"]._data[0], orig_dpp)
+
 
 def test_init_dtype_dict_attributes():
     sft = load_tractogram(

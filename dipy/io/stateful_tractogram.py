@@ -249,6 +249,20 @@ class StatefulTractogram:
             X being the number of streamlines
         -----
         """
+        # Copy dpp/dps buffers so the new SFT never aliases the caller's arrays.
+        if data_per_point is not None:
+            data_per_point = {
+                k: _fast_copy_array_sequence(v)
+                if isinstance(v, Streamlines)
+                else deepcopy(v)
+                for k, v in data_per_point.items()
+            }
+        if data_per_streamline is not None:
+            data_per_streamline = {
+                k: v.copy() if isinstance(v, np.ndarray) else deepcopy(v)
+                for k, v in data_per_streamline.items()
+            }
+
         new_sft = StatefulTractogram(
             streamlines,
             sft.space_attributes,
@@ -289,16 +303,11 @@ class StatefulTractogram:
         if isinstance(key, int):
             key = [key]
 
-        # Copy sliced dpp/dps views so the slice does not alias parent buffers.
-        dpp = {k: v.copy() for k, v in self.data_per_point[key].items()}
-        dps = {
-            k: np.array(v, copy=True) for k, v in self.data_per_streamline[key].items()
-        }
         return self.from_sft(
             self.streamlines[key],
             self,
-            data_per_point=dpp,
-            data_per_streamline=dps,
+            data_per_point=self.data_per_point[key],
+            data_per_streamline=self.data_per_streamline[key],
         )
 
     def __eq__(self, other):
@@ -401,8 +410,8 @@ class StatefulTractogram:
             other_sft = self.from_sft(
                 self.streamlines,
                 self,
-                data_per_point=deepcopy(self.data_per_point),
-                data_per_streamline=deepcopy(self.data_per_streamline),
+                data_per_point=self.data_per_point,
+                data_per_streamline=self.data_per_streamline,
             )
         dtype_dict = self.dtype_dict
         self._tractogram.extend(other_sft._tractogram)
