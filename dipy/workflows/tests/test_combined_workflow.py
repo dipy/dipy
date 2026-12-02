@@ -681,6 +681,55 @@ def test_execute_pipeline_uses_user_mask():
         npt.assert_equal(os.path.exists(os.path.join(out_dir, "mask.nii.gz")), False)
 
 
+def test_execute_pipeline_reslices_user_mask_after_reslice():
+    with TemporaryDirectory() as tmp:
+        paths = _phantom(tmp)
+        out_dir = os.path.join(tmp, "out")
+        os.makedirs(out_dir)
+        user_mask = os.path.join(tmp, "user_mask.nii.gz")
+        save_nifti(user_mask, np.ones((24, 24, 16), np.uint8), np.diag([2.5] * 3 + [1]))
+        config = {
+            "pipeline": [
+                {
+                    "name": "native",
+                    "cli": "dipy_mask",
+                    "input_files": "${io.dwi}",
+                    "lb": 15,
+                },
+                {
+                    "name": "reslice",
+                    "cli": "dipy_reslice",
+                    "input_files": "${io.dwi}",
+                    "params": {"new_vox_size": [5.0, 5.0, 5.0]},
+                },
+                {
+                    "name": "resliced",
+                    "cli": "dipy_mask",
+                    "input_files": "${reslice.out_resliced}",
+                    "lb": 15,
+                },
+            ]
+        }
+
+        info = execute_semantic_pipeline(
+            config=config,
+            io_config={"dwi": paths["dwi"], "mask": user_mask, "out_dir": out_dir},
+        )
+
+        outputs = {s["name"]: s["outputs"] for s in info["stages"]}
+        # a mask stage ahead of the reslice keeps the native-grid mask
+        npt.assert_equal(outputs["native"]["out_mask"], user_mask)
+        # one fed by the reslice gets the mask on the resliced grid
+        mask, mask_affine = load_nifti(outputs["resliced"]["out_mask"])
+        dwi, dwi_affine = load_nifti(outputs["reslice"]["out_resliced"])
+        npt.assert_equal(
+            outputs["resliced"]["out_mask"],
+            os.path.join(out_dir, "user_mask_reslice.nii.gz"),
+        )
+        npt.assert_equal(mask.shape, dwi.shape[:3])
+        npt.assert_array_almost_equal(mask_affine, dwi_affine)
+
+
 def test_execute_pipeline_passes_only_set_parameters():
     with TemporaryDirectory() as tmp:
         paths = _phantom(tmp)
