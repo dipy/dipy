@@ -23,6 +23,7 @@ import numpy as np
 from scipy.ndimage import gaussian_filter
 
 from dipy.data import get_fnames
+from dipy.nn.torch.utils import run_torch_model
 from dipy.nn.utils import (
     get_padded_shape,
     normalize,
@@ -577,7 +578,7 @@ class SynthSeg:
         np.ndarray (batch, ...)
             Predicted brain labels
         """
-        return self.model(x_test).detach().cpu().numpy()
+        return run_torch_model(self.model, x_test)
 
     def predict(
         self,
