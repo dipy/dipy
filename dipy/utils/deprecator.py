@@ -650,3 +650,53 @@ def deprecated_params(
         return wrapper
 
     return deprecator
+
+
+def moved_attributes(module_name, moved, *, reason, since, until):
+    """Build the ``__getattr__`` of a module whose objects moved elsewhere.
+
+    Accessing a moved object raises a ``DeprecationWarning`` until the
+    version ``until``, and an ``ExpiredDeprecationError`` afterwards. The
+    warning is raised on access rather than at import time so that
+    ``stacklevel=2`` attributes it to the code using the deprecated name:
+    Python only shows a ``DeprecationWarning`` raised in ``__main__`` by
+    default.
+
+    Parameters
+    ----------
+    module_name : str
+        Full name of the deprecated module.
+    moved : dict
+        Each moved name mapped to a tuple (module, new path) of the module now
+        holding the object and of the full name to use instead.
+    reason : str
+        Why the objects moved, added to the warning message.
+    since : str
+        Version in which the module was deprecated.
+    until : str
+        Version in which the module is removed.
+
+    Returns
+    -------
+    callable
+        Module level ``__getattr__`` returning the moved objects.
+    """
+
+    def __getattr__(name):
+        if name not in moved:
+            raise AttributeError(f"module {module_name!r} has no attribute {name!r}")
+        module, new_path = moved[name]
+        message = (
+            f"`{module_name}.{name}` is deprecated since DIPY {since}: "
+            f"{reason} Use `{new_path}` instead."
+        )
+        if is_bad_version(until):
+            raise ExpiredDeprecationError(f"{message} It was removed in DIPY {until}.")
+        warnings.warn(
+            f"{message} It will be removed in DIPY {until}.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return getattr(module, name)
+
+    return __getattr__

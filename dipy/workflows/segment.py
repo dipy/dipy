@@ -10,6 +10,7 @@ from dipy.io.gradients import read_bvals_bvecs
 from dipy.io.image import load_nifti, save_nifti
 from dipy.io.stateful_tractogram import Space, StatefulTractogram
 from dipy.io.streamline import load_tractogram, save_tractogram
+from dipy.nn.evac import EVACPlus
 from dipy.nn.mindgrab import MindGrab
 from dipy.nn.synthseg import SynthSeg
 from dipy.nn.torch.synthseg import have_torch
@@ -691,18 +692,22 @@ class BrainMaskFlow(Workflow):
             Save the masked volume in addition to the mask.
         use_cuda : bool, optional
             Use CUDA for GPU acceleration. Used only for 'evac', 'synthseg'
-            and 'mindgrab' methods. For 'mindgrab', same as ``device='cuda'``.
+            and 'mindgrab' methods. For 'evac' and 'mindgrab', same as
+            ``device='cuda'``.
         device : string, optional
-            Where to run 'mindgrab': 'auto', 'cpu', 'webgpu' or 'cuda'. 'auto'
-            uses any GPU through WebGPU if the wgpu package is installed,
-            otherwise CUDA if PyTorch finds an NVIDIA GPU, otherwise the CPU.
-            Used only for 'mindgrab' method.
+            Where to run 'evac' and 'mindgrab': 'auto', 'cpu' or 'cuda', and
+            'webgpu' for 'mindgrab'. 'auto' uses CUDA if PyTorch finds an
+            NVIDIA GPU, otherwise the CPU, which needs no deep learning
+            framework. For 'mindgrab', 'auto' first tries any GPU through
+            WebGPU if the wgpu package is installed. Used only for 'evac' and
+            'mindgrab' methods.
         num_threads : int, optional
             Number of threads to use on the CPU. If None, the value of the
             ``OMP_NUM_THREADS`` environment variable is used if set, otherwise
             all available cores. If < 0, the maximal number of threads minus
             $|num_threads + 1|$ is used (enter -1 to use as many threads as
-            possible). 0 raises an error. Used only for 'mindgrab' method.
+            possible). 0 raises an error. Used only for 'evac' and 'mindgrab'
+            methods.
         out_dir : string or Path, optional
             Output directory.
         out_mask : string, optional
@@ -752,9 +757,9 @@ class BrainMaskFlow(Workflow):
 
         elif method == "evac":
             logger.info("Loading EVACPlus model...")
-            from dipy.nn.evac import EVACPlus
-
-            predict_mask = EVACPlus(use_cuda=use_cuda).predict
+            predict_mask = EVACPlus(
+                device="cuda" if use_cuda else device, num_threads=num_threads
+            ).predict
             logger.info("EVACPlus model loaded.")
 
         elif method == "synthseg":
