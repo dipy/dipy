@@ -121,6 +121,10 @@ DIPY 1.13.0 changes
 - ``dipy.io.utils.decfa`` and ``dipy.io.image.save_nifti`` now ignore
   ``scale=True`` for integer color data. Floating-point scaling is unchanged.
 
+- ``dipy.io.stateful_tractogram.StatefulTractogram.__iadd__`` (``a += b``) now
+  mutates ``a`` in place and returns ``self`` instead of returning a new
+  ``StatefulTractogram`` object.
+
 **Workflows / CLI**
 
 - Color FA outputs from ``dipy_fit_dti``, ``dipy_fit_dki``, and ``dipy_fit_fwdti``

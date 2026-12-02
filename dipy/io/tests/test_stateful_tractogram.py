@@ -3,6 +3,7 @@ import itertools
 from pathlib import Path
 import sys
 from urllib.error import HTTPError, URLError
+import zipfile
 
 import numpy as np
 import numpy.testing as npt
@@ -908,13 +909,30 @@ def test_create_from_sft():
             "should not modify the new one",
         )
 
+    # Verify dpp/dps buffers are not aliased when copied via from_sft.
+    sft_trk = load_tractogram(
+        FILEPATH_DIX["gs_streamlines.trk"], FILEPATH_DIX["gs_volume.nii"]
+    )
+    sft_trk_copy = StatefulTractogram.from_sft(
+        sft_trk.streamlines,
+        sft_trk,
+        data_per_point=sft_trk.data_per_point,
+        data_per_streamline=sft_trk.data_per_streamline,
+    )
+    orig_dps = sft_trk.data_per_streamline["random_coord"][0].copy()
+    orig_dpp = sft_trk.data_per_point["color_x"]._data[0].copy()
+    sft_trk_copy.data_per_streamline["random_coord"][0] = 123
+    sft_trk_copy.data_per_point["color_x"]._data[0] = 456
+    npt.assert_array_equal(sft_trk.data_per_streamline["random_coord"][0], orig_dps)
+    npt.assert_array_equal(sft_trk.data_per_point["color_x"]._data[0], orig_dpp)
+
 
 def test_init_dtype_dict_attributes():
     sft = load_tractogram(
         FILEPATH_DIX["gs_streamlines.trk"], FILEPATH_DIX["gs_volume.nii"]
     )
     dtype_dict = {
-        "positions": np.float64,
+        "positions": np.float32,
         "offsets": np.int_,
         "dpp": {"color_x": np.float32, "color_y": np.float32, "color_z": np.float32},
         "dps": {"random_coord": np.float32},
@@ -1036,3 +1054,69 @@ def test_slicing_dtype_dict_attributes():
         recursive_compare(sft.dtype_dict, dtype_dict)
     except ValueError:
         npt.assert_(False, msg="Slicing should not modify the dtype_dict.")
+
+
+def test_sft_dtype_and_state_invariants(tmp_path):
+    sft = load_tractogram(
+        FILEPATH_DIX["gs_streamlines.trk"], FILEPATH_DIX["gs_volume.nii"]
+    )
+
+    # Preserve float32 dtype across transforms and non-mutating bbox check.
+    coords_before = sft.streamlines._data.copy()
+    npt.assert_(sft.is_bbox_in_vox_valid())
+    npt.assert_array_equal(sft.streamlines._data, coords_before)
+    for fn in (sft.to_vox, sft.to_voxmm, sft.to_lpsmm, sft.to_rasmm, sft.to_vox):
+        fn()
+        npt.assert_equal(sft.streamlines._data.dtype, np.float32)
+
+    # Promote integer coordinates instead of truncating in place.
+    sft_int = StatefulTractogram.from_sft(
+        [np.array([[1, 2, 3], [4, 5, 6]], dtype=np.uint8)], sft
+    )
+    sft_int.to_lpsmm()
+    npt.assert_(np.issubdtype(sft_int.streamlines._data.dtype, np.floating))
+
+    # Reordered view compacts offsets; slice does not alias parent dpp/dps.
+    reordered = sft[[2, 0, 1]]
+    npt.assert_(np.all(np.diff(reordered.streamlines._offsets) > 0))
+    reordered.streamlines._data[0, 0] = -5.0
+    removed, _ = reordered.remove_invalid_streamlines()
+    npt.assert_equal(removed, [0])
+
+    sub = sft[0:2]
+    orig_dps = sft.data_per_streamline["random_coord"][0].copy()
+    orig_dpp = sft.data_per_point["color_x"]._data[0].copy()
+    sub.data_per_streamline["random_coord"][:] = 99.0
+    sub.data_per_point["color_x"]._data[:] = 77.0
+    npt.assert_array_equal(sft.data_per_streamline["random_coord"][0], orig_dps)
+    npt.assert_array_equal(sft.data_per_point["color_x"]._data[0], orig_dpp)
+
+    # In-place += preserves dps dtype, handles self-add, and guards mismatches.
+    a = sft[0:1]
+    b = sft[1:2]
+    b.data_per_streamline["random_coord"] = b.data_per_streamline[
+        "random_coord"
+    ].astype(np.float64)
+    alias = a
+    a += b
+    npt.assert_(alias is a and len(a) == 2)
+    npt.assert_equal(a.data_per_streamline["random_coord"].dtype, np.float32)
+    a += a
+    npt.assert_equal(len(a), 4)
+
+    bad = sft[0:1]
+    bad.data_per_point["color_x"]._data = np.ones(
+        (bad.streamlines.total_nb_rows, 3), dtype=np.float32
+    )
+    good = sft[0:1]
+    with pytest.raises(ValueError):
+        good += bad
+    npt.assert_equal(len(good), 1)
+
+    # TRX save writes uint64 offsets on disk and restores int64 on sft.
+    trx_sft = StatefulTractogram.from_sft(sft.streamlines[0:2], sft)
+    trx_path = tmp_path / "out.trx"
+    save_tractogram(trx_sft, trx_path)
+    npt.assert_equal(trx_sft.streamlines._offsets.dtype, np.int64)
+    with zipfile.ZipFile(trx_path) as zf:
+        npt.assert_("offsets.uint64" in zf.namelist())

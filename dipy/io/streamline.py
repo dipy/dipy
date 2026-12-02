@@ -404,7 +404,30 @@ def save_tractogram(
         dpy_obj.write_tracks(sft.streamlines)
         dpy_obj.close()
     elif extension in [".trx"]:
-        trx = tmm.TrxFile.from_sft(sft)
+        offsets = sft.streamlines._offsets
+        restore_offsets = offsets.dtype not in (np.uint32, np.uint64)
+        if restore_offsets:
+            if offsets.size == 0:
+                target_dtype = np.uint64
+            else:
+                if not np.issubdtype(offsets.dtype, np.integer):
+                    raise ValueError(
+                        f"TRX requires integer offsets, got {offsets.dtype}."
+                    )
+                if offsets.min() < 0:
+                    raise ValueError("TRX offsets cannot contain negative values.")
+                target_dtype = np.uint64 if offsets.dtype.itemsize > 4 else np.uint32
+            logger.debug(
+                "TRX requires uint32/uint64 offsets; casting %s to %s.",
+                offsets.dtype,
+                target_dtype.__name__,
+            )
+            sft.streamlines._offsets = offsets.astype(target_dtype)
+        try:
+            trx = tmm.TrxFile.from_sft(sft)
+        finally:
+            if restore_offsets:
+                sft.streamlines._offsets = offsets
         tmm.save(trx, str(filename))
         trx.close()
 
@@ -529,11 +552,10 @@ def load_tractogram(
         sft = trx_obj.to_sft()
         trx_obj.close()
     else:
-        sft = StatefulTractogram(
+        # Attach loaded streamlines directly to avoid an extra full copy.
+        sft = StatefulTractogram([], reference, from_space, origin=from_origin)
+        sft._tractogram = Tractogram(
             streamlines,
-            reference,
-            from_space,
-            origin=from_origin,
             data_per_point=data_per_point,
             data_per_streamline=data_per_streamline,
         )

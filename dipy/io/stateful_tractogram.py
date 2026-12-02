@@ -1,4 +1,3 @@
-from bisect import bisect
 from collections import OrderedDict
 from copy import deepcopy
 from itertools import product
@@ -21,6 +20,57 @@ from dipy.io.utils import (
 )
 from dipy.utils.deprecator import warning_for_keywords
 from dipy.utils.logging import logger
+
+_CHUNK_SIZE = 100_000
+_FLIP_XY = np.diag([-1.0, -1.0, 1.0, 1.0])
+
+
+def _is_compact(aseq):
+    # Verify offsets are contiguous and in storage order.
+    if aseq._data.shape[0] != aseq.total_nb_rows:
+        return False
+    offsets, lengths = aseq._offsets, aseq._lengths
+    if len(offsets) == 0:
+        return True
+    return offsets[0] == 0 and np.array_equal(offsets[1:], offsets[:-1] + lengths[:-1])
+
+
+def _fast_copy_array_sequence(aseq):
+    # Copy compact ArraySequence buffers directly to avoid a Python loop.
+    if not aseq.is_sliced_view and _is_compact(aseq):
+        seq = aseq.__class__()
+        seq._data = aseq._data.copy()
+        seq._offsets = aseq._offsets.copy()
+        seq._lengths = aseq._lengths.copy()
+        return seq
+    return aseq.copy()
+
+
+def _ensure_float_positions(streamlines):
+    # Promote non-float positions before in-place transforms to avoid truncation.
+    data = streamlines._data
+    if not np.issubdtype(data.dtype, np.floating):
+        streamlines._data = data.astype(np.result_type(data.dtype, np.float32))
+
+
+def _apply_affine_inplace(streamlines, affine):
+    # Transform points in chunks to preserve dtype and limit peak RAM.
+    data = streamlines._data
+    if data.size == 0 or np.array_equal(affine, np.eye(4)):
+        return
+    _ensure_float_positions(streamlines)
+    data = streamlines._data
+    work_dtype = np.result_type(data.dtype, np.float32)
+    rot = np.ascontiguousarray(affine[:3, :3].T, dtype=work_dtype)
+    trans = np.asarray(affine[:3, 3], dtype=work_dtype)
+    n_pts = data.shape[0]
+    buf = np.empty((min(_CHUNK_SIZE, n_pts), 3), dtype=work_dtype)
+    for start in range(0, n_pts, _CHUNK_SIZE):
+        end = min(start + _CHUNK_SIZE, n_pts)
+        chunk = buf[: end - start]
+        np.matmul(np.asarray(data[start:end], dtype=work_dtype), rot, out=chunk)
+        chunk += trans
+        data[start:end] = chunk
 
 
 def set_sft_logger_level(log_level):
@@ -97,7 +147,7 @@ class StatefulTractogram:
             data_per_streamline = {}
 
         if isinstance(streamlines, Streamlines):
-            streamlines = streamlines.copy()
+            streamlines = _fast_copy_array_sequence(streamlines)
 
         self._tractogram = Tractogram(
             streamlines,
@@ -139,7 +189,7 @@ class StatefulTractogram:
         self._affine, self._dimensions, self._voxel_sizes, self._voxel_order = (
             space_attributes
         )
-        self._inv_affine = np.linalg.inv(self._affine).astype(np.float32)
+        self._inv_affine = np.linalg.inv(self._affine)
 
         if space not in Space:
             raise ValueError("Space MUST be from Space enum, e.g Space.VOX.")
@@ -199,6 +249,20 @@ class StatefulTractogram:
             X being the number of streamlines
         -----
         """
+        # Copy dpp/dps buffers so the new SFT never aliases the caller's arrays.
+        if data_per_point is not None:
+            data_per_point = {
+                k: _fast_copy_array_sequence(v)
+                if isinstance(v, Streamlines)
+                else deepcopy(v)
+                for k, v in data_per_point.items()
+            }
+        if data_per_streamline is not None:
+            data_per_streamline = {
+                k: v.copy() if isinstance(v, np.ndarray) else deepcopy(v)
+                for k, v in data_per_streamline.items()
+            }
+
         new_sft = StatefulTractogram(
             streamlines,
             sft.space_attributes,
@@ -278,6 +342,25 @@ class StatefulTractogram:
         """Robust StatefulTractogram equality test (NOT)"""
         return not self == other
 
+    def _check_extend_shapes(self, other_sft):
+        # Validate trailing dpp/dps shapes before mutating self in-place.
+        for key in self.data_per_point:
+            a = self.data_per_point[key]._data
+            b = other_sft.data_per_point[key]._data
+            if a.size and b.size and a.shape[1:] != b.shape[1:]:
+                raise ValueError(
+                    f"data_per_point['{key}'] shape mismatch: "
+                    f"{a.shape[1:]} vs {b.shape[1:]}"
+                )
+        for key in self.data_per_streamline:
+            a = self.data_per_streamline[key]
+            b = other_sft.data_per_streamline[key]
+            if len(a) and len(b) and a.shape[1:] != b.shape[1:]:
+                raise ValueError(
+                    f"data_per_streamline['{key}'] shape mismatch: "
+                    f"{a.shape[1:]} vs {b.shape[1:]}"
+                )
+
     def __add__(self, other_sft):
         """Addition of two sft with attributes consistency checks"""
         if not self.are_compatible(self, other_sft):
@@ -289,8 +372,9 @@ class StatefulTractogram:
                 "data_per_point and data_per_streamline keys are "
                 "the same."
             )
+        self._check_extend_shapes(other_sft)
 
-        streamlines = self.streamlines.copy()
+        streamlines = _fast_copy_array_sequence(self.streamlines)
         streamlines.extend(other_sft.streamlines)
 
         data_per_point = deepcopy(self.data_per_point)
@@ -299,16 +383,40 @@ class StatefulTractogram:
         data_per_streamline = deepcopy(self.data_per_streamline)
         data_per_streamline.extend(other_sft.data_per_streamline)
 
-        return self.from_sft(
+        # Attach the owned tractogram directly to avoid a second full copy.
+        new_sft = self.from_sft([], self)
+        new_sft._tractogram = Tractogram(
             streamlines,
-            self,
             data_per_point=data_per_point,
             data_per_streamline=data_per_streamline,
         )
+        new_sft.dtype_dict = self.dtype_dict
+        return new_sft
 
-    def __iadd__(self, other):
-        self.value = self + other
-        return self.value
+    def __iadd__(self, other_sft):
+        """In-place addition of two sft; modifies self directly."""
+        if not self.are_compatible(self, other_sft):
+            logger.debug(self)
+            logger.debug(other_sft)
+            raise ValueError(
+                "Inconsistent StatefulTractogram.\n"
+                "Make sure Space, Origin are the same and that "
+                "data_per_point and data_per_streamline keys are "
+                "the same."
+            )
+        self._check_extend_shapes(other_sft)
+
+        if other_sft is self:
+            other_sft = self.from_sft(
+                self.streamlines,
+                self,
+                data_per_point=self.data_per_point,
+                data_per_streamline=self.data_per_streamline,
+            )
+        dtype_dict = self.dtype_dict
+        self._tractogram.extend(other_sft._tractogram)
+        self.dtype_dict = dtype_dict
+        return self
 
     @property
     def dtype_dict(self):
@@ -382,11 +490,11 @@ class StatefulTractogram:
         """
         if "offsets" in dtype_dict:
             self.streamlines._offsets = self.streamlines._offsets.astype(
-                dtype_dict["offsets"]
+                dtype_dict["offsets"], copy=False
             )
         if "positions" in dtype_dict:
             self.streamlines._data = self.streamlines._data.astype(
-                dtype_dict["positions"]
+                dtype_dict["positions"], copy=False
             )
 
         if "dpp" not in dtype_dict:
@@ -398,19 +506,19 @@ class StatefulTractogram:
             if key in dtype_dict["dpp"]:
                 dtype_to_use = dtype_dict["dpp"][key]
                 self.data_per_point[key]._data = self.data_per_point[key]._data.astype(
-                    dtype_to_use
+                    dtype_to_use, copy=False
                 )
 
         for key in self.data_per_streamline:
             if key in dtype_dict["dps"]:
                 dtype_to_use = dtype_dict["dps"][key]
                 self.data_per_streamline[key] = self.data_per_streamline[key].astype(
-                    dtype_to_use
+                    dtype_to_use, copy=False
                 )
 
     def get_streamlines_copy(self):
         """Safe getter for streamlines (for slicing)"""
-        return self._tractogram.streamlines.copy()
+        return _fast_copy_array_sequence(self._tractogram.streamlines)
 
     @streamlines.setter
     def streamlines(self, streamlines):
@@ -422,7 +530,7 @@ class StatefulTractogram:
             Streamlines of the tractogram
         """
         if isinstance(streamlines, Streamlines):
-            streamlines = streamlines.copy()
+            streamlines = _fast_copy_array_sequence(streamlines)
         self._tractogram._streamlines = Streamlines(streamlines)
         self.data_per_point = self.data_per_point
         self.data_per_streamline = self.data_per_streamline
@@ -575,34 +683,58 @@ class StatefulTractogram:
         output : bool
             Are the streamlines within the volume of the associated reference
         """
-        if not self.streamlines:
+        if not self.streamlines or self._tractogram.streamlines._data.size == 0:
             return True
 
-        old_space = deepcopy(self.space)
-        old_origin = deepcopy(self.origin)
+        data = self._tractogram.streamlines._data
+        offset = 0.5 if self._origin == Origin.NIFTI else 0.0
 
-        # Do to rotation, equivalent of a OBB must be done
-        self.to_vox()
-        self.to_corner()
-        bbox_corners = deepcopy(self.compute_bounding_box())
+        if self._space == Space.VOX:
+            bbox_min = np.min(data, axis=0) + offset
+            bbox_max = np.max(data, axis=0) + offset
+        elif self._space == Space.VOXMM:
+            vox_sizes = np.asarray(self._voxel_sizes, dtype=np.float64)
+            bbox_min = np.min(data, axis=0) / vox_sizes + offset
+            bbox_max = np.max(data, axis=0) / vox_sizes + offset
+        else:
+            to_vox = (
+                self._inv_affine
+                if self._space == Space.RASMM
+                else self._inv_affine @ _FLIP_XY
+            )
+            # Fast path: if transformed AABB corners fit, all points fit.
+            vox_corners = apply_affine(to_vox, self.compute_bounding_box()) + offset
+            if np.all(vox_corners >= 0) and np.all(vox_corners <= self._dimensions):
+                return True
+
+            # Fallback for rotated affines: compute exact voxel bounds in chunks.
+            work_dtype = np.result_type(data.dtype, np.float32)
+            rot = np.ascontiguousarray(to_vox[:3, :3].T, dtype=work_dtype)
+            trans = np.asarray(to_vox[:3, 3], dtype=work_dtype) + offset
+            bbox_min = np.full(3, np.inf, dtype=np.float64)
+            bbox_max = np.full(3, -np.inf, dtype=np.float64)
+            n_pts = data.shape[0]
+            buf = np.empty((min(_CHUNK_SIZE, n_pts), 3), dtype=work_dtype)
+            for start in range(0, n_pts, _CHUNK_SIZE):
+                end = min(start + _CHUNK_SIZE, n_pts)
+                vox_chunk = buf[: end - start]
+                np.matmul(
+                    np.asarray(data[start:end], dtype=work_dtype), rot, out=vox_chunk
+                )
+                vox_chunk += trans
+                np.minimum(bbox_min, vox_chunk.min(axis=0), out=bbox_min)
+                np.maximum(bbox_max, vox_chunk.max(axis=0), out=bbox_max)
 
         is_valid = True
-        if np.any(bbox_corners < 0):
+        if np.any(bbox_min < 0):
             logger.error("Voxel space values lower than 0.0.")
-            logger.debug(bbox_corners)
+            logger.debug(bbox_min)
             is_valid = False
 
-        if (
-            np.any(bbox_corners[:, 0] > self._dimensions[0])
-            or np.any(bbox_corners[:, 1] > self._dimensions[1])
-            or np.any(bbox_corners[:, 2] > self._dimensions[2])
-        ):
+        if np.any(bbox_max > self._dimensions):
             logger.error("Voxel space values higher than dimensions.")
-            logger.debug(bbox_corners)
+            logger.debug(bbox_max)
             is_valid = False
-
-        self.to_space(old_space)
-        self.to_origin(old_origin)
 
         return is_valid
 
@@ -626,38 +758,41 @@ class StatefulTractogram:
         if not self.streamlines:
             return
 
-        old_space = deepcopy(self.space)
-        old_origin = deepcopy(self.origin)
+        old_space = self.space
+        old_origin = self.origin
 
         self.to_vox()
         self.to_corner()
 
-        min_condition = np.min(self._tractogram.streamlines._data, axis=1) < epsilon
-        max_condition = np.any(
-            self._tractogram.streamlines._data > self._dimensions - epsilon, axis=1
-        )
-        ic_offsets_indices = np.where(np.logical_or(min_condition, max_condition))[0]
+        data = self._tractogram.streamlines._data
+        min_condition = np.min(data, axis=1) < epsilon
+        max_condition = np.any(data > self._dimensions - epsilon, axis=1)
+        ic_offsets_indices = np.flatnonzero(min_condition | max_condition)
 
-        indices_to_remove = sorted(
-            {
-                bisect(self._tractogram.streamlines._offsets, i) - 1
-                for i in ic_offsets_indices
-            }
-        )
+        if ic_offsets_indices.size == 0:
+            self.to_space(old_space)
+            self.to_origin(old_origin)
+            return [], list(range(len(self._tractogram)))
 
-        indices_to_keep = list(
-            np.setdiff1d(
-                np.arange(len(self._tractogram)), np.array(indices_to_remove)
-            ).astype(int)
-        )
+        indices_to_remove = np.unique(
+            np.searchsorted(
+                self._tractogram.streamlines._offsets,
+                ic_offsets_indices,
+                side="right",
+            )
+            - 1
+        ).tolist()
 
-        tmp_streamlines = self.streamlines[indices_to_keep]
+        keep_mask = np.ones(len(self._tractogram), dtype=bool)
+        keep_mask[indices_to_remove] = False
+        indices_to_keep = np.flatnonzero(keep_mask).tolist()
+
+        ori_dtype = data.dtype
+        tmp_streamlines = self.streamlines[indices_to_keep].copy()
+        tmp_streamlines._data = tmp_streamlines._data.astype(ori_dtype, copy=False)
         tmp_dpp = self._tractogram.data_per_point[indices_to_keep]
         tmp_dps = self._tractogram.data_per_streamline[indices_to_keep]
 
-        ori_dtype = self._tractogram.streamlines._data.dtype
-        tmp_streamlines = tmp_streamlines.copy()
-        tmp_streamlines._data = tmp_streamlines._data.astype(ori_dtype)
         self._tractogram = Tractogram(
             tmp_streamlines,
             data_per_point=tmp_dpp,
@@ -682,7 +817,9 @@ class StatefulTractogram:
         """Unsafe function to transform streamlines"""
         if self._space == Space.VOX:
             if self._tractogram.streamlines._data.size > 0:
-                self._tractogram.streamlines._data *= np.asarray(self._voxel_sizes)
+                _ensure_float_positions(self._tractogram.streamlines)
+                data = self._tractogram.streamlines._data
+                data *= np.asarray(self._voxel_sizes, dtype=data.dtype)
             self._space = Space.VOXMM
             logger.debug("Moved streamlines from vox to voxmm.")
         else:
@@ -692,7 +829,9 @@ class StatefulTractogram:
         """Unsafe function to transform streamlines"""
         if self._space == Space.VOXMM:
             if self._tractogram.streamlines._data.size > 0:
-                self._tractogram.streamlines._data /= np.asarray(self._voxel_sizes)
+                _ensure_float_positions(self._tractogram.streamlines)
+                data = self._tractogram.streamlines._data
+                data /= np.asarray(self._voxel_sizes, dtype=data.dtype)
             self._space = Space.VOX
             logger.debug("Moved streamlines from voxmm to vox.")
         else:
@@ -702,7 +841,7 @@ class StatefulTractogram:
         """Unsafe function to transform streamlines"""
         if self._space == Space.VOX:
             if self._tractogram.streamlines._data.size > 0:
-                self._tractogram.apply_affine(self._affine)
+                _apply_affine_inplace(self._tractogram.streamlines, self._affine)
             self._space = Space.RASMM
             logger.debug("Moved streamlines from vox to rasmm.")
         else:
@@ -712,7 +851,7 @@ class StatefulTractogram:
         """Unsafe function to transform streamlines"""
         if self._space == Space.RASMM:
             if self._tractogram.streamlines._data.size > 0:
-                self._tractogram.apply_affine(self._inv_affine)
+                _apply_affine_inplace(self._tractogram.streamlines, self._inv_affine)
             self._space = Space.VOX
             logger.debug("Moved streamlines from rasmm to vox.")
         else:
@@ -722,8 +861,10 @@ class StatefulTractogram:
         """Unsafe function to transform streamlines"""
         if self._space == Space.VOXMM:
             if self._tractogram.streamlines._data.size > 0:
-                self._tractogram.streamlines._data /= np.asarray(self._voxel_sizes)
-                self._tractogram.apply_affine(self._affine)
+                scale = np.diag([*(1.0 / np.asarray(self._voxel_sizes, float)), 1.0])
+                _apply_affine_inplace(
+                    self._tractogram.streamlines, self._affine @ scale
+                )
             self._space = Space.RASMM
             logger.debug("Moved streamlines from voxmm to rasmm.")
         else:
@@ -733,8 +874,10 @@ class StatefulTractogram:
         """Unsafe function to transform streamlines"""
         if self._space == Space.RASMM:
             if self._tractogram.streamlines._data.size > 0:
-                self._tractogram.apply_affine(self._inv_affine)
-                self._tractogram.streamlines._data *= np.asarray(self._voxel_sizes)
+                scale = np.diag([*np.asarray(self._voxel_sizes, float), 1.0])
+                _apply_affine_inplace(
+                    self._tractogram.streamlines, scale @ self._inv_affine
+                )
             self._space = Space.VOXMM
             logger.debug("Moved streamlines from rasmm to voxmm.")
         else:
@@ -744,8 +887,8 @@ class StatefulTractogram:
         """Unsafe function to transform vertices"""
         if self._space == Space.LPSMM:
             if self._tractogram.streamlines._data.size > 0:
-                flip_affine = np.diag([-1, -1, 1, 1])
-                self._tractogram.apply_affine(flip_affine)
+                _ensure_float_positions(self._tractogram.streamlines)
+                self._tractogram.streamlines._data[:, :2] *= -1
             self._space = Space.RASMM
             logger.debug("Moved vertices from lpsmm to rasmm.")
         else:
@@ -755,8 +898,8 @@ class StatefulTractogram:
         """Unsafe function to transform vertices"""
         if self._space == Space.RASMM:
             if self._tractogram.streamlines._data.size > 0:
-                flip_affine = np.diag([-1, -1, 1, 1])
-                self._tractogram.apply_affine(flip_affine)
+                _ensure_float_positions(self._tractogram.streamlines)
+                self._tractogram.streamlines._data[:, :2] *= -1
             self._space = Space.LPSMM
             logger.debug("Moved vertices from lpsmm to rasmm.")
         else:
@@ -765,8 +908,12 @@ class StatefulTractogram:
     def _lpsmm_to_voxmm(self):
         """Unsafe function to transform vertices"""
         if self._space == Space.LPSMM:
-            self._lpsmm_to_rasmm()
-            self._rasmm_to_voxmm()
+            if self._tractogram.streamlines._data.size > 0:
+                scale = np.diag([*np.asarray(self._voxel_sizes, float), 1.0])
+                _apply_affine_inplace(
+                    self._tractogram.streamlines, scale @ self._inv_affine @ _FLIP_XY
+                )
+            self._space = Space.VOXMM
             logger.debug("Moved vertices from lpsmm to voxmm.")
         else:
             logger.warning("Wrong initial space for this function.")
@@ -774,8 +921,12 @@ class StatefulTractogram:
     def _voxmm_to_lpsmm(self):
         """Unsafe function to transform vertices"""
         if self._space == Space.VOXMM:
-            self._voxmm_to_rasmm()
-            self._rasmm_to_lpsmm()
+            if self._tractogram.streamlines._data.size > 0:
+                scale = np.diag([*(1.0 / np.asarray(self._voxel_sizes, float)), 1.0])
+                _apply_affine_inplace(
+                    self._tractogram.streamlines, _FLIP_XY @ self._affine @ scale
+                )
+            self._space = Space.LPSMM
             logger.debug("Moved vertices from voxmm to lpsmm.")
         else:
             logger.warning("Wrong initial space for this function.")
@@ -783,8 +934,11 @@ class StatefulTractogram:
     def _lpsmm_to_vox(self):
         """Unsafe function to transform vertices"""
         if self._space == Space.LPSMM:
-            self._lpsmm_to_rasmm()
-            self._rasmm_to_vox()
+            if self._tractogram.streamlines._data.size > 0:
+                _apply_affine_inplace(
+                    self._tractogram.streamlines, self._inv_affine @ _FLIP_XY
+                )
+            self._space = Space.VOX
             logger.debug("Moved vertices from lpsmm to vox.")
         else:
             logger.warning("Wrong initial space for this function.")
@@ -792,8 +946,11 @@ class StatefulTractogram:
     def _vox_to_lpsmm(self):
         """Unsafe function to transform vertices"""
         if self._space == Space.VOX:
-            self._vox_to_rasmm()
-            self._rasmm_to_lpsmm()
+            if self._tractogram.streamlines._data.size > 0:
+                _apply_affine_inplace(
+                    self._tractogram.streamlines, _FLIP_XY @ self._affine
+                )
+            self._space = Space.LPSMM
             logger.debug("Moved vertices from vox to lpsmm.")
         else:
             logger.warning("Wrong initial space for this function.")
@@ -813,7 +970,9 @@ class StatefulTractogram:
             if self._origin == Origin.TRACKVIS:
                 shift *= -1
 
-            self._tractogram.streamlines._data += shift
+            _ensure_float_positions(self._tractogram.streamlines)
+            data = self._tractogram.streamlines._data
+            data += shift.astype(data.dtype, copy=False)
 
         if self._origin == Origin.NIFTI:
             logger.debug("Origin moved to the corner of voxel.")
