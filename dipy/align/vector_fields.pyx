@@ -705,7 +705,7 @@ def invert_vector_field_fixed_point_3d(floating[:, :, :, :] d,
         cnp.npy_intp nc = d.shape[2]
         cnp.npy_intp k, i, j, tid
         int iter_count, threads_to_use
-        double difmag, mag, maxlen, step_factor
+        double difmag, mag, maxlen, step_factor, slice_error, slice_max
         double epsilon = 0.5
         double error = 1 + tol
         double ss = spacing[0], sr = spacing[1], sc = spacing[2]
@@ -714,6 +714,7 @@ def invert_vector_field_fixed_point_3d(floating[:, :, :, :] d,
     ftype = np.asarray(d).dtype
     cdef:
         double[:, :, :] norms = np.zeros(shape=(ns, nr, nc), dtype=np.float64)
+        double[:, :] slice_stats = np.empty((ns, 2), dtype=np.float64)
         floating[:, :, :, :] p = np.zeros(shape=(ns, nr, nc, 3), dtype=ftype)
         floating[:, :, :, :] q = np.zeros(shape=(ns, nr, nc, 3), dtype=ftype)
 
@@ -743,20 +744,29 @@ def invert_vector_field_fixed_point_3d(floating[:, :, :, :] d,
 
             _compose_vector_fields_3d[floating](p, d, None, d_world2grid,
                                                 1.0, q, partial_stats)
-            difmag = 0
-            error = 0
-            for k in range(ns):
+            for k in prange(ns, schedule="static", num_threads=threads_to_use):
+                slice_error = 0
+                slice_max = 0
                 for i in range(nr):
                     for j in range(nc):
                         mag = sqrt((q[k, i, j, 0]/ss) ** 2 +
                                    (q[k, i, j, 1]/sr) ** 2 +
                                    (q[k, i, j, 2]/sc) ** 2)
                         norms[k, i, j] = mag
-                        error += mag
-                        if difmag < mag:
-                            difmag = mag
-            maxlen = difmag*epsilon
+                        slice_error = slice_error + mag
+                        if slice_max < mag:
+                            slice_max = mag
+                slice_stats[k, 0] = slice_error
+                slice_stats[k, 1] = slice_max
+
+            difmag = 0
+            error = 0
             for k in range(ns):
+                error += slice_stats[k, 0]
+                if difmag < slice_stats[k, 1]:
+                    difmag = slice_stats[k, 1]
+            maxlen = difmag * epsilon
+            for k in prange(ns, schedule="static", num_threads=threads_to_use):
                 for i in range(nr):
                     for j in range(nc):
                         if norms[k, i, j] > maxlen:
