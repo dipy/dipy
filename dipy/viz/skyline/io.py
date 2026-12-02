@@ -44,6 +44,7 @@ _NIFTI_TYPES = ("filenames", "rois", "peaks", "shm_coeffs")
 _PAM5_TYPES = ("peaks", "shm_coeffs")
 _EXTENSION_TYPES = {".nii": _NIFTI_TYPES, ".nii.gz": _NIFTI_TYPES, ".pam5": _PAM5_TYPES}
 _MIN_ODF_SH_ORDER = 4
+_UNREADABLE = (OSError, KeyError, ValueError, nib.filebasedimages.ImageFileError)
 
 
 def file_types(fname):
@@ -64,6 +65,20 @@ def file_types(fname):
     return _EXTENSION_TYPES.get(split_filename_extension(fname)[1].lower(), ())
 
 
+def _is_sh_size(n_coeffs):
+    """Tell whether ``n_coeffs`` is the coefficient count of an SH order 4 or higher."""
+    try:
+        return calculate_max_order(n_coeffs) >= _MIN_ODF_SH_ORDER
+    except ValueError:
+        return False
+
+
+def _pam5_holds_sh(fname):
+    """Tell whether a ``.pam5`` has a ``shm_coeff`` dataset; raise if unreadable."""
+    with h5py.File(fname, "r") as pam_file:
+        return "shm_coeff" in pam_file["pam"]
+
+
 def _holds_sh_coeffs(fname):
     """Tell whether a file looks like it stores SH coefficients, reading no data.
 
@@ -81,12 +96,46 @@ def _holds_sh_coeffs(fname):
     """
     try:
         if split_filename_extension(fname)[1].lower() == ".pam5":
-            with h5py.File(fname, "r") as pam_file:
-                return "shm_coeff" in pam_file["pam"]
+            return _pam5_holds_sh(fname)
         shape = nib.load(fname).shape
-        return len(shape) == 4 and calculate_max_order(shape[-1]) >= _MIN_ODF_SH_ORDER
-    except (OSError, KeyError, ValueError, nib.filebasedimages.ImageFileError):
+        return len(shape) == 4 and _is_sh_size(shape[-1])
+    except _UNREADABLE:
         return False
+
+
+def sniff_file(fname):
+    """Decide how Skyline loads a file from its extension and header.
+
+    Parameters
+    ----------
+    fname : str
+        Path of the file.
+
+    Returns
+    -------
+    str or None
+        Key of ``FILE_TYPE_LABELS`` the file loads as, or None when several
+        types fit or the file cannot be read.
+
+    Notes
+    -----
+    Reads no voxel data. A 4D volume is an image unless its last axis could
+    also hold peaks (a multiple of 3) or SH coefficients.
+    """
+    ext = split_filename_extension(fname)[1].lower()
+    if ext not in _EXTENSION_TYPES:
+        return "filenames"
+    try:
+        if ext == ".pam5":
+            return None if _pam5_holds_sh(fname) else "peaks"
+        shape = nib.load(fname).shape
+    except _UNREADABLE:
+        return None
+    if len(shape) <= 3:
+        return "filenames"
+    if len(shape) == 4:
+        return None if shape[-1] % 3 == 0 or _is_sh_size(shape[-1]) else "filenames"
+    return "peaks" if len(shape) == 5 and shape[-1] == 3 else None
 
 
 def default_file_type(fname):

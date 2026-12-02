@@ -26,6 +26,7 @@ from dipy.viz.skyline.io import (
     _validate_sh_basis,
     file_types,
     load_files,
+    sniff_file,
 )
 
 fury_trip_msg = (
@@ -644,7 +645,7 @@ class Skyline:
 
         A batch in progress owns the loading counters, so the files wait until
         it finishes, and so do they while a type choice is open. When the
-        sidebar exists, files whose extension several types share are not
+        sidebar exists, files whose type ``sniff_file`` cannot decide are not
         loaded until it asks which type each one is.
         """
         if (
@@ -654,22 +655,24 @@ class Skyline:
         ):
             return
         paths, self._pending_open_paths = self._pending_open_paths, []
-        options = {path: file_types(path) for path in paths}
-        shared = {path: kinds for path, kinds in options.items() if kinds}
-        if shared and self.UI_window is not None:
+        if self.UI_window is None:
+            self._append_visualization(filenames=paths)
+            return
+        sniffed = {path: sniff_file(path) for path in paths}
+        known = {path: kind for path, kind in sniffed.items() if kind}
+        ambiguous = {
+            path: file_types(path) for path, kind in sniffed.items() if not kind
+        }
+        if ambiguous:
             self._awaiting_file_types = True
             self.UI_window.ask_file_types(
-                shared,
-                partial(
-                    self._open_typed_files,
-                    filenames=[path for path in paths if path not in shared],
-                ),
+                ambiguous, partial(self._open_typed_files, known=known)
             )
         else:
-            self._append_visualization(filenames=paths)
+            self._open_typed_files({}, None, known=known)
 
-    def _open_typed_files(self, kinds, sh_basis, *, filenames):
-        """Load files once their types are chosen.
+    def _open_typed_files(self, kinds, sh_basis, *, known):
+        """Load files once their types are known.
 
         Parameters
         ----------
@@ -677,19 +680,14 @@ class Skyline:
             Chosen ``dipy.viz.skyline.io.FILE_TYPE_LABELS`` key of each file
             whose type was asked, or None when the choice was cancelled and
             those files are dropped.
-        sh_basis : str
+        sh_basis : str or None
             SH basis the files chosen as ODFs are read with.
-        filenames : list of str
-            Files loaded as detected from their extension.
+        known : dict
+            Sniffed ``FILE_TYPE_LABELS`` key of each file loaded without asking.
         """
         self._awaiting_file_types = False
-        batch = {
-            "filenames": list(filenames),
-            "rois": [],
-            "peaks": [],
-            "shm_coeffs": [],
-        }
-        for path, kind in (kinds or {}).items():
+        batch = {"filenames": [], "rois": [], "peaks": [], "shm_coeffs": []}
+        for path, kind in {**known, **(kinds or {})}.items():
             batch[kind].append(path)
         self._append_visualization(**batch, sh_basis=sh_basis)
 

@@ -53,15 +53,19 @@ which opens automatically. ::
 
 You can also drag files from the file manager and drop them on the Skyline
 window. Files of a format Skyline cannot open are skipped and a warning appears
-at the top of the sidebar. NIfTI files (``.nii``, ``.nii.gz``) can be loaded as
-an image, ROI, peaks or ODFs, and ``.pam5`` files as peaks or ODFs, so a dialog
-asks the type of each one. It preselects ODFs for a 4D NIfTI file with 15, 28,
-45, ... volumes (SH order 4 and above) and for a ``.pam5`` file that stores SH
-coefficients. ODFs open with the *Input SH basis* of the *Add Visualization*
-menu, ``descoteaux07`` unless ``--sh_basis`` says otherwise; the dialog names
-it. *Apply to all* gives the type you pick to every file that supports it, and
-*Cancel* skips those files. The same applies to files opened in an existing
-window from another launch.
+at the top of the sidebar. Skyline reads the header of each NIfTI file
+(``.nii``, ``.nii.gz``) and ``.pam5`` file and opens it without asking when one
+type fits: a 3D volume, or a 4D volume with a last axis that is not a multiple
+of 3 and not an SH coefficient count, opens as an image; an
+``(X, Y, Z, N, 3)`` volume and a ``.pam5`` file without SH coefficients open as
+peaks. When several types fit (a 4D volume whose last axis is a multiple of 3,
+or has 15, 28, 45, ... volumes, or a ``.pam5`` file that stores SH
+coefficients) or the file cannot be read, a dialog asks the type: image, ROI,
+peaks or ODFs. It preselects ODFs for SH coefficients. ODFs open with the
+*Input SH basis* of the *Add Visualization* menu, ``descoteaux07`` unless
+``--sh_basis`` says otherwise; the dialog names it. *Apply to all* gives the
+type you pick to every file that supports it, and *Cancel* skips those files.
+The same applies to files opened in an existing window from another launch.
 
 
 -----------------------------------------

@@ -1774,7 +1774,7 @@ def test_files_are_loaded_as_the_chosen_types(make_skyline, tmp_path):
             str(odfs): "shm_coeffs",
         },
         "tournier19",
-        filenames=[],
+        known={},
     )
 
     _wait_for_visualizations(viewer, 4)
@@ -1793,7 +1793,7 @@ def test_cancelling_the_type_choice_still_loads_the_other_files(make_skyline, tm
     viewer = make_skyline()
     viewer._awaiting_file_types = True
 
-    viewer._open_typed_files(None, "descoteaux07", filenames=[str(kept)])
+    viewer._open_typed_files(None, "descoteaux07", known={str(kept): "filenames"})
 
     _wait_for_visualizations(viewer, 1)
     assert [v.name for v in viewer.visualizations] == ["kept.nii.gz"]

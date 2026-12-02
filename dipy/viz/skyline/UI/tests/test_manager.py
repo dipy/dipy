@@ -41,6 +41,7 @@ else:
 
 AFFINE = np.eye(4)
 SHAPE = (8, 9, 10)
+AMBIGUOUS_SHAPE = (2, 2, 2, 6)
 
 
 @pytest.fixture(scope="module")
@@ -813,8 +814,8 @@ def test_dropped_nifti_waits_for_a_type_while_the_sidebar_asks(
     empty = _drawn_vertices(ui, window)
     first = tmp_path / "first.nii.gz"
     second = tmp_path / "second.nii.gz"
-    save_nifti(str(first), np.ones(SHAPE, dtype=np.float32), AFFINE)
-    save_nifti(str(second), np.ones(SHAPE, dtype=np.float32), AFFINE)
+    save_nifti(str(first), np.ones(AMBIGUOUS_SHAPE, dtype=np.float32), AFFINE)
+    save_nifti(str(second), np.ones(AMBIGUOUS_SHAPE, dtype=np.float32), AFFINE)
     import_viewer.handle_drop([str(first)])
 
     import_viewer._open_pending_files()
@@ -828,13 +829,46 @@ def test_dropped_nifti_waits_for_a_type_while_the_sidebar_asks(
     assert import_viewer._loading_total == 0
 
 
+def test_dropped_files_with_a_certain_type_load_without_asking(
+    ui, import_viewer, tmp_path
+):
+    window = _window()
+    import_viewer.UI_window = window
+    image = tmp_path / "vol.nii.gz"
+    save_nifti(str(image), np.ones(SHAPE, dtype=np.float32), AFFINE)
+    import_viewer.handle_drop([str(image)])
+
+    import_viewer._open_pending_files()
+
+    assert window._type_choice is None
+    assert import_viewer._awaiting_file_types is False
+    assert import_viewer._loading_total == 1
+
+
+def test_certain_files_load_with_the_ambiguous_ones_once_types_are_chosen(
+    ui, import_viewer, tmp_path
+):
+    window = _window()
+    import_viewer.UI_window = window
+    image = tmp_path / "vol.nii.gz"
+    unsure = tmp_path / "unsure.nii.gz"
+    save_nifti(str(image), np.ones(SHAPE, dtype=np.float32), AFFINE)
+    save_nifti(str(unsure), np.ones(AMBIGUOUS_SHAPE, dtype=np.float32), AFFINE)
+    import_viewer.handle_drop([str(image), str(unsure)])
+
+    import_viewer._open_pending_files()
+
+    assert list(window._type_choice["selected"]) == [str(unsure)]
+    assert import_viewer._loading_total == 0
+
+
 def test_dropped_sh_coefficients_are_preselected_as_odfs(ui, import_viewer, tmp_path):
     window = _window()
     import_viewer.UI_window = window
     odfs = tmp_path / "odf.nii.gz"
     image = tmp_path / "vol.nii.gz"
     save_nifti(str(odfs), np.zeros((2, 2, 2, 15), dtype=np.float32), AFFINE)
-    save_nifti(str(image), np.zeros(SHAPE, dtype=np.float32), AFFINE)
+    save_nifti(str(image), np.zeros(AMBIGUOUS_SHAPE, dtype=np.float32), AFFINE)
 
     import_viewer.handle_drop([str(odfs), str(image)])
     import_viewer._open_pending_files()
@@ -851,7 +885,7 @@ def test_type_choice_states_the_assumed_basis_only_when_odfs_are_chosen(
     odfs = tmp_path / "odf.nii.gz"
     image = tmp_path / "vol.nii.gz"
     save_nifti(str(odfs), np.zeros((2, 2, 2, 15), dtype=np.float32), AFFINE)
-    save_nifti(str(image), np.zeros(SHAPE, dtype=np.float32), AFFINE)
+    save_nifti(str(image), np.zeros(AMBIGUOUS_SHAPE, dtype=np.float32), AFFINE)
     drawn = {}
     for path in (odfs, image):
         window = _window(sh_basis="tournier19")
@@ -870,7 +904,7 @@ def test_type_choice_dialog_fits_the_odf_note_without_scrolling(
     window = _window()
     import_viewer.UI_window = window
     image = tmp_path / "vol.nii.gz"
-    save_nifti(str(image), np.zeros(SHAPE, dtype=np.float32), AFFINE)
+    save_nifti(str(image), np.zeros(AMBIGUOUS_SHAPE, dtype=np.float32), AFFINE)
     import_viewer.handle_drop([str(image)])
     import_viewer._open_pending_files()
     for _ in range(3):

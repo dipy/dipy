@@ -19,6 +19,7 @@ from dipy.viz.skyline.io import (
     file_types,
     load_files,
     load_npy,
+    sniff_file,
 )
 
 AFFINE = np.array(
@@ -553,3 +554,49 @@ def test_default_file_type_falls_back_for_hdf5_files_that_are_not_pam5(tmp_path)
         other.create_group("not_pam")
 
     assert default_file_type(path) == "peaks"
+
+
+@pytest.mark.parametrize(
+    "shape, expected",
+    [
+        ((2, 2, 2), "filenames"),
+        ((2, 2, 2, 1), "filenames"),
+        ((2, 2, 2, 7), "filenames"),
+        ((2, 2, 2, 2, 3), "peaks"),
+        ((2, 2, 2, 6), None),
+        ((2, 2, 2, 9), None),
+        ((2, 2, 2, 15), None),
+        ((2, 2, 2, 2, 2), None),
+    ],
+)
+def test_sniff_file_decides_nifti_types_from_the_header_shape(
+    tmp_path, shape, expected
+):
+    path = str(tmp_path / "vol.nii.gz")
+    save_nifti(path, np.zeros(shape, dtype=np.float32), AFFINE)
+
+    assert sniff_file(path) == expected
+
+
+def test_sniff_file_asks_for_pam5_only_when_it_holds_sh_coefficients(tmp_path):
+    with_sh = _pam5(tmp_path)
+    pam = load_pam(with_sh)
+    pam.shm_coeff = None
+    without_sh = str(tmp_path / "no_sh.pam5")
+    save_pam(without_sh, pam, affine=AFFINE)
+
+    assert sniff_file(with_sh) is None
+    assert sniff_file(without_sh) == "peaks"
+
+
+@pytest.mark.parametrize("fname", ["tracts.trk", "lh.gii.gz", "notes.txt"])
+def test_sniff_file_loads_single_meaning_extensions_as_files(fname):
+    assert sniff_file(fname) == "filenames"
+
+
+@pytest.mark.parametrize("name", ["broken.nii.gz", "broken.pam5"])
+def test_sniff_file_cannot_decide_for_unreadable_files(tmp_path, name):
+    path = tmp_path / name
+    path.write_text("not a real file")
+
+    assert sniff_file(str(path)) is None
