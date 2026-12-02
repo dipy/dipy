@@ -28,6 +28,10 @@ _NUMERIC_INPUT_EDITING = {}
 
 _NUMERIC_INPUT_DRAFT = {}
 _LAST_DIR = Path("~").expanduser() / ".dipy"
+# Dialog minimum width in font sizes, and the paddings that size its box and title bar.
+_DIALOG_MIN_WIDTH = 22.0
+_DIALOG_WINDOW_PADDING = (16.0, 12.0)
+_DIALOG_TITLE_PADDING = (4.0, 6.0)
 
 
 def _ensure_last_dir():
@@ -223,6 +227,7 @@ def open_confirmation_dialog(
     *,
     okay_text="Okay",
     cancel_text="Cancel",
+    body=None,
 ):
     """Drive a modal confirmation popup for the current frame.
 
@@ -236,6 +241,9 @@ def open_confirmation_dialog(
         Label for the confirm button.
     cancel_text : str, optional
         Label for the dismiss button.
+    body : callable, optional
+        Called without arguments to draw extra widgets between the message
+        and the buttons.
 
     Returns
     -------
@@ -247,10 +255,22 @@ def open_confirmation_dialog(
     imgui.push_style_color(
         imgui.Col_.title_bg_active, imgui.get_color_u32(THEME["primary"])
     )
-    opened, _ = imgui.begin_popup_modal(title, None, imgui.WindowFlags_.no_resize)
+    imgui.set_next_window_size_constraints(
+        (imgui.get_font_size() * _DIALOG_MIN_WIDTH, 0), (1e9, 1e9)
+    )
+    imgui.push_style_var(imgui.StyleVar_.frame_padding, _DIALOG_TITLE_PADDING)
+    imgui.push_style_var(imgui.StyleVar_.window_padding, _DIALOG_WINDOW_PADDING)
+    opened, _ = imgui.begin_popup_modal(
+        title,
+        None,
+        imgui.WindowFlags_.no_resize | imgui.WindowFlags_.always_auto_resize,
+    )
+    imgui.pop_style_var(2)
 
     if opened:
         imgui.text(message)
+        if body is not None:
+            body()
         style = imgui.get_style()
         button_width = (
             imgui.calc_text_size(okay_text).x
@@ -327,7 +347,7 @@ def loading(title, message, show):
 
 
 def warning_message(message):
-    """Draw a warning icon with primary-colored text.
+    """Draw a warning icon with primary-colored text, wrapped to the window.
 
     Parameters
     ----------
@@ -337,7 +357,9 @@ def warning_message(message):
     warning_icon = icons_fontawesome_6.ICON_FA_TRIANGLE_EXCLAMATION
     imgui.text_colored(THEME["primary"], warning_icon)
     imgui.same_line(0, 4)
+    imgui.push_text_wrap_pos(0.0)
     imgui.text_colored(THEME["primary"], message)
+    imgui.pop_text_wrap_pos()
 
 
 def color_picker(

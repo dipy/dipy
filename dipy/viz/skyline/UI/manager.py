@@ -2,6 +2,8 @@
 
 from collections.abc import Callable
 from functools import partial
+from pathlib import Path
+import time
 
 from dipy.utils.optpkg import optional_package
 from dipy.viz.skyline.UI.elements import (
@@ -9,13 +11,21 @@ from dipy.viz.skyline.UI.elements import (
     colors_equal,
     dropdown,
     loading,
+    open_confirmation_dialog,
     render_file_dialog,
     render_section_header,
     thin_slider,
     toggle_button,
+    warning_message,
 )
 from dipy.viz.skyline.UI.theme import FONT, FONT_AWESOME, THEME
-from dipy.viz.skyline.io import SH_BASES, _validate_sh_basis
+from dipy.viz.skyline.io import (
+    FILE_TYPE_LABELS,
+    SH_BASES,
+    _validate_sh_basis,
+    choose_file_type,
+    default_file_type,
+)
 
 imgui_bundle, has_imgui, _ = optional_package("imgui_bundle", min_version="1.93.0")
 if has_imgui:
@@ -38,6 +48,7 @@ _SH_BASIS_LABELS = (
     "Tournier07 (MRtrix 0.2)",
     "Tournier19 (MRtrix3)",
 )
+_NOTICE_SECONDS = 8.0
 
 
 class UIManager:
@@ -58,6 +69,41 @@ class UIManager:
             Arbitrary window object owned by the caller.
         """
         self.windows[window_name] = window_instance
+
+
+def draw_type_choice_rows(choice):
+    """Draw the type dropdown of each file, the apply-to-all checkbox, and the SH basis.
+
+    Parameters
+    ----------
+    choice : dict
+        State built by :meth:`UIWindow.ask_file_types`; updated in place.
+    """
+    options, selected = choice["options"], choice["selected"]
+    imgui.push_style_var(imgui.StyleVar_.frame_padding, (2.0, 1.0))
+    ticked, choice["apply_all"] = imgui.checkbox("Apply to all", choice["apply_all"])
+    imgui.pop_style_var()
+    if ticked and choice["apply_all"]:
+        first = next(iter(selected))
+        choose_file_type(selected, options, first, selected[first], apply_all=True)
+    for path, kinds in options.items():
+        imgui.push_id(path)
+        labels = [FILE_TYPE_LABELS[kind] for kind in kinds]
+        changed, label = dropdown(
+            Path(path).name, labels, FILE_TYPE_LABELS[selected[path]], width=140
+        )
+        if changed:
+            choose_file_type(
+                selected,
+                options,
+                path,
+                kinds[labels.index(label)],
+                apply_all=choice["apply_all"],
+            )
+        imgui.pop_id()
+    if "shm_coeffs" in selected.values():
+        imgui.text_disabled(f"ODFs open with the {choice['basis_label']} SH basis.")
+        imgui.text_disabled("Change it in Add Visualization.")
 
 
 class UIWindow:
@@ -166,6 +212,9 @@ class UIWindow:
         self.logo_size = (32, 32)
         self._title_text = "DIPY SKYLINE"
         self._show_loader = False
+        self._notice = None
+        self._notice_deadline = 0.0
+        self._type_choice = None
         self._loading_message = "Loading..."
         self.render_callback = render_callback
         if render_callback is None or not isinstance(render_callback, Callable):
@@ -325,26 +374,26 @@ class UIWindow:
                 )
 
             if imgui.begin_menu("ODFs"):
+                if imgui.menu_item("Select files...", "", False)[0]:
+                    self.request_file_dialog = False
+                    self._is_dialog_open = True
+                    render_file_dialog(
+                        title="Select Spherical Harmonics ODFs File(s)",
+                        name="ODFs Files (*.pam5 *.nii *.nii.gz)",
+                        extensions="*.pam5 *.nii *.gz",
+                        callback=partial(
+                            self._file_dialog_closed, sh_basis=self._sh_basis
+                        ),
+                        type="shm_coeff",
+                    )
                 current_label = _SH_BASIS_LABELS[SH_BASES.index(self._sh_basis)]
                 changed, selected_label = dropdown(
                     "Input SH basis", _SH_BASIS_LABELS, current_label, width=220
                 )
                 if changed:
                     self._sh_basis = SH_BASES[_SH_BASIS_LABELS.index(selected_label)]
+                imgui.text("Also used for dropped files.")
                 imgui.text("Converted to Fury standard for display.")
-                if imgui.menu_item("Select files...", "", False)[0]:
-                    self.request_file_dialog = False
-                    self._is_dialog_open = True
-                    selected_basis = self._sh_basis
-                    render_file_dialog(
-                        title="Select Spherical Harmonics ODFs File(s)",
-                        name="ODFs Files (*.pam5 *.nii *.nii.gz)",
-                        extensions="*.pam5 *.nii *.gz",
-                        callback=partial(
-                            self._file_dialog_closed, sh_basis=selected_basis
-                        ),
-                        type="shm_coeff",
-                    )
                 imgui.end_menu()
 
             if imgui.menu_item("Surfaces", "", False)[0]:
@@ -420,6 +469,11 @@ class UIWindow:
         imgui.set_cursor_screen_pos(org_start)
         imgui.dummy((available_width, self.logo_size[1] + spacing * 5 + 1))
         imgui.pop_id()
+        if self._notice is not None:
+            if time.monotonic() < self._notice_deadline:
+                warning_message(self._notice)
+            else:
+                self._notice = None
         self._render_global_slice_controls()
 
         imgui.begin_child(
@@ -507,6 +561,8 @@ class UIWindow:
         if self._show_loader and not imgui.is_popup_open("LoadingOverlay"):
             imgui.open_popup("LoadingOverlay")
         loading("LoadingOverlay", self._loading_message, self._show_loader)
+        if self._type_choice is not None:
+            self._render_type_choice()
 
     def _render_global_slice_controls(self):
         """Draw global axis controls outside the scrolling dataset list."""
@@ -645,6 +701,59 @@ class UIWindow:
         else:
             return
         self.snapshot_callback(snapshot_path)
+
+    def show_notice(self, message, *, duration=_NOTICE_SECONDS):
+        """Show a warning below the sidebar header, replacing any previous one.
+
+        Parameters
+        ----------
+        message : str
+            Text of the warning.
+        duration : float, optional
+            Seconds the warning stays visible.
+        """
+        self._notice = message
+        self._notice_deadline = time.monotonic() + duration
+
+    def ask_file_types(self, options, callback):
+        """Ask which type to load files as, in a dialog over the sidebar.
+
+        Parameters
+        ----------
+        options : dict
+            Types each path can be loaded as, as returned by
+            ``dipy.viz.skyline.io.file_types``. The file's
+            ``dipy.viz.skyline.io.default_file_type`` is preselected.
+        callback : callable
+            Called once the dialog closes as ``callback(kinds, sh_basis)``: ``kinds``
+            is a dict of the chosen type of each path after *Load*, or None after
+            *Cancel*; ``sh_basis`` is the sidebar's current *Input SH basis*, which
+            ODFs are loaded with.
+        """
+        self._type_choice = {
+            "options": options,
+            "selected": {path: default_file_type(path) for path in options},
+            "basis_label": _SH_BASIS_LABELS[SH_BASES.index(self._sh_basis)],
+            "apply_all": False,
+            "callback": callback,
+        }
+
+    def _render_type_choice(self):
+        """Draw the dialog opened by :meth:`ask_file_types` for this frame."""
+        choice = self._type_choice
+        popup_id = "Select File Types##file_types"
+        if not imgui.is_popup_open(popup_id):
+            imgui.open_popup(popup_id)
+        state = open_confirmation_dialog(
+            popup_id,
+            "More than one type can open these files.",
+            okay_text="Load",
+            body=partial(draw_type_choice_rows, choice),
+        )
+        if state in ("okay", "cancel"):
+            self._type_choice = None
+            kinds = choice["selected"] if state == "okay" else None
+            choice["callback"](kinds, self._sh_basis)
 
     def update_loader(self, *, show, message=None):
         """Toggle the modal loading overlay.
