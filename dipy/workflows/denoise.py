@@ -12,7 +12,7 @@ from dipy.denoise.noise_estimate import estimate_sigma
 from dipy.denoise.patch2self import patch2self
 from dipy.denoise.pca_noise_estimate import pca_noise_estimate
 from dipy.io.gradients import read_bvals_bvecs
-from dipy.io.image import load_nifti, save_nifti
+from dipy.io.image import load_nifti, load_nifti_data, save_nifti
 from dipy.segment.threshold import otsu
 from dipy.utils.logging import logger
 from dipy.workflows.multi_io import _resolve_path_or_pattern
@@ -109,6 +109,90 @@ def select_denoising_method(
     return "patch2self", reason
 
 
+def _resolve_matching_files(files, *, n_inputs, label):
+    """Resolve optional per-input files and check there is one per input.
+
+    Parameters
+    ----------
+    files : str or Path or list or None
+        File paths, directories or glob patterns.
+    n_inputs : int
+        Number of input volumes.
+    label : str
+        Name of the files, used in error messages.
+
+    Returns
+    -------
+    list of Path or None
+        One resolved file per input, or None when ``files`` is None.
+    """
+    if files is None:
+        return None
+    if not isinstance(files, list):
+        files = [files]
+    resolved = []
+    for pattern in files:
+        matches = _resolve_path_or_pattern(pattern)
+        if not matches:
+            logger.error(f"{label} file not found: {pattern}")
+            sys.exit(1)
+        resolved.extend(matches)
+    if n_inputs and len(resolved) != n_inputs:
+        logger.error(f"{len(resolved)} {label} files for {n_inputs} input volumes.")
+        sys.exit(1)
+    return resolved
+
+
+def _load_mask(mask_files, idx, data):
+    """Load the mask of one input volume.
+
+    Parameters
+    ----------
+    mask_files : list of Path or None
+        One mask file per input volume.
+    idx : int
+        Index of the input volume.
+    data : ndarray
+        Input volume.
+
+    Returns
+    -------
+    ndarray or None
+        Boolean mask, or None when no mask files are given.
+    """
+    if mask_files is None:
+        return None
+    mask = load_nifti_data(mask_files[idx]).astype(bool)
+    if mask.shape != data.shape[:3]:
+        logger.error(
+            f"Mask {mask_files[idx]} has shape {mask.shape}, expected {data.shape[:3]}."
+        )
+        sys.exit(1)
+    return mask
+
+
+def _restore_outside_mask(denoised, data, mask):
+    """Put the original values back outside the mask.
+
+    Parameters
+    ----------
+    denoised : ndarray
+        Denoised data, zero outside the mask.
+    data : ndarray
+        Original data.
+    mask : ndarray or None
+        Boolean mask of the denoised voxels.
+
+    Returns
+    -------
+    ndarray
+        Denoised data inside the mask, original data outside of it.
+    """
+    if mask is not None:
+        denoised[~mask] = data[~mask]
+    return denoised
+
+
 class DenoiseFlow(Workflow):
     @classmethod
     def get_short_name(cls):
@@ -119,6 +203,7 @@ class DenoiseFlow(Workflow):
         input_files,
         *,
         bvalues_files=None,
+        mask_files=None,
         method="auto",
         b0_threshold=50,
         min_volumes=10,
@@ -164,6 +249,12 @@ class DenoiseFlow(Workflow):
             'patch2self' and used by 'auto' to separate b0 volumes from
             diffusion-weighted ones. Without it, 'auto' treats every volume
             as diffusion-weighted.
+        mask_files : variable string or Path, optional
+            Path to the brain masks, one per input volume. The voxels outside
+            the mask keep their original values. 'mppca' and 'nlmeans' skip
+            the background, which makes them faster; with 'mppca', the voxels
+            inside the mask get the same values as when denoising the whole
+            volume.
         method : string, optional
             Denoising method: 'auto', 'patch2self', 'mppca' or 'nlmeans'.
             Any value other than 'auto' forces that method and the
@@ -221,31 +312,17 @@ class DenoiseFlow(Workflow):
             )
             sys.exit(1)
 
-        if bvalues_files is not None:
-            if not isinstance(bvalues_files, list):
-                bvalues_files = [bvalues_files]
-            resolved_bvals = []
-            for pattern in bvalues_files:
-                matches = _resolve_path_or_pattern(pattern)
-                if not matches:
-                    logger.error(f"b-values file not found: {pattern}")
-                    sys.exit(1)
-                resolved_bvals.extend(matches)
-            bvalues_files = resolved_bvals
         if isinstance(patch_radius, list) and len(patch_radius) == 1:
             patch_radius = int(patch_radius[0])
 
         io_it = self.get_io_iterator()
-        if (
-            bvalues_files is not None
-            and io_it
-            and len(bvalues_files) != len(io_it.inputs[0])
-        ):
-            logger.error(
-                f"{len(bvalues_files)} b-values files for "
-                f"{len(io_it.inputs[0])} input volumes."
-            )
-            sys.exit(1)
+        n_inputs = len(io_it.inputs[0]) if io_it else 0
+        bvalues_files = _resolve_matching_files(
+            bvalues_files, n_inputs=n_inputs, label="b-values"
+        )
+        mask_files = _resolve_matching_files(
+            mask_files, n_inputs=n_inputs, label="mask"
+        )
 
         for idx, (fpath, odenoised) in enumerate(io_it):
             if self._skip:
@@ -267,6 +344,7 @@ class DenoiseFlow(Workflow):
                     )
                     sys.exit(1)
                 b0s_mask = bvals <= b0_threshold
+            mask = _load_mask(mask_files, idx, data)
 
             chosen = method
             if method == "auto":
@@ -308,7 +386,7 @@ class DenoiseFlow(Workflow):
                 )
             elif chosen == "mppca":
                 denoised_data = mppca(
-                    data, patch_radius=patch_radius, num_threads=num_threads
+                    data, mask=mask, patch_radius=patch_radius, num_threads=num_threads
                 )
             else:
                 sigma_used = sigma
@@ -319,12 +397,14 @@ class DenoiseFlow(Workflow):
                 denoised_data = nlmeans(
                     data,
                     sigma=sigma_used,
+                    mask=mask,
                     patch_radius=patch_radius,
                     block_radius=block_radius,
                     rician=rician,
                     num_threads=num_threads,
                 )
 
+            denoised_data = _restore_outside_mask(denoised_data, data, mask)
             save_nifti(odenoised, denoised_data, affine, hdr=image.header)
             logger.info("Denoised volume saved as %s", odenoised)
 
@@ -536,6 +616,7 @@ class LPCAFlow(Workflow):
         patch_radius=2,
         pca_method="eig",
         tau_factor=2.3,
+        mask_files=None,
         num_threads=None,
         out_dir="",
         out_denoised="dwi_lpca.nii.gz",
@@ -586,6 +667,11 @@ class LPCAFlow(Workflow):
             noise standard deviation and the threshold $\tau$. If
             $\tau_{factor}$ is set to None, it will be automatically calculated
             using the Marcenko-Pastur distribution :footcite:p`Veraart2016b`.
+        mask_files : variable string or Path, optional
+            Path to the brain masks, one per input volume. Only the voxels
+            inside the mask are denoised, faster, and with the same values as
+            when denoising the whole volume. The others keep their original
+            values.
         num_threads : int, optional
             Number of OpenMP threads to use for parallel processing. If None,
             uses all available CPU threads. Set to 1 to disable parallel processing.
@@ -602,9 +688,13 @@ class LPCAFlow(Workflow):
         io_it = self.get_io_iterator()
         if isinstance(patch_radius, list) and len(patch_radius) == 1:
             patch_radius = int(patch_radius[0])
-        for dwi, bval, bvec, odenoised in io_it:
+        mask_files = _resolve_matching_files(
+            mask_files, n_inputs=len(io_it.inputs[0]) if io_it else 0, label="mask"
+        )
+        for idx, (dwi, bval, bvec, odenoised) in enumerate(io_it):
             logger.info("Denoising %s", dwi)
             data, affine, image = load_nifti(dwi, return_img=True)
+            mask = _load_mask(mask_files, idx, data)
 
             sigma_used = sigma
             if not sigma:
@@ -619,11 +709,13 @@ class LPCAFlow(Workflow):
             denoised_data = localpca(
                 data,
                 sigma=sigma_used,
+                mask=mask,
                 patch_radius=patch_radius,
                 pca_method=pca_method,
                 tau_factor=tau_factor,
                 num_threads=num_threads,
             )
+            denoised_data = _restore_outside_mask(denoised_data, data, mask)
             save_nifti(odenoised, denoised_data, affine, hdr=image.header)
 
             logger.info("Denoised volume saved as %s", odenoised)
@@ -640,6 +732,7 @@ class MPPCAFlow(Workflow):
         patch_radius=2,
         pca_method="eig",
         return_sigma=False,
+        mask_files=None,
         num_threads=None,
         out_dir="",
         out_denoised="dwi_mppca.nii.gz",
@@ -667,6 +760,11 @@ class MPPCAFlow(Workflow):
         return_sigma : bool, optional
             If true, a noise standard deviation estimate based on the
             Marcenko-Pastur distribution is returned :footcite:p:`Veraart2016b`.
+        mask_files : variable string or Path, optional
+            Path to the brain masks, one per input volume. Only the voxels
+            inside the mask are denoised, faster, and with the same values as
+            when denoising the whole volume. The others keep their original
+            values and get a zero sigma.
         num_threads : int, optional
             Number of OpenMP threads to use for parallel processing. If None,
             uses all available CPU threads. Set to 1 to disable parallel processing.
@@ -686,17 +784,23 @@ class MPPCAFlow(Workflow):
         if isinstance(patch_radius, list) and len(patch_radius) == 1:
             patch_radius = int(patch_radius[0])
 
-        for dwi, odenoised, osigma in io_it:
+        mask_files = _resolve_matching_files(
+            mask_files, n_inputs=len(io_it.inputs[0]) if io_it else 0, label="mask"
+        )
+        for idx, (dwi, odenoised, osigma) in enumerate(io_it):
             logger.info("Denoising %s", dwi)
             data, affine, image = load_nifti(dwi, return_img=True)
+            mask = _load_mask(mask_files, idx, data)
 
             denoised_data, sigma = mppca(
                 data,
+                mask=mask,
                 patch_radius=patch_radius,
                 pca_method=pca_method,
                 return_sigma=True,
                 num_threads=num_threads,
             )
+            denoised_data = _restore_outside_mask(denoised_data, data, mask)
 
             save_nifti(odenoised, denoised_data, affine, hdr=image.header)
             logger.info("Denoised volume saved as %s", odenoised)

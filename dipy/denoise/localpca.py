@@ -4,6 +4,7 @@ from warnings import warn
 import numpy as np
 from scipy.linalg import eigh
 from scipy.linalg.lapack import dgesvd as real_svd, zgesvd as complex_svd
+from scipy.ndimage import maximum_filter
 
 from dipy.denoise._localpca import local_pca_denoise
 from dipy.denoise.pca_noise_estimate import pca_noise_estimate
@@ -336,7 +337,10 @@ def genpca(
     mask : 3D boolean array, optional
         A mask with voxels that are true inside the brain and false outside of
         it. The function denoises within the true part and returns zeros
-        outside of those voxels.
+        outside of those voxels. Every patch overlapping the mask is
+        processed, so the voxels inside the mask get the same values as when
+        denoising the whole volume, while the background far from the mask is
+        skipped.
     patch_radius : int or 1D array, optional
         The radius of the local patch to be taken around each voxel (in
         voxels). E.g. patch_radius=2 gives 5x5x5 patches.
@@ -446,10 +450,17 @@ def genpca(
     if tau_factor is None:
         tau_factor = 1 + np.sqrt(dim / num_samples)
 
+    centers = (
+        maximum_filter(
+            np.asarray(mask, dtype=np.uint8), size=tuple(patch_size), mode="constant"
+        )
+        > 0
+    )
+
     if not is_svd and not np.issubdtype(calc_dtype, np.complexfloating):
         theta, thetax, var_acc = local_pca_denoise(
             np.ascontiguousarray(arr, dtype=calc_dtype),
-            np.asarray(mask, dtype=bool),
+            centers,
             patch_radius_arr,
             tau_factor,
             sigma2=None if sigma is None else var,
@@ -462,7 +473,7 @@ def genpca(
     else:
         theta, thetax, var, thetavar = _local_pca_loop(
             arr,
-            mask=mask,
+            mask=centers,
             patch_radius_arr=patch_radius_arr,
             patch_size=patch_size,
             sigma=sigma,
@@ -473,7 +484,10 @@ def genpca(
             return_sigma=return_sigma,
         )
 
-    denoised_arr = thetax / theta
+    # Voxels far outside the mask are covered by no patch (0 / 0); they are
+    # zeroed below.
+    with np.errstate(invalid="ignore"):
+        denoised_arr = thetax / theta
 
     if not np.issubdtype(calc_dtype, np.complexfloating):
         denoised_arr.clip(min=0, out=denoised_arr)
@@ -482,7 +496,8 @@ def genpca(
 
     if return_sigma is True:
         if sigma is None:
-            var = var / thetavar
+            with np.errstate(invalid="ignore"):
+                var = var / thetavar
             var[mask == 0] = 0
             return denoised_arr.astype(out_dtype), np.sqrt(var)
         else:
@@ -524,7 +539,10 @@ def localpca(
     mask : 3D boolean array, optional
         A mask with voxels that are true inside the brain and false outside of
         it. The function denoises within the true part and returns zeros
-        outside of those voxels.
+        outside of those voxels. Every patch overlapping the mask is
+        processed, so the voxels inside the mask get the same values as when
+        denoising the whole volume, while the background far from the mask is
+        skipped.
     patch_radius : int or 1D array, optional
         The radius of the local patch to be taken around each voxel (in
         voxels). E.g. patch_radius=2 gives 5x5x5 patches.
@@ -639,7 +657,10 @@ def mppca(
     mask : 3D boolean array, optional
         A mask with voxels that are true inside the brain and false outside of
         it. The function denoises within the true part and returns zeros
-        outside of those voxels.
+        outside of those voxels. Every patch overlapping the mask is
+        processed, so the voxels inside the mask get the same values as when
+        denoising the whole volume, while the background far from the mask is
+        skipped.
     patch_radius : int or 1D array, optional
         The radius of the local patch to be taken around each voxel (in
         voxels). E.g. patch_radius=2 gives 5x5x5 patches.

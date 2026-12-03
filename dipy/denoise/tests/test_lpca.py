@@ -558,11 +558,12 @@ def _low_rank_volume(rng, *, shape, dim, rank=3, dtype=np.float64):
 @set_random_number_generator(1234)
 def test_genpca_kernel_matches_loop(rng=None):
     # n_samples (27) < dim (40) uses the Gram matrix, n_samples > dim (20) the
-    # covariance matrix; both must match the voxel-wise reference loop.
+    # covariance matrix; both must match the voxel-wise reference loop run on
+    # the whole volume, also inside a mask.
     shape = (9, 8, 7)
     patch_radius = np.array([1, 1, 1])
     mask = np.zeros(shape, dtype=bool)
-    mask[1:8, 2:7, 1:6] = True
+    mask[3:6, 3:5, 2:5] = True
     for dim in (40, 20):
         arr = _low_rank_volume(rng, shape=shape, dim=dim)
         tau_factor = 1 + np.sqrt(dim / 27)
@@ -570,7 +571,7 @@ def test_genpca_kernel_matches_loop(rng=None):
             for msk in (np.ones(shape, dtype=bool), mask):
                 theta, thetax, var, _ = _local_pca_loop(
                     arr,
-                    mask=msk,
+                    mask=np.ones(shape, dtype=bool),
                     patch_radius_arr=patch_radius,
                     patch_size=2 * patch_radius + 1,
                     sigma=sigma,
@@ -624,3 +625,21 @@ def test_mppca_background_sigma_finite():
     assert_(np.all(np.isfinite(sigma)))
     assert_(np.all(np.isfinite(den)))
     assert_equal(den[0, 0, 0], np.zeros(30))
+
+
+@set_random_number_generator(2468)
+def test_genpca_mask_matches_whole_volume(rng=None):
+    arr = _low_rank_volume(rng, shape=(20, 18, 12), dim=40)
+    mask = np.zeros(arr.shape[:3], dtype=bool)
+    mask[7:13, 6:11, 4:8] = True
+    for pca_method in ("eig", "svd"):
+        full, full_sigma = mppca(
+            arr, patch_radius=2, pca_method=pca_method, return_sigma=True
+        )
+        den, sigma = mppca(
+            arr, mask=mask, patch_radius=2, pca_method=pca_method, return_sigma=True
+        )
+        assert_array_almost_equal(den[mask], full[mask], decimal=8)
+        assert_array_almost_equal(sigma[mask], full_sigma[mask], decimal=8)
+        assert_equal(den[~mask], 0)
+        assert_equal(sigma[~mask], 0)
