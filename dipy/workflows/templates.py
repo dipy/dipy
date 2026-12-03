@@ -13,7 +13,7 @@ import logging
 PREPROCESSING_PIPELINE = """
 [General]
 name = "preprocessing_pipeline"
-description = "Full preprocessing: denoise → Gibbs → motion → bias → reslice → mask"
+description = "Full preprocessing: denoise → Gibbs → motion → distortion → bias → reslice → mask"
 version = "1.0.0"
 author = "DIPY Developers"
 
@@ -53,10 +53,36 @@ input_files = "${gibbs.out_unring}"
 bvalues_files = "${io.bvals}"
 bvectors_files = "${io.bvecs}"
 
+# Susceptibility distortion. With an image acquired with the opposite phase
+# encoding, SuCor estimates the field from the pair. Without one, Synb0-SyN
+# estimates it from the T1 image. With neither, or when the phase-encoding
+# direction is unknown, both stages are skipped and the stages after them read
+# the motion-corrected data, as the fallbacks say.
+[[pipeline]]
+name = "synb0_correction"
+cli = "dipy_correct_synb0_syn"
+dwi_files = "${motion_correction.out_moved}"
+t1_files = "${io.t1w}"
+pe_direction = "${io.pe_dir}"
+out_corrected = "synb0_corrected.nii.gz"
+out_field = "synb0_field.nii.gz"
+optional = true
+unless = "${io.dwi_opp_phase}"
+fallback = { out_corrected = "${motion_correction.out_moved}" }
+
+[[pipeline]]
+name = "distortion_correction"
+cli = "dipy_correct_sucor"
+input_files_plus = "${motion_correction.out_moved}"
+input_files_minus = "${io.dwi_opp_phase}"
+pe_direction = "${io.pe_dir}"
+optional = true
+fallback = { out_plus = "${synb0_correction.out_corrected}" }
+
 [[pipeline]]
 name = "bias_correction"
 cli = "dipy_correct_biasfield"
-input_files = "${motion_correction.out_moved}"
+input_files = "${distortion_correction.out_plus}"
 bval = "${io.bvals}"
 bvec = "${motion_correction.out_bvecs}"
 method = "bspline"
@@ -253,6 +279,9 @@ bundle_atlas_dir = ""
 #      denoised, unrung, bias-corrected data, and on the final grid.
 #   5. Motion correction rotates the b-vectors; every later stage reads the
 #      rotated ones.
+#   6. Susceptibility distortion is corrected after motion correction, which
+#      brings every volume to the position of the b0 volume the distortion
+#      field is estimated from.
 [[pipeline]]
 name = "denoise"
 cli = "dipy_denoise"
@@ -273,10 +302,36 @@ input_files = "${gibbs.out_unring}"
 bvalues_files = "${io.bvals}"
 bvectors_files = "${io.bvecs}"
 
+# Susceptibility distortion. With an image acquired with the opposite phase
+# encoding, SuCor estimates the field from the pair. Without one, Synb0-SyN
+# estimates it from the T1 image. With neither, or when the phase-encoding
+# direction is unknown, both stages are skipped and the stages after them read
+# the motion-corrected data, as the fallbacks say.
+[[pipeline]]
+name = "synb0_correction"
+cli = "dipy_correct_synb0_syn"
+dwi_files = "${motion_correction.out_moved}"
+t1_files = "${io.t1w}"
+pe_direction = "${io.pe_dir}"
+out_corrected = "synb0_corrected.nii.gz"
+out_field = "synb0_field.nii.gz"
+optional = true
+unless = "${io.dwi_opp_phase}"
+fallback = { out_corrected = "${motion_correction.out_moved}" }
+
+[[pipeline]]
+name = "distortion_correction"
+cli = "dipy_correct_sucor"
+input_files_plus = "${motion_correction.out_moved}"
+input_files_minus = "${io.dwi_opp_phase}"
+pe_direction = "${io.pe_dir}"
+optional = true
+fallback = { out_plus = "${synb0_correction.out_corrected}" }
+
 [[pipeline]]
 name = "bias_correction"
 cli = "dipy_correct_biasfield"
-input_files = "${motion_correction.out_moved}"
+input_files = "${distortion_correction.out_plus}"
 bval = "${io.bvals}"
 bvec = "${motion_correction.out_bvecs}"
 method = "bspline"
@@ -391,7 +446,10 @@ out_dir = "${io.out_dir}/buan_profiles"
 
 PREDEFINED_PIPELINES = {
     "preprocessing": {
-        "description": "Full preprocessing: denoise → Gibbs → motion → bias → reslice → mask",
+        "description": (
+            "Full preprocessing: denoise → Gibbs → motion → distortion → bias → "
+            "reslice → mask"
+        ),
         "config": PREPROCESSING_PIPELINE,
     },
     "dti_only": {

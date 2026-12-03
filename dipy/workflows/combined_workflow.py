@@ -57,6 +57,7 @@ from dipy.io.bids import (
     list_subjects,
     looks_like_dataset,
     phase_encoding_info,
+    read_sidecar,
     split_extension,
     validate_dataset,
     write_dataset_description,
@@ -535,6 +536,37 @@ def validate_pipeline_config(pipeline_stages):
                     f"{sorted(available_outputs)}"
                 )
 
+        if "unless" in stage:
+            unless_refs = _stage_references(stage={"unless": stage["unless"]})
+            if not stage.get("optional", False):
+                errors.append(
+                    f"Stage '{stage_name}': 'unless' needs 'optional = true', as "
+                    "it skips the stage"
+                )
+            if not unless_refs or any(not ref.startswith("io.") for ref in unless_refs):
+                errors.append(
+                    f"Stage '{stage_name}': 'unless' takes references to [io] "
+                    'entries, such as "${io.dwi_opp_phase}"'
+                )
+
+        fallback = stage.get("fallback")
+        if fallback is None:
+            continue
+        if not isinstance(fallback, dict):
+            errors.append(f"Stage '{stage_name}': 'fallback' must be a table")
+            continue
+        if not stage.get("optional", False):
+            errors.append(
+                f"Stage '{stage_name}': 'fallback' needs 'optional = true', as it "
+                "only applies when the stage is skipped"
+            )
+        unknown = sorted(set(fallback) - set(stage_outputs.get(stage_name, ())))
+        if unknown and stage_name in stage_outputs:
+            errors.append(
+                f"Stage '{stage_name}': 'fallback' names unknown outputs "
+                f"{unknown}. Available: {sorted(stage_outputs[stage_name])}"
+            )
+
     return len(errors) == 0, errors
 
 
@@ -553,12 +585,55 @@ def _unset_io_inputs(*, stage, io_config):
     list of str
         Sorted ``[io]`` keys, excluding the ``out_*`` ones.
     """
-    refs = _stage_references(stage=stage)
+    inputs = {key: value for key, value in stage.items() if key != "unless"}
+    refs = _stage_references(stage=inputs)
     keys = {ref.split(".", 1)[1] for ref in refs if ref.startswith("io.")}
     return sorted(
         key
         for key in keys
         if not key.startswith("out_") and not str(io_config.get(key, "") or "").strip()
+    )
+
+
+def _unless_keys(*, stage):
+    """The ``[io]`` keys named by the ``unless`` entry of a stage.
+
+    Parameters
+    ----------
+    stage : dict
+        Stage configuration from a ``[[pipeline]]`` section.
+
+    Returns
+    -------
+    list of str
+        Sorted ``[io]`` keys, empty when the stage has no ``unless``.
+    """
+    refs = _stage_references(stage={"unless": stage.get("unless")})
+    return sorted(ref.split(".", 1)[1] for ref in refs if ref.startswith("io."))
+
+
+def _reads_without_fallback(*, stage, skipped_stage):
+    """Tell whether a stage reads an output a skipped stage has no fallback for.
+
+    Parameters
+    ----------
+    stage : dict
+        Stage configuration from a ``[[pipeline]]`` section.
+    skipped_stage : dict
+        Configuration of a skipped optional stage ``stage`` depends on.
+
+    Returns
+    -------
+    bool
+        True when a reference of ``stage`` to ``skipped_stage`` names an
+        output absent from its ``fallback`` table.
+    """
+    prefix = f"{skipped_stage['name']}."
+    fallback = skipped_stage.get("fallback") or {}
+    return any(
+        ref[len(prefix) :] not in fallback
+        for ref in _stage_references(stage=stage)
+        if ref.startswith(prefix)
     )
 
 
@@ -568,7 +643,13 @@ def optional_stages_to_skip(*, pipeline_stages, execution_order, io_config):
     A stage marked ``optional = true`` is skipped when an ``[io]`` entry it
     references is empty, for instance a T1 registration run without a T1
     image. An optional stage reading the outputs of a skipped stage is
-    skipped too.
+    skipped too, unless the skipped stage gives a ``fallback`` for every
+    output read: those outputs then stand for the fallback values, so the
+    stages after it run as if it had been left out of the pipeline.
+
+    An optional stage with an ``unless`` entry is also skipped when every
+    ``[io]`` entry named there has a value. This is how one of two
+    alternative stages is left out when the inputs of the other are given.
 
     Parameters
     ----------
@@ -587,7 +668,8 @@ def optional_stages_to_skip(*, pipeline_stages, execution_order, io_config):
     Raises
     ------
     PipelineError
-        If a stage that is not optional reads the outputs of a skipped stage.
+        If a stage that is not optional reads an output of a skipped stage
+        that has no fallback.
     """
     stage_map = {stage["name"]: stage for stage in pipeline_stages}
     dependencies = build_dependency_graph(pipeline_stages)
@@ -596,10 +678,21 @@ def optional_stages_to_skip(*, pipeline_stages, execution_order, io_config):
     for name in execution_order:
         stage = stage_map[name]
         unset = _unset_io_inputs(stage=stage, io_config=io_config)
-        upstream = sorted(dependencies.get(name, set()) & skipped.keys())
+        upstream = sorted(
+            dep
+            for dep in dependencies.get(name, set()) & skipped.keys()
+            if _reads_without_fallback(stage=stage, skipped_stage=stage_map[dep])
+        )
+
+        unless = _unless_keys(stage=stage)
+        replaced = unless and all(
+            str(io_config.get(key, "") or "").strip() for key in unless
+        )
 
         if stage.get("optional", False) and unset:
             skipped[name] = f"no value for {', '.join(f'io.{k}' for k in unset)}"
+        elif stage.get("optional", False) and replaced:
+            skipped[name] = f"not needed with {', '.join(f'io.{k}' for k in unless)}"
         elif upstream and stage.get("optional", False):
             skipped[name] = f"needs the skipped stage(s) {', '.join(upstream)}"
         elif upstream:
@@ -1036,7 +1129,7 @@ def resolve_output_conflicts(*, config, conflicts):
 # that DIPY's OpenMP extensions load in this process.
 _ISOLATED_STAGE_CLIS = frozenset(["dipy_brain_mask"])
 
-_STAGE_KEYS = ("name", "cli", "inputs", "params", "optional")
+_STAGE_KEYS = ("name", "cli", "inputs", "params", "optional", "fallback", "unless")
 
 
 def _stage_run_params(*, resolved_config):
@@ -2103,6 +2196,26 @@ def execute_semantic_pipeline(
         run_id=run_id,
     )
 
+    def skip_optional(*, stage_name):
+        """Record a skipped optional stage, its fallback standing for its outputs."""
+        fallback = stage_map[stage_name].get("fallback")
+        if fallback:
+            resolved_outputs[stage_name] = resolve_stage_parameters(
+                fallback, resolved_outputs, io_config, known_stages=stage_names
+            )
+        stages_info.append(
+            {
+                "name": stage_name,
+                "cli": stage_map[stage_name].get("cli"),
+                "duration": 0.0,
+                "success": True,
+                "outputs": {},
+                "skipped": "optional",
+                "reason": optional_skips[stage_name],
+            }
+        )
+        write_qc(record=stages_info[-1])
+
     stage_state = _load_stage_state(out_dir=out_dir, stage_names=stage_names)
 
     if start:
@@ -2116,6 +2229,9 @@ def execute_semantic_pipeline(
             logger.info("=" * 60)
 
             for skipped_stage in skipped_stages:
+                if skipped_stage in optional_skips:
+                    skip_optional(stage_name=skipped_stage)
+                    continue
                 stage_config = stage_map[skipped_stage]
                 record = stage_state.get(skipped_stage, {})
                 discovered = discover_stage_outputs(
@@ -2193,18 +2309,7 @@ def execute_semantic_pipeline(
         stage_start = time.perf_counter()
 
         if stage_name in optional_skips:
-            stages_info.append(
-                {
-                    "name": stage_name,
-                    "cli": stage_config.get("cli"),
-                    "duration": 0.0,
-                    "success": True,
-                    "outputs": {},
-                    "skipped": "optional",
-                    "reason": optional_skips[stage_name],
-                }
-            )
-            write_qc(record=stages_info[-1])
+            skip_optional(stage_name=stage_name)
             continue
 
         if stage_name in user_mask_stages:
@@ -2510,6 +2615,35 @@ def _fill_io_section(*, config, overrides, out_dir, out_report, reset_keys=()):
     os.makedirs(io_config["out_dir"], exist_ok=True)
 
     return io_config
+
+
+def _fill_phase_encoding(*, io_config):
+    """Read the phase-encoding direction of the diffusion file from its sidecar.
+
+    Only when an image with the opposite phase encoding or a T1 image is given
+    and ``pe_dir`` has no value: the distortion corrections need the direction,
+    and are skipped without it.
+
+    Parameters
+    ----------
+    io_config : dict
+        Values of the ``[io]`` section, modified in place.
+    """
+    has_reference = io_config.get("dwi_opp_phase") or io_config.get("t1w")
+    if not has_reference or io_config.get("pe_dir"):
+        return
+    dwi = Path(str(io_config.get("dwi", ""))).absolute()
+    _, metadata = read_sidecar(root=dwi.parent, path=dwi)
+    pe_dir = metadata.get("PhaseEncodingDirection")
+    if pe_dir:
+        io_config["pe_dir"] = pe_dir
+        logger.info(f"Phase-encoding direction '{pe_dir}' read from the DWI sidecar")
+    else:
+        logger.warning(
+            "The phase-encoding direction is unknown: the DWI has no JSON "
+            "sidecar with PhaseEncodingDirection and pe_dir is not set in the "
+            "[io] section. The susceptibility distortion correction is skipped."
+        )
 
 
 def _write_pipeline_config(*, config, out_dir, timestamp, pipeline_name):
@@ -3709,6 +3843,7 @@ class AutoFlow(Workflow):
             out_dir=out_dir,
             out_report=out_report,
         )
+        _fill_phase_encoding(io_config=io_config)
 
         out_dir = io_config["out_dir"]
         log_file_path = os.path.join(out_dir, f"{timestamp}_dipy_auto.log")
