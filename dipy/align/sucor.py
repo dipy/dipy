@@ -998,7 +998,7 @@ def _charbonnier_regularize(
         w_diag_list, means = [], []
         for ax0, ax1, direction in diag_pairs:
 
-            def diag_weight(v, ax0=ax0, ax1=ax1, direction=direction):
+            def diag_weight(v, *, ax0=ax0, ax1=ax1, direction=direction):
                 dst, src = _t_diag_slices(v, ax0, ax1, direction)
                 return weight_fn((dst - src) / _SQRT2)
 
@@ -1366,7 +1366,7 @@ class _FluidSSD:
         list(pool.map(job, range(nt)))
         return (res**2).sum() / self.den, g.reshape(self.shape)
 
-    def _residual(self, u, b_pe, rows=slice(None)):
+    def _residual(self, u, b_pe, *, rows=slice(None)):
         """Difference of the two corrected images on the lines ``rows``, with
         the PE- image given; differentiable in ``u`` and ``b_pe``."""
         n = self.n
@@ -1412,7 +1412,7 @@ class _FluidSSD:
                 ub = u[sl].requires_grad_(True)
                 j.requires_grad_(True)
                 b = torch.movedim(_sample_coords(vol, j), pe, -1)
-                r = self._residual(ub, b, rows)
+                r = self._residual(ub, b, rows=rows)
                 gu[sl], gj = torch.autograd.grad((r**2).sum() / self.den, [ub, j])
             res[rows] = r.detach()
             # adjoint of the affine map, up to the sums over the volume
