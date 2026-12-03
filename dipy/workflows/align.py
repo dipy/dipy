@@ -16,6 +16,7 @@ from dipy.core.gradients import (
     mask_non_weighted_bvals,
     reorient_bvecs,
 )
+from dipy.io.bids import phase_encoding_axis, read_sidecar
 from dipy.io.gradients import read_bvals_bvecs
 from dipy.io.image import load_nifti, save_nifti, save_qa_metric
 from dipy.io.stateful_tractogram import StatefulTractogram
@@ -1227,3 +1228,416 @@ class BundleWarpFlow(Workflow):
 
         logger.info(f"Saving output file {out_matched_pairs}")
         np.save(Path(out_dir) / out_matched_pairs, mp)
+
+
+def _readout_time(nifti_path):
+    """TotalReadoutTime (s) from the BIDS JSON sidecar of ``nifti_path``, or
+    None if there is no sidecar or it has no numeric value."""
+    path = Path(nifti_path).resolve()
+    _, metadata = read_sidecar(root=path.parent, path=path)
+    try:
+        return float(metadata["TotalReadoutTime"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _readout_scale(t_estimate, t_apply):
+    """Factor between a SuCor field and the same field for data with another
+    EPI total readout time.
+
+    The displacement in voxels scales linearly with the readout time, so a
+    field estimated on one acquisition and applied to another is multiplied
+    by ``t_apply / t_estimate``. Both None gives 1 (no rescaling)."""
+    if t_estimate is None and t_apply is None:
+        return 1.0
+    if t_estimate is None or t_apply is None:
+        have, miss = (
+            ("apply", "estimate") if t_estimate is None else ("estimate", "apply")
+        )
+        raise ValueError(
+            f"The readout time is known for the {have} side but not the {miss} "
+            f"side, so no rescale ratio can be formed. Give {miss}_readout (or "
+            "a TotalReadoutTime sidecar for that input), or neither."
+        )
+    if t_estimate <= 0 or t_apply <= 0:
+        raise ValueError(
+            f"Readout times must be > 0 (estimate={t_estimate}, apply={t_apply})."
+        )
+    return t_apply / t_estimate
+
+
+class SuCorFlow(Workflow):
+    @classmethod
+    def get_short_name(cls):
+        return "sucor"
+
+    def run(
+        self,
+        input_files_plus,
+        input_files_minus,
+        *,
+        bold_file=None,
+        bold_pe_direction="plus",
+        bold_jacobian=False,
+        pe_axis=0,
+        pe_direction=None,
+        b0_ref=0,
+        estimate_readout=None,
+        apply_readout=None,
+        tau=1.5,
+        interpolation="linear",
+        skip_refine=False,
+        skip_align_arms=False,
+        skip_harmonize_gain=False,
+        eddy=False,
+        eddy_iters=2,
+        bvalues_plus=None,
+        bvectors_plus=None,
+        bvalues_minus=None,
+        bvectors_minus=None,
+        device="cpu",
+        num_threads=None,
+        out_dir="",
+        out_plus="sucor_plus.nii.gz",
+        out_minus="sucor_minus.nii.gz",
+        out_bold="sucor_bold.nii.gz",
+        out_field="sucor_field.nii.gz",
+        out_jacobian="sucor_jacobian.nii.gz",
+        out_eddy_plus="sucor_eddy_plus.nii.gz",
+        out_eddy_minus="sucor_eddy_minus.nii.gz",
+        out_bvecs_plus="sucor_eddy_plus.bvec",
+        out_bvecs_minus="sucor_eddy_minus.bvec",
+    ):
+        """Susceptibility distortion correction of opposite phase-encoding EPI.
+
+        SuCor estimates a displacement field along the phase-encoding (PE)
+        axis from a pair of EPI volumes acquired with opposite PE polarity and
+        corrects the data with a mass-conserving pullback of that field (see
+        :func:`dipy.align.sucor.sucor`). Requires PyTorch.
+
+        In diffusion MRI, give the two DWI series: the field is estimated from
+        volume ``b0_ref`` of the pair, and both series are corrected. In
+        functional MRI, give the spin-echo fieldmap pair and ``bold_file``:
+        the field is estimated from the fieldmap pair and applied to the BOLD
+        series.
+
+        Parameters
+        ----------
+        input_files_plus : string or Path
+            Path to the PE+ (blip-up) series or fieldmap. This path may
+            contain wildcards to process multiple inputs at once.
+        input_files_minus : string or Path
+            Path to the PE- (blip-down) series or fieldmap, one per PE+ input.
+        bold_file : string or Path, optional
+            fMRI only: path to the BOLD series to correct, on the fieldmap
+            grid. If given, only the BOLD series is corrected. It is a single
+            file, used with every input pair.
+        bold_pe_direction : string, optional
+            fMRI only: PE polarity of the BOLD series, 'plus' (as
+            ``input_files_plus``) or 'minus'.
+        bold_jacobian : bool, optional
+            fMRI only: keep the Jacobian factor when the BOLD series is
+            resampled, which conserves the signal sum along PE. This suits a
+            spin-echo BOLD series. By default the factor is left out, because
+            gradient-echo signal is not conserved under the distortion.
+        pe_axis : int, optional
+            Phase-encoding axis of the voxel array (0, 1 or 2).
+        pe_direction : string, optional
+            Phase-encoding direction as BIDS writes it in
+            ``PhaseEncodingDirection``: 'i', 'j' or 'k', with or without a
+            trailing '-'. If given, it sets the phase-encoding axis in place
+            of ``pe_axis``.
+        b0_ref : int, optional
+            Volume of 4-D inputs used to estimate the field.
+        estimate_readout : float, optional
+            Total readout time (s) of the pair the field is estimated from.
+            By default read from the BIDS JSON sidecar of the first input
+            that has one.
+        apply_readout : float, optional
+            Total readout time (s) of the data the field is applied to: the
+            BOLD series in fMRI, the two input series otherwise. By default
+            read from the BIDS JSON sidecar of the BOLD series, or of the
+            first input that has one. The field is multiplied by
+            ``apply_readout / estimate_readout``; with neither known it is
+            not rescaled, and with only one known an error is raised.
+        tau : float, optional
+            Edge knee of the field regularization, in units of the field
+            noise across PE. Lower gives a sharper, noisier field.
+        interpolation : string, optional
+            Interpolation of the correction along PE: 'linear', or 'cubic'
+            (monotone cubic, sharper). Both conserve the signal sum along
+            each PE line.
+        skip_refine : bool, optional
+            Skip the refinement of the field on the image intensities
+            (faster, less polished correction).
+        skip_align_arms : bool, optional
+            Skip the removal of rigid motion between the two acquisitions.
+        skip_harmonize_gain : bool, optional
+            Skip the removal of the smooth intensity ratio of the two
+            acquisitions.
+        eddy : bool, optional
+            Diffusion MRI only: also correct eddy currents and the motion of
+            every volume, together with the susceptibility distortion, in one
+            resampling (see :func:`dipy.align.sucor_eddy.eddy_correct_pair`).
+            Needs the two full series and the four gradient files. The
+            susceptibility field is then estimated from the mean b0 of each
+            series, ``out_plus`` and ``out_minus`` are those two corrected
+            mean b0 images, and the corrected series are ``out_eddy_plus`` and
+            ``out_eddy_minus``, both on the grid of the PE+ series.
+        eddy_iters : int, optional
+            With ``eddy``: number of rounds in which every volume is predicted
+            from the others and corrected against its prediction.
+        bvalues_plus : string or Path, optional
+            With ``eddy``: b-values file of ``input_files_plus``.
+        bvectors_plus : string or Path, optional
+            With ``eddy``: b-vectors file of ``input_files_plus``.
+        bvalues_minus : string or Path, optional
+            With ``eddy``: b-values file of ``input_files_minus``.
+        bvectors_minus : string or Path, optional
+            With ``eddy``: b-vectors file of ``input_files_minus``.
+        device : string, optional
+            Torch device: 'cpu', 'cuda', 'mps' or 'auto'.
+        num_threads : int, optional
+            Number of CPU threads. Default: all usable CPUs. With ``eddy`` it
+            is also the number of worker processes, one volume each.
+        out_dir : string or Path, optional
+            Output directory.
+        out_plus : string, optional
+            Name of the corrected PE+ series.
+        out_minus : string, optional
+            Name of the corrected PE- series. It stays in the PE- run's frame.
+        out_bold : string, optional
+            Name of the corrected BOLD series (fMRI).
+        out_field : string, optional
+            Name of the displacement field (voxels along PE), as applied to
+            the corrected data.
+        out_jacobian : string, optional
+            Name of the Jacobian map ``1 + du/dx_PE``; values <= 0 mark
+            folding.
+        out_eddy_plus : string, optional
+            With ``eddy``: name of the corrected PE+ series.
+        out_eddy_minus : string, optional
+            With ``eddy``: name of the corrected PE- series, on the PE+ grid.
+        out_bvecs_plus : string, optional
+            With ``eddy``: name of the b-vectors of the PE+ series, rotated by
+            the motion of each volume.
+        out_bvecs_minus : string, optional
+            With ``eddy``: name of the rotated b-vectors of the PE- series.
+        """
+        from dipy.align.sucor import apply_field, field_jacobian, rescale_field, sucor
+
+        if bold_pe_direction not in ("plus", "minus"):
+            raise ValueError(
+                f"bold_pe_direction must be 'plus' or 'minus', not "
+                f"{bold_pe_direction!r}"
+            )
+        if pe_direction:
+            # the polarity does not matter: SuCor takes one acquisition of each
+            pe_axis = phase_encoding_axis(direction=pe_direction)
+        gradient_files = (bvalues_plus, bvectors_plus, bvalues_minus, bvectors_minus)
+        if eddy:
+            if bold_file:
+                raise ValueError("eddy corrects diffusion series; drop bold_file.")
+            if not all(gradient_files):
+                raise ValueError(
+                    "eddy needs bvalues_plus, bvectors_plus, bvalues_minus and "
+                    "bvectors_minus."
+                )
+            if eddy_iters < 1:
+                raise ValueError("eddy_iters must be 1 or more.")
+        io_it = self.get_io_iterator()
+        for fplus, fminus, oplus, ominus, obold, ofield, ojac, *eddy_out in io_it:
+            logger.info(f"Loading {fplus} and {fminus}")
+            data_plus, affine_plus = load_nifti(fplus)
+            data_minus, affine_minus = load_nifti(fminus)
+            t_plus, t_minus = _readout_time(fplus), _readout_time(fminus)
+            if t_plus and t_minus and abs(t_plus - t_minus) / t_plus > 0.01:
+                logger.warning(
+                    f"The sidecar readout times of the pair differ ({t_plus:.6f} s "
+                    f"vs {t_minus:.6f} s); an opposite-PE pair should share them."
+                )
+            # each readout time is its option, else the first sidecar that has one
+            pair_times = [t for t in (t_plus, t_minus) if t is not None]
+            t_est = estimate_readout
+            if t_est is None and pair_times:
+                t_est = pair_times[0]
+            t_app = apply_readout
+            if t_app is None:
+                if bold_file:
+                    t_app = _readout_time(bold_file)
+                elif pair_times:
+                    t_app = pair_times[0]
+            scale = _readout_scale(t_est, t_app)
+            if scale != 1.0:
+                logger.info(
+                    f"Readout rescale: estimate {t_est:.6f} s, apply "
+                    f"{t_app:.6f} s, field x {scale:.5f}"
+                )
+
+            if eddy:
+                self._run_eddy(
+                    data_plus,
+                    data_minus,
+                    affine_plus,
+                    gradient_files,
+                    (oplus, ominus, ofield, ojac, *eddy_out),
+                    pe_axis=pe_axis,
+                    eddy_iters=eddy_iters,
+                    num_threads=num_threads,
+                    sucor_kwargs={
+                        "tau": tau,
+                        "refine": not skip_refine,
+                        "align_arms": not skip_align_arms,
+                        "harmonize_gain": not skip_harmonize_gain,
+                        "interpolation": interpolation,
+                        "device": device,
+                        "field_scale": scale,
+                    },
+                )
+                continue
+
+            c_plus, c_minus, field = sucor(
+                data_plus,
+                data_minus,
+                nib.affines.voxel_sizes(affine_plus),
+                pe_axis=pe_axis,
+                b0_ref=b0_ref,
+                tau=tau,
+                refine=not skip_refine,
+                align_arms=not skip_align_arms,
+                harmonize_gain=not skip_harmonize_gain,
+                # the BOLD series gets the rescaled field below; the fieldmap
+                # pair, which is not saved, keeps its own
+                field_scale=1.0 if bold_file else scale,
+                interpolation=interpolation,
+                device=device,
+                num_threads=num_threads,
+                verbose=True,
+            )
+            if bold_file:
+                if scale != 1.0:
+                    field = rescale_field(field, scale, pe_axis=pe_axis)
+                bold, affine_bold = load_nifti(bold_file)
+                corrected = apply_field(
+                    bold,
+                    field,
+                    pe_axis=pe_axis,
+                    pe_direction=bold_pe_direction,
+                    interpolation=interpolation,
+                    num_threads=num_threads,
+                    jacobian_modulation=bold_jacobian,
+                )
+                save_nifti(obold, corrected.astype(np.float32, copy=False), affine_bold)
+                logger.info(f"Corrected BOLD series saved as {obold}")
+            else:
+                save_nifti(oplus, c_plus.astype(np.float32, copy=False), affine_plus)
+                save_nifti(ominus, c_minus.astype(np.float32, copy=False), affine_minus)
+                logger.info(f"Corrected series saved as {oplus} and {ominus}")
+            jacobian = field_jacobian(field, pe_axis=pe_axis)
+            save_nifti(ofield, field.astype(np.float32), affine_plus)
+            save_nifti(ojac, jacobian.astype(np.float32), affine_plus)
+            logger.info(f"Field and Jacobian saved as {ofield} and {ojac}")
+
+    def _run_eddy(
+        self,
+        data_plus,
+        data_minus,
+        affine,
+        gradient_files,
+        outputs,
+        *,
+        pe_axis,
+        eddy_iters,
+        num_threads,
+        sucor_kwargs,
+    ):
+        """Susceptibility, eddy-current and motion correction of two series.
+
+        The field is estimated by SuCor from the mean b0 of each series. Then
+        every volume is predicted from the others and corrected against its
+        prediction for its rigid motion and its eddy field, together with the
+        susceptibility field, and this is repeated ``eddy_iters`` times.
+
+        Parameters
+        ----------
+        data_plus, data_minus : ndarray, shape (X, Y, Z, N)
+            The two diffusion series.
+        affine : array, shape (4, 4)
+            Voxel-to-world affine of the PE+ series.
+        gradient_files : tuple of 4 paths
+            b-values and b-vectors files of the PE+ series, then of the PE-
+            series.
+        outputs : tuple of 8 paths
+            Corrected mean b0 of each series, field, Jacobian, corrected
+            series of each polarity and their rotated b-vectors.
+        pe_axis : int
+            Phase-encoding axis of the voxel array.
+        eddy_iters : int
+            Number of prediction and correction rounds.
+        num_threads : int or None
+            CPU threads of SuCor and worker processes of the eddy correction.
+        sucor_kwargs : dict
+            Other arguments of :func:`dipy.align.sucor.sucor`.
+        """
+        from dipy.align.sucor import field_jacobian, sucor
+        from dipy.align.sucor_eddy import eddy_correct_pair, mean_b0_pair
+
+        if data_plus.ndim != 4 or data_minus.ndim != 4:
+            raise ValueError("eddy needs two 4-D diffusion series.")
+        (
+            oplus,
+            ominus,
+            ofield,
+            ojac,
+            oeddy_plus,
+            oeddy_minus,
+            obvec_plus,
+            obvec_minus,
+        ) = outputs
+        bvals_plus, bvecs_plus = read_bvals_bvecs(*gradient_files[:2])
+        bvals_minus, bvecs_minus = read_bvals_bvecs(*gradient_files[2:])
+        voxel_size = [float(v) for v in nib.affines.voxel_sizes(affine)]
+
+        b0_plus, b0_minus = mean_b0_pair(data_plus, data_minus, bvals_plus, bvals_minus)
+        c_plus, c_minus, field, info = sucor(
+            b0_plus,
+            b0_minus,
+            voxel_size,
+            pe_axis=pe_axis,
+            num_threads=num_threads,
+            return_info=True,
+            verbose=True,
+            **sucor_kwargs,
+        )
+        save_nifti(oplus, c_plus.astype(np.float32, copy=False), affine)
+        save_nifti(ominus, c_minus.astype(np.float32, copy=False), affine)
+        save_nifti(ofield, field.astype(np.float32), affine)
+        save_nifti(
+            ojac, field_jacobian(field, pe_axis=pe_axis).astype(np.float32), affine
+        )
+        logger.info(f"Corrected mean b0 images saved as {oplus} and {ominus}")
+        logger.info(f"Field and Jacobian saved as {ofield} and {ojac}")
+
+        logger.info(f"Eddy-current and motion correction, {eddy_iters} rounds")
+        eddy_plus, eddy_minus, rot_plus, rot_minus = eddy_correct_pair(
+            data_plus,
+            data_minus,
+            bvals_plus,
+            bvecs_plus.T,
+            bvals_minus,
+            bvecs_minus.T,
+            field,
+            pe_axis,
+            voxel_size,
+            affine=affine,
+            minus_affine=info.get("minus_affine"),
+            n_iter=eddy_iters,
+            num_processes=num_threads,
+            verbose=True,
+        )
+        save_nifti(oeddy_plus, eddy_plus, affine)
+        save_nifti(oeddy_minus, eddy_minus, affine)
+        np.savetxt(obvec_plus, rot_plus)
+        np.savetxt(obvec_minus, rot_minus)
+        logger.info(f"Corrected series saved as {oeddy_plus} and {oeddy_minus}")
+        logger.info(f"Rotated b-vectors saved as {obvec_plus} and {obvec_minus}")
