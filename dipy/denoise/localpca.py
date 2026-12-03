@@ -5,6 +5,7 @@ import numpy as np
 from scipy.linalg import eigh
 from scipy.linalg.lapack import dgesvd as real_svd, zgesvd as complex_svd
 
+from dipy.denoise._localpca import local_pca_denoise
 from dipy.denoise.pca_noise_estimate import pca_noise_estimate
 from dipy.utils.deprecator import warning_for_keywords
 
@@ -177,6 +178,134 @@ def compute_suggested_patch_radius(arr, patch_size):
     return int((root - 1) / 2)
 
 
+def _local_pca_loop(
+    arr,
+    *,
+    mask,
+    patch_radius_arr,
+    patch_size,
+    sigma,
+    var,
+    tau_factor,
+    is_svd,
+    calc_dtype,
+    return_sigma,
+):
+    """Accumulate local PCA patch estimates one voxel at a time.
+
+    Used for complex-valued data and for the ``'svd'`` method.
+
+    Parameters
+    ----------
+    arr : 4D array
+        Data to be denoised.
+    mask : 3D boolean array
+        Patch centers to process.
+    patch_radius_arr : ndarray (3,)
+        Patch radius along each spatial axis.
+    patch_size : ndarray (3,)
+        Patch size along each spatial axis.
+    sigma : float or 3D array or None
+        Noise standard deviation. If None, it is estimated per patch.
+    var : 3D array or None
+        Noise variance matching ``sigma``.
+    tau_factor : float
+        Eigenvalue threshold factor.
+    is_svd : bool
+        Use an SVD instead of an eigenvalue decomposition.
+    calc_dtype : dtype
+        Computation dtype.
+    return_sigma : bool
+        Accumulate the estimated noise variance.
+
+    Returns
+    -------
+    theta : 4D array
+        Sum of the patch weights covering each voxel.
+    thetax : 4D array
+        Weighted sum of the patch estimates covering each voxel.
+    var : 3D array or None
+        Weighted sum of the estimated noise variances, if requested.
+    thetavar : 3D array or None
+        Sum of the patch weights used for ``var``, if requested.
+    """
+    num_samples = compute_num_samples(patch_size)
+    dim = arr.shape[-1]
+    theta = np.zeros(arr.shape, dtype=calc_dtype)
+    thetax = np.zeros(arr.shape, dtype=calc_dtype)
+    thetavar = None
+
+    if return_sigma is True and sigma is None:
+        var = np.zeros(arr.shape[:-1], dtype=calc_dtype)
+        thetavar = np.zeros(arr.shape[:-1], dtype=calc_dtype)
+
+    # loop around and find the 3D patch for each direction at each pixel
+    for k in range(patch_radius_arr[2], arr.shape[2] - patch_radius_arr[2]):
+        for j in range(patch_radius_arr[1], arr.shape[1] - patch_radius_arr[1]):
+            for i in range(patch_radius_arr[0], arr.shape[0] - patch_radius_arr[0]):
+                # Shorthand for indexing variables:
+                if not mask[i, j, k]:
+                    continue
+                ix1 = i - patch_radius_arr[0]
+                ix2 = i + patch_radius_arr[0] + 1
+                jx1 = j - patch_radius_arr[1]
+                jx2 = j + patch_radius_arr[1] + 1
+                kx1 = k - patch_radius_arr[2]
+                kx2 = k + patch_radius_arr[2] + 1
+
+                X = arr[ix1:ix2, jx1:jx2, kx1:kx2].reshape(num_samples, dim)
+                # compute the mean
+                M = np.mean(X, axis=0)
+                # Upcast the dtype for precision in the SVD
+                X = X - M
+
+                if is_svd:
+                    # PCA using an SVD
+                    svd_args = [1, 0]
+                    if np.issubdtype(calc_dtype, np.complexfloating):
+                        U, S, Vt = complex_svd(X, *svd_args)[:3]
+                    else:
+                        U, S, Vt = real_svd(X, *svd_args)[:3]
+                    # Items in S are the eigenvalues, but in ascending order
+                    # We invert the order (=> descending), square and normalize
+                    # \lambda_i = s_i^2 / n
+                    d = S[::-1] ** 2 / X.shape[0]
+                    # Rows of Vt are eigenvectors, but also in ascending
+                    # eigenvalue order:
+                    W = Vt[::-1].conj().T
+                else:
+                    # PCA using an Eigenvalue decomposition
+                    C = np.conjugate(np.transpose(X)).dot(X)
+                    C = C / X.shape[0]
+                    [d, W] = eigh(C)
+
+                if sigma is None:
+                    this_var, _ = _pca_classifier(d, num_samples)
+                else:
+                    # Predefined variance
+                    this_var = var[i, j, k]
+
+                # Threshold by tau:
+                tau = tau_factor**2 * this_var
+
+                # Update ncomps according to tau_factor
+                ncomps = np.sum(d < tau)
+                W[:, :ncomps] = 0
+
+                # This is adapted from equations 1 and 2 in Manjon 2013:
+                Xest = X.dot(W).dot(W.conj().T) + M
+                Xest = Xest.reshape(patch_size[0], patch_size[1], patch_size[2], dim)
+                # This is equation 3 in Manjon 2013:
+                this_theta = 1.0 / (1.0 + dim - ncomps)
+                theta[ix1:ix2, jx1:jx2, kx1:kx2] += this_theta
+                thetax[ix1:ix2, jx1:jx2, kx1:kx2] += Xest * this_theta
+                if return_sigma is True and sigma is None:
+                    var[ix1:ix2, jx1:jx2, kx1:kx2] += this_var * this_theta
+                    thetavar[ix1:ix2, jx1:jx2, kx1:kx2] += this_theta
+
+    return theta, thetax, var, thetavar
+
+
 @warning_for_keywords()
 def genpca(
     arr,
@@ -189,6 +318,7 @@ def genpca(
     return_sigma=False,
     out_dtype=None,
     suppress_warning=False,
+    num_threads=None,
 ):
     r"""General function to perform PCA-based denoising of diffusion datasets.
 
@@ -233,6 +363,13 @@ def genpca(
         the input.
     suppress_warning : bool, optional
         If true, suppress warning caused by patch_size < arr.shape[-1].
+    num_threads : int, optional
+        Number of threads used by the ``'eig'`` method on real-valued data.
+        If None, all available threads are used, unless the
+        ``OMP_NUM_THREADS`` environment variable is set. If < 0, the maximal
+        number of threads minus $|num_threads + 1|$ is used (enter -1 to use
+        as many threads as possible). 0 raises an error. Complex-valued data
+        and the ``'svd'`` method are processed on a single thread.
 
     Returns
     -------
@@ -309,76 +446,32 @@ def genpca(
     if tau_factor is None:
         tau_factor = 1 + np.sqrt(dim / num_samples)
 
-    theta = np.zeros(arr.shape, dtype=calc_dtype)
-    thetax = np.zeros(arr.shape, dtype=calc_dtype)
-
-    if return_sigma is True and sigma is None:
-        var = np.zeros(arr.shape[:-1], dtype=calc_dtype)
-        thetavar = np.zeros(arr.shape[:-1], dtype=calc_dtype)
-
-    # loop around and find the 3D patch for each direction at each pixel
-    for k in range(patch_radius_arr[2], arr.shape[2] - patch_radius_arr[2]):
-        for j in range(patch_radius_arr[1], arr.shape[1] - patch_radius_arr[1]):
-            for i in range(patch_radius_arr[0], arr.shape[0] - patch_radius_arr[0]):
-                # Shorthand for indexing variables:
-                if not mask[i, j, k]:
-                    continue
-                ix1 = i - patch_radius_arr[0]
-                ix2 = i + patch_radius_arr[0] + 1
-                jx1 = j - patch_radius_arr[1]
-                jx2 = j + patch_radius_arr[1] + 1
-                kx1 = k - patch_radius_arr[2]
-                kx2 = k + patch_radius_arr[2] + 1
-
-                X = arr[ix1:ix2, jx1:jx2, kx1:kx2].reshape(num_samples, dim)
-                # compute the mean
-                M = np.mean(X, axis=0)
-                # Upcast the dtype for precision in the SVD
-                X = X - M
-
-                if is_svd:
-                    # PCA using an SVD
-                    svd_args = [1, 0]
-                    if np.issubdtype(calc_dtype, np.complexfloating):
-                        U, S, Vt = complex_svd(X, *svd_args)[:3]
-                    else:
-                        U, S, Vt = real_svd(X, *svd_args)[:3]
-                    # Items in S are the eigenvalues, but in ascending order
-                    # We invert the order (=> descending), square and normalize
-                    # \lambda_i = s_i^2 / n
-                    d = S[::-1] ** 2 / X.shape[0]
-                    # Rows of Vt are eigenvectors, but also in ascending
-                    # eigenvalue order:
-                    W = Vt[::-1].conj().T
-                else:
-                    # PCA using an Eigenvalue decomposition
-                    C = np.conjugate(np.transpose(X)).dot(X)
-                    C = C / X.shape[0]
-                    [d, W] = eigh(C)
-
-                if sigma is None:
-                    this_var, _ = _pca_classifier(d, num_samples)
-                else:
-                    # Predefined variance
-                    this_var = var[i, j, k]
-
-                # Threshold by tau:
-                tau = tau_factor**2 * this_var
-
-                # Update ncomps according to tau_factor
-                ncomps = np.sum(d < tau)
-                W[:, :ncomps] = 0
-
-                # This is adapted from equations 1 and 2 in Manjon 2013:
-                Xest = X.dot(W).dot(W.conj().T) + M
-                Xest = Xest.reshape(patch_size[0], patch_size[1], patch_size[2], dim)
-                # This is equation 3 in Manjon 2013:
-                this_theta = 1.0 / (1.0 + dim - ncomps)
-                theta[ix1:ix2, jx1:jx2, kx1:kx2] += this_theta
-                thetax[ix1:ix2, jx1:jx2, kx1:kx2] += Xest * this_theta
-                if return_sigma is True and sigma is None:
-                    var[ix1:ix2, jx1:jx2, kx1:kx2] += this_var * this_theta
-                    thetavar[ix1:ix2, jx1:jx2, kx1:kx2] += this_theta
+    if not is_svd and not np.issubdtype(calc_dtype, np.complexfloating):
+        theta, thetax, var_acc = local_pca_denoise(
+            np.ascontiguousarray(arr, dtype=calc_dtype),
+            np.asarray(mask, dtype=bool),
+            patch_radius_arr,
+            tau_factor,
+            sigma2=None if sigma is None else var,
+            return_var=return_sigma is True and sigma is None,
+            num_threads=num_threads,
+        )
+        if var_acc is not None:
+            var, thetavar = var_acc, theta
+        theta = theta[..., None]
+    else:
+        theta, thetax, var, thetavar = _local_pca_loop(
+            arr,
+            mask=mask,
+            patch_radius_arr=patch_radius_arr,
+            patch_size=patch_size,
+            sigma=sigma,
+            var=var if sigma is not None else None,
+            tau_factor=tau_factor,
+            is_svd=is_svd,
+            calc_dtype=calc_dtype,
+            return_sigma=return_sigma,
+        )
 
     denoised_arr = thetax / theta
 
@@ -413,6 +506,7 @@ def localpca(
     correct_bias=True,
     out_dtype=None,
     suppress_warning=False,
+    num_threads=None,
 ):
     r"""Performs local PCA denoising.
 
@@ -471,6 +565,13 @@ def localpca(
         the input.
     suppress_warning : bool, optional
         If true, suppress warning caused by patch_size < arr.shape[-1].
+    num_threads : int, optional
+        Number of threads used by the ``'eig'`` method on real-valued data.
+        If None, all available threads are used, unless the
+        ``OMP_NUM_THREADS`` environment variable is set. If < 0, the maximal
+        number of threads minus $|num_threads + 1|$ is used (enter -1 to use
+        as many threads as possible). 0 raises an error. Complex-valued data
+        and the ``'svd'`` method are processed on a single thread.
 
     Returns
     -------
@@ -508,6 +609,7 @@ def localpca(
         return_sigma=return_sigma,
         out_dtype=out_dtype,
         suppress_warning=suppress_warning,
+        num_threads=num_threads,
     )
 
 
@@ -521,6 +623,7 @@ def mppca(
     return_sigma=False,
     out_dtype=None,
     suppress_warning=False,
+    num_threads=None,
 ):
     r"""Performs PCA-based denoising using the Marcenko-Pastur
     distribution.
@@ -553,6 +656,13 @@ def mppca(
         the input.
     suppress_warning : bool, optional
         If true, suppress warning caused by patch_size < arr.shape[-1].
+    num_threads : int, optional
+        Number of threads used by the ``'eig'`` method on real-valued data.
+        If None, all available threads are used, unless the
+        ``OMP_NUM_THREADS`` environment variable is set. If < 0, the maximal
+        number of threads minus $|num_threads + 1|$ is used (enter -1 to use
+        as many threads as possible). 0 raises an error. Complex-valued data
+        and the ``'svd'`` method are processed on a single thread.
 
     Returns
     -------
@@ -578,4 +688,5 @@ def mppca(
         return_sigma=return_sigma,
         out_dtype=out_dtype,
         suppress_warning=suppress_warning,
+        num_threads=num_threads,
     )

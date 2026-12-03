@@ -11,6 +11,7 @@ import scipy.special as sps
 
 from dipy.core.gradients import generate_bvecs, gradient_table
 from dipy.denoise.localpca import (
+    _local_pca_loop,
     _pca_classifier,
     compute_num_samples,
     compute_patch_size,
@@ -546,3 +547,80 @@ def test_mppca_returned_sigma(rng=None):
         rmse_den = np.sum(np.abs(DWIden1 - DWIden0)) / np.sum(np.abs(DWIden0))
         rmse_ref = np.sum(np.abs(DWIden1 - DWIgt)) / np.sum(np.abs(DWIgt))
         assert_(rmse_den < rmse_ref)
+
+
+def _low_rank_volume(rng, *, shape, dim, rank=3, dtype=np.float64):
+    signal = rng.standard_normal(shape + (rank,)) @ rng.standard_normal((rank, dim))
+    noise = rng.standard_normal(shape + (dim,))
+    return (100 + 20 * signal + 3 * noise).astype(dtype)
+
+
+@set_random_number_generator(1234)
+def test_genpca_kernel_matches_loop(rng=None):
+    # n_samples (27) < dim (40) uses the Gram matrix, n_samples > dim (20) the
+    # covariance matrix; both must match the voxel-wise reference loop.
+    shape = (9, 8, 7)
+    patch_radius = np.array([1, 1, 1])
+    mask = np.zeros(shape, dtype=bool)
+    mask[1:8, 2:7, 1:6] = True
+    for dim in (40, 20):
+        arr = _low_rank_volume(rng, shape=shape, dim=dim)
+        tau_factor = 1 + np.sqrt(dim / 27)
+        for sigma in (None, 3.0 * np.ones(shape)):
+            for msk in (np.ones(shape, dtype=bool), mask):
+                theta, thetax, var, _ = _local_pca_loop(
+                    arr,
+                    mask=msk,
+                    patch_radius_arr=patch_radius,
+                    patch_size=2 * patch_radius + 1,
+                    sigma=sigma,
+                    var=None if sigma is None else sigma**2,
+                    tau_factor=tau_factor,
+                    is_svd=False,
+                    calc_dtype=np.float64,
+                    return_sigma=True,
+                )
+                with np.errstate(invalid="ignore"):
+                    expected = np.clip(thetax / theta, 0, None)
+                expected[~msk] = 0
+                out = genpca(
+                    arr,
+                    sigma=sigma,
+                    mask=msk,
+                    patch_radius=1,
+                    return_sigma=True,
+                    suppress_warning=True,
+                )
+                assert_array_almost_equal(out[0], expected, decimal=8)
+                if sigma is None:
+                    with np.errstate(invalid="ignore"):
+                        expected_sigma = np.sqrt(var / theta[..., 0])
+                    expected_sigma[~msk] = 0
+                    assert_array_almost_equal(out[1], expected_sigma, decimal=8)
+
+
+@set_random_number_generator(4321)
+def test_genpca_num_threads(rng=None):
+    arr = _low_rank_volume(rng, shape=(16, 14, 6), dim=40, dtype=np.float32)
+    kwargs = {"patch_radius": 1, "suppress_warning": True}
+    ref, ref_sigma = mppca(arr, return_sigma=True, num_threads=1, **kwargs)
+    for num_threads in (2, 3, -1, None):
+        den, sigma = mppca(arr, return_sigma=True, num_threads=num_threads, **kwargs)
+        # Same-coloured blocks never overlap, so the accumulation order, and
+        # hence the result, does not depend on the number of threads.
+        assert_equal(den, ref)
+        assert_equal(sigma, ref_sigma)
+    assert_raises(ValueError, mppca, arr, num_threads=0, **kwargs)
+    assert_raises(TypeError, mppca, arr, num_threads=1.5, **kwargs)
+
+
+def test_mppca_background_sigma_finite():
+    # Patches that are mostly zero background give round-off eigenvalues that
+    # used to make the classifier run off and return NaN.
+    arr = np.zeros((12, 12, 12, 30), dtype=np.float32)
+    arr[5:7, 5:7, 5:7] = np.arange(1, 31, dtype=np.float32)
+    arr[6, 6, 6, ::3] += 4
+    den, sigma = mppca(arr, patch_radius=2, return_sigma=True)
+    assert_(np.all(np.isfinite(sigma)))
+    assert_(np.all(np.isfinite(den)))
+    assert_equal(den[0, 0, 0], np.zeros(30))
