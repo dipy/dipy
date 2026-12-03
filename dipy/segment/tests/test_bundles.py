@@ -5,11 +5,11 @@ from numpy.testing import assert_almost_equal, assert_equal, assert_raises
 
 from dipy.data import get_fnames
 from dipy.io.streamline import load_tractogram
-from dipy.segment.bundles import RecoBundles
+from dipy.segment.bundles import RecoBundles, bundle_adjacency
 from dipy.segment.clustering import qbx_and_merge
 from dipy.testing.decorators import set_random_number_generator
-from dipy.tracking.distances import bundles_distances_mam
-from dipy.tracking.streamline import Streamlines
+from dipy.tracking.distances import bundles_distances_mam, bundles_distances_mdf
+from dipy.tracking.streamline import Streamlines, length, set_number_of_points
 
 
 def setup_module():
@@ -307,3 +307,31 @@ def test_rb_reduction_mam():
     # check if the bundle is recognized correctly
     for row in D:
         assert_equal(row.min(), 0)
+
+
+def test_bundle_adjacency():
+    b0 = set_number_of_points(f1[:60], nb_points=20)
+    b1 = set_number_of_points(f1[40:], nb_points=20)
+    b1._data += np.array([2.0, 0, 0])
+
+    for threshold in (1, 4, 8):
+        d01 = bundles_distances_mdf(b0, b1)
+        n0 = sum(np.min(d01[i]) < threshold for i in range(len(b0)))
+        n1 = sum(np.min(d01[:, j]) < threshold for j in range(len(b1)))
+        expected = 0.5 * (n0 / len(b0) + n1 / len(b1))
+
+        assert_almost_equal(bundle_adjacency(b0, b1, threshold), expected)
+        assert_almost_equal(bundle_adjacency(b1, b0, threshold), expected)
+
+    assert_equal(bundle_adjacency(b0, b0, 1e-3), 1.0)
+
+
+def test_rb_length_filter():
+    lengths = np.asarray(length(f))
+    gt, lt = np.percentile(lengths, [20, 80])
+    rb = RecoBundles(f, greater_than=gt, less_than=lt, clust_thr=10, verbose=False)
+
+    expected = np.flatnonzero((lengths > gt) & (lengths < lt))
+    assert_equal(rb.filtered_indices, expected)
+    assert_equal(rb.nb_streamlines, len(expected))
+    assert_equal(rb.streamlines.get_data(), f[expected].get_data())
