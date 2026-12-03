@@ -6,7 +6,7 @@ from scipy.linalg import eigh
 from scipy.linalg.lapack import dgesvd as real_svd, zgesvd as complex_svd
 from scipy.ndimage import maximum_filter
 
-from dipy.denoise._localpca import local_pca_denoise
+from dipy.denoise._localpca import local_pca_denoise, pca_classifier
 from dipy.denoise.pca_noise_estimate import pca_noise_estimate
 from dipy.utils.deprecator import warning_for_keywords
 
@@ -41,6 +41,8 @@ def _pca_classifier(L, nvoxels):
     """Classifies which PCA eigenvalues are related to noise and estimates the
     noise variance
 
+    See :func:`dipy.denoise._localpca.pca_classifier`.
+
     Parameters
     ----------
     L : array (n,)
@@ -54,35 +56,8 @@ def _pca_classifier(L, nvoxels):
         Estimation of the noise variance
     ncomps : int
         Number of eigenvalues related to noise
-
-    Notes
-    -----
-    This is based on the algorithm described in :footcite:p:`Veraart2016c`.
-
-    References
-    ----------
-    .. footbibliography::
     """
-
-    # if num_samples - 1 (to correct for mean subtraction) is less than number
-    # of features, discard the zero eigenvalues
-    if L.size > nvoxels - 1:
-        L = L[-(nvoxels - 1) :]
-
-    # Note that the condition expressed in the while-loop is expressed in terms
-    # of the variance of equation (12), not equation (11) as in
-    # :footcite:p:`Veraart2016c`. Also, this code implements ascending
-    # eigenvalues, unlike :footcite:p:`Veraart2016c`.
-    var = np.mean(L)
-    c = L.size - 1
-    r = L[c] - L[0] - 4 * np.sqrt((c + 1.0) / nvoxels) * var
-    while r > 0:
-        var = np.mean(L[:c])
-        c = c - 1
-        r = L[c] - L[0] - 4 * np.sqrt((c + 1.0) / nvoxels) * var
-    ncomps = c + 1
-
-    return var, ncomps
+    return pca_classifier(L, nvoxels)
 
 
 def create_patch_radius_arr(arr, pr):

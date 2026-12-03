@@ -152,26 +152,71 @@ cdef inline int _ormtr(int m, int ncols, floating *a, floating *tau,
     return info
 
 
-cdef double _classify(floating *eigvals, int m, int n) noexcept nogil:
-    """Noise variance from ascending eigenvalues, see ``_pca_classifier``."""
+cdef inline double _nonneg(double x) noexcept nogil:
+    return x if x > 0 else 0.0
+
+
+cdef double _classify(floating *eigvals, int m, int n,
+                      int *ncomps) noexcept nogil:
+    """Noise variance from ascending eigenvalues, see ``pca_classifier``."""
     cdef int start = m - (n - 1) if m > n - 1 else 0
     cdef floating *L = eigvals + start
     cdef int mt = m - start
     cdef int c
     cdef double s = 0.0
     cdef double r
+    cdef double l0 = _nonneg(L[0]) if mt > 0 else 0.0
     for c in range(mt):
-        s += L[c]
+        s += _nonneg(L[c])
     c = mt - 1
     while c >= 0:
-        r = L[c] - L[0] - 4.0 * sqrt((c + 1.0) / n) * s / (c + 1.0)
+        r = _nonneg(L[c]) - l0 - 4.0 * sqrt((c + 1.0) / n) * s / (c + 1.0)
         if not r > 0:
+            ncomps[0] = c + 1
             return s / (c + 1.0)
-        s -= L[c]
-        if s < 0:
-            s = 0
+        s = _nonneg(s - _nonneg(L[c]))
         c -= 1
+    ncomps[0] = 0
     return NAN
+
+
+def pca_classifier(L, nvoxels):
+    """Classify the PCA eigenvalues related to noise and estimate its variance.
+
+    The eigenvalues are those of a positive semi-definite matrix, so negative
+    values are round-off and treated as zeros.
+
+    Parameters
+    ----------
+    L : array (n,)
+        Array containing the PCA eigenvalues in ascending order.
+    nvoxels : int
+        Number of voxels used to compute L.
+
+    Returns
+    -------
+    var : float
+        Estimation of the noise variance.
+    ncomps : int
+        Number of eigenvalues related to noise.
+
+    Notes
+    -----
+    This is based on the algorithm described in :footcite:p:`Veraart2016c`.
+    The stopping condition uses the variance of equation (12), not
+    equation (11), and the eigenvalues are in ascending order.
+
+    References
+    ----------
+    .. footbibliography::
+    """
+    cdef double[::1] eig = np.ascontiguousarray(L, dtype=np.float64)
+    cdef int ncomps = 0
+    cdef double var
+    if eig.shape[0] == 0:
+        raise ValueError("At least one eigenvalue is required.")
+    var = _classify(&eig[0], <int>eig.shape[0], <int>nvoxels, &ncomps)
+    return var, ncomps
 
 
 cdef void _denoise_voxel(floating *arr, Geometry *g, int i, int j, int k,
@@ -195,7 +240,7 @@ cdef void _denoise_voxel(floating *arr, Geometry *g, int i, int j, int k,
     cdef floating *xest = tmp + n * dim
     cdef floating *work = xest + n * dim
     cdef int *iwork = iws
-    cdef int a0, b0, c0, s, q, row, kept, nkeep, info
+    cdef int a0, b0, c0, s, q, row, kept, nkeep, info, ncomp
     cdef floating *vecs = z
     cdef Py_ssize_t base
     cdef double this_var, tau_thr, th, acc
@@ -225,14 +270,14 @@ cdef void _denoise_voxel(floating *arr, Geometry *g, int i, int j, int k,
     _sterf(m, ev, e2)
     for q in range(m):
         # The matrix is positive semi-definite: negative eigenvalues are
-        # round-off, and would make the classifier return NaN.
+        # round-off.
         if ev[q] < 0:
             ev[q] = 0
 
     if g.has_sigma:
         this_var = sigma2
     else:
-        this_var = _classify(ev, m, n)
+        this_var = _classify(ev, m, n, &ncomp)
     tau_thr = g.tau2 * this_var
 
     kept = 0
