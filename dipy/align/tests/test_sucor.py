@@ -1,0 +1,488 @@
+"""Tests of SuCor, the opposite-PE susceptibility distortion correction."""
+
+import numpy as np
+from numpy.testing import (
+    assert_allclose,
+    assert_array_equal,
+    assert_equal,
+    assert_raises,
+)
+import pytest
+from scipy.ndimage import shift as ndshift
+
+# dipy.align.sucor imports torch itself, after allowing a second OpenMP runtime
+# (DIPY's) in the process; importing torch first aborts on macOS.
+import dipy.align.sucor as sc
+from dipy.align.sucor import have_torch, torch
+
+needs_torch = pytest.mark.skipif(not have_torch, reason="SuCor requires PyTorch")
+
+VOX = [2.0, 2.0, 2.0]
+PE = 0
+
+
+@pytest.fixture(autouse=True)
+def _torch_threads():
+    """Tests that call the stages directly need the thread setup ``sucor``
+    does: SuCor's own threads, torch's intra-op threading off."""
+    if have_torch:
+        with sc._threads(2):
+            yield
+    else:
+        yield
+
+
+def _phantom(*, shape=(40, 46, 34), seed=0):
+    rng = np.random.default_rng(seed)
+    zz, yy, xx = np.meshgrid(*[np.arange(s) for s in shape], indexing="ij")
+    c = [s // 2 for s in shape]
+    r = np.sqrt(
+        ((zz - c[0]) / 13.0) ** 2
+        + ((yy - c[1]) / 15.0) ** 2
+        + ((xx - c[2]) / 10.0) ** 2
+    )
+    v = np.zeros(shape, np.float64)
+    v[r < 1.0] = 100.0
+    v[r < 0.6] = 170.0
+    # asymmetric internal structure, so that rigid motion is identifiable
+    v[c[0] // 2 : c[0], c[1] : c[1] + 7, :] += 55.0
+    v[:, :, c[2] : c[2] + 5] += 25.0 * (r[:, :, c[2] : c[2] + 5] < 1.0)
+    return v + rng.normal(0, 0.8, shape)
+
+
+def _smooth_field(shape, *, peak=3.0):
+    """A smooth, sinus-like PE displacement concentrated inferiorly."""
+    zz, yy, xx = np.meshgrid(*[np.arange(s) for s in shape], indexing="ij")
+    c = [s / 2 for s in shape]
+    g = np.exp(
+        -(
+            ((zz - c[0] * 0.6) / 7.0) ** 2
+            + ((yy - c[1] * 0.7) / 9.0) ** 2
+            + ((xx - c[2]) / 12.0) ** 2
+        )
+    )
+    return peak * g
+
+
+def _make_pair(*, motion_mm=(0.0, 0.0, 0.0)):
+    """An opposite-PE pair that SuCor's own pullback inverts: the inverse of
+    the pullback by +u is the pullback by -u, so the distorted PE+ arm is
+    built with the PE- correction and vice versa."""
+    gt = _phantom()
+    field = _smooth_field(gt.shape)
+    plus = sc.apply_field(gt, field, pe_axis=PE, pe_direction="minus")
+    minus = sc.apply_field(gt, field, pe_axis=PE, pe_direction="plus")
+    if any(motion_mm):
+        minus = ndshift(minus, np.array(motion_mm) / np.array(VOX), order=1)
+    return plus, minus, field, gt
+
+
+def _self_nrmse(a, b):
+    m = (a > 0.08 * a.max()) | (b > 0.08 * b.max())
+    return float(np.sqrt(np.mean((a[m] - b[m]) ** 2)) / np.mean(np.abs(a[m])))
+
+
+def _sucor(plus, minus, **kw):
+    kw.setdefault("pe_axis", PE)
+    return sc.sucor(plus, minus, VOX, **kw)
+
+
+# ---------------------------------------------------------------------------
+# Transport and pullback
+# ---------------------------------------------------------------------------
+
+
+@needs_torch
+def test_pullback_conserves_mass_and_is_identity_at_zero():
+    rng = np.random.default_rng(1)
+    rho = rng.uniform(0, 5, (50, 30))
+    edges = np.arange(31, dtype=np.float64) - 0.5
+    assert_allclose(
+        sc._pullback_batch(rho, np.tile(edges, (50, 1))), rho, rtol=1e-12, atol=1e-12
+    )
+    # a smooth, fold-free displacement; the end edges stay put
+    u = rng.uniform(-2, 2, (50, 1)) * np.sin(np.pi * np.arange(31) / 30)[None]
+    out = sc._pullback_batch(rho, edges[None, :] + u)
+    assert_allclose(out.sum(1), rho.sum(1), rtol=1e-12)
+
+
+@needs_torch
+def test_torch_pullback_ties_match_binary_search():
+    """Edges that sit exactly on the grid (zero displacement, everywhere in the
+    background) must land on the side the NumPy pullback uses; a closed-form
+    floor(x + 0.5) lands on the other side in float32."""
+    rng = np.random.default_rng(2)
+    rho = rng.uniform(0, 5, (20, 16))
+    edges = np.arange(17, dtype=np.float64) - 0.5
+    for dtype, tol in ((torch.float32, 1e-4), (torch.float64, 1e-12)):
+        cdf = sc._cdf_lines(torch.as_tensor(rho, dtype=dtype))
+        me = torch.as_tensor(np.tile(edges, (20, 1)), dtype=dtype)
+        out = sc._pullback_cached(cdf, me, -0.5, 15.5)
+        assert_allclose(out.numpy(), rho, rtol=tol, atol=tol)
+
+
+@needs_torch
+def test_cubic_pullback_conserves_mass_and_is_nonnegative():
+    rng = np.random.default_rng(3)
+    rho = rng.uniform(0, 5, (50, 30))
+    rho[:, 10:13] = 0.0
+    edges = np.arange(31, dtype=np.float64) - 0.5
+    u = rng.uniform(-2, 2, (50, 1)) * np.sin(np.pi * np.arange(31) / 30)[None]
+    out = sc._pullback_batch_cubic(rho, edges[None, :] + u)
+    assert_allclose(out.sum(1), rho.sum(1), rtol=1e-12)
+    assert out.min() >= 0.0
+    assert_allclose(
+        sc._pullback_batch_cubic(rho, np.tile(edges, (50, 1))), rho, atol=1e-12
+    )
+
+
+@needs_torch
+def test_ssd_gradient_matches_autograd():
+    """The written-out gradient of the SSD is the autograd gradient."""
+    rng = np.random.default_rng(4)
+    a = torch.as_tensor(rng.uniform(0, 5, (6, 7, 12)))
+    b = torch.as_tensor(rng.uniform(0, 5, (6, 7, 12)))
+    u = torch.as_tensor(rng.uniform(-0.4, 0.4, (6, 7, 12)))
+    fs = sc._FluidSSD(a, b_pe=b)
+    val, grad = fs.value_grad(u)
+    u.requires_grad_(True)
+    ref = fs.value_autograd(u, b)
+    ref.backward()
+    assert_allclose(float(val), float(ref.detach()), rtol=1e-12)
+    assert_allclose(grad.numpy(), u.grad.numpy(), rtol=1e-9, atol=1e-14)
+
+
+@needs_torch
+@pytest.mark.parametrize("pe", [0, 1, 2])
+def test_joint_motion_gradient_matches_autograd(pe):
+    """The slab-wise gradient of the SSD in the field and in the rigid motion
+    of the PE- image is the autograd gradient of the whole volume, to the
+    bit, whatever the number of slabs."""
+    rng = np.random.default_rng(6)
+    shape = (9, 8, 7)
+    a = torch.as_tensor(rng.uniform(0, 5, shape))
+    vol = torch.as_tensor(rng.uniform(0, 5, shape))
+    spacing = torch.tensor([2.0, 1.5, 1.0], dtype=torch.float64)
+    world = (
+        torch.stack(
+            torch.meshgrid(
+                *[torch.arange(n, dtype=torch.float64) for n in shape], indexing="ij"
+            ),
+            -1,
+        )
+        * spacing
+    )
+    u = torch.as_tensor(rng.uniform(-0.4, 0.4, shape)).movedim(pe, -1).contiguous()
+    rot_v = torch.tensor([0.02, -0.03, 0.01], dtype=torch.float64, requires_grad=True)
+    trans = torch.tensor([0.3, -0.2], dtype=torch.float64, requires_grad=True)
+    fs = sc._FluidSSD(torch.movedim(a, pe, -1))
+
+    A = sc._rigid_from_params_t(rot_v, trans, [8.0, 5.0, 3.0], pe)
+    rot, shift = sc._rigid_parts(A, world)
+    uu = u.clone().requires_grad_(True)
+    j = ((world[..., None, :] * rot).sum(-1) + shift) / spacing
+    ref = fs.value_autograd(uu, torch.movedim(sc._sample_coords(vol, j), pe, -1))
+    ref.backward()
+
+    for nt in (1, 2, 5):
+        with sc._threads(nt):
+            A = sc._rigid_from_params_t(rot_v, trans, [8.0, 5.0, 3.0], pe)
+            rot, shift = sc._rigid_parts(A, world)
+            val, gu, grot, gshift = fs.value_grad_motion(
+                u, pe, vol, world, spacing, rot.detach(), shift.detach()
+            )
+            g_rot, g_trans = torch.autograd.grad(
+                [rot, shift], [rot_v, trans], [grot, gshift]
+            )
+        assert_equal(float(val), float(ref.detach()))
+        assert_array_equal(gu.numpy(), uu.grad.numpy())
+        assert_array_equal(g_rot.numpy(), rot_v.grad.numpy())
+        assert_array_equal(g_trans.numpy(), trans.grad.numpy())
+
+
+def test_fold_projection_bounds_the_pe_gradient():
+    rng = np.random.default_rng(5)
+    u = np.cumsum(rng.normal(0, 0.8, (5, 6, 40)), axis=-1).astype(np.float32)
+    u[0] = 0.01 * rng.normal(size=(6, 40))  # lines within the bound
+    bound = 1.0 - sc._FOLD_EPS
+    assert np.abs(np.diff(u[1:], axis=-1)).max() > 1.0
+    p, n_lines = sc._project_pe_bound(u, -1)
+    assert n_lines == 24
+    assert np.abs(np.diff(p.astype(np.float64), axis=-1)).max() < 1.0
+    assert_array_equal(p[0], u[0])
+    assert_allclose(p.mean(-1), u.mean(-1), atol=1e-5)
+    jac = sc.field_jacobian(p, pe_axis=2)
+    assert jac.min() > 0.0 and jac.max() < 2.0
+    # the projection is the closest field within the bound: projecting again
+    # changes nothing
+    p2, n2 = sc._project_pe_bound(p, -1)
+    assert n2 == 0 and p2 is p
+    assert bound < 1.0
+
+
+@needs_torch
+def test_column_ot_recovers_a_uniform_shift():
+    """Columns holding a profile and its copy shifted by 2 voxels: the
+    half-displacement is 1 voxel wherever the profile has mass. The weakest
+    column falls below the mass floor and gets no displacement."""
+    n = 60
+    x = np.arange(n, dtype=np.float64)
+    prof = np.exp(-(((x - 30) / 6.0) ** 2))
+    scale = np.arange(1.0, 11.0)[:, None]
+    a = scale * np.interp(x - 1.0, x, prof)
+    b = scale * np.interp(x + 1.0, x, prof)
+    f, conf, valid = sc._column_ot(a, b)
+    assert not valid[0] and valid[1:].all()
+    assert_array_equal(f[0], 0.0)
+    assert_allclose(conf[1:], 1.0, atol=1e-6)
+    core = prof > 0.2
+    assert_allclose(f[1:, core], 1.0, atol=0.05)
+
+
+# ---------------------------------------------------------------------------
+# Full pipeline
+# ---------------------------------------------------------------------------
+
+
+@needs_torch
+def test_sucor_recovers_the_field_and_the_image():
+    plus, minus, field, gt = _make_pair()
+    c_plus, c_minus, f, info = _sucor(plus, minus, return_info=True)
+    jac = sc.field_jacobian(f, pe_axis=PE)
+    assert_equal(c_plus.shape, plus.shape)
+    assert_equal(c_plus.dtype, plus.dtype)
+    m = field > 0.2 * field.max()
+    assert np.corrcoef(f[m], field[m])[0, 1] > 0.9
+    assert _self_nrmse(c_plus, c_minus) < 0.5 * _self_nrmse(plus, minus)
+    assert _self_nrmse(c_plus, gt) < 0.5 * _self_nrmse(plus, gt)
+    assert "arm_alignment" in info and "arm_gain" in info
+    assert len(info["stage4"]["iters"]) == len(sc._FLUID_SCHEDULE)
+    assert jac.min() > 0.0 and jac.max() < 2.0
+
+
+@needs_torch
+def test_sucor_handles_any_pe_axis():
+    """The same pair with its PE axis moved gives the same field, moved."""
+    plus, minus, _, _ = _make_pair()
+    kw = {"refine": False, "align_arms": False, "harmonize_gain": False}
+    _, _, f0 = _sucor(plus, minus, **kw)
+    _, _, f2 = sc.sucor(
+        np.moveaxis(plus, 0, 2), np.moveaxis(minus, 0, 2), VOX, pe_axis=2, **kw
+    )
+    assert_allclose(np.moveaxis(f2, 2, 0), f0, atol=1e-10)
+
+
+@needs_torch
+def test_4d_series_uses_the_b0_field():
+    plus, minus, _, _ = _make_pair()
+    kw = {"refine": False, "align_arms": False, "harmonize_gain": False}
+    c3 = _sucor(plus, minus, **kw)
+    c4 = _sucor(
+        np.stack([plus, 0.5 * plus], -1), np.stack([minus, 0.5 * minus], -1), **kw
+    )
+    assert_array_equal(c4[2], c3[2])
+    assert_allclose(c4[0][..., 0], c3[0])
+    assert_allclose(c4[1][..., 1], 0.5 * c3[1], rtol=1e-12, atol=1e-10)
+
+
+@needs_torch
+def test_rescaled_field_corrects_other_data():
+    """The fMRI use: the pair's field, rescaled for another readout time,
+    corrects data of one PE polarity."""
+    plus, minus, _, _ = _make_pair()
+    _, _, f = _sucor(plus, minus, refine=False, align_arms=False)
+    half = sc.rescale_field(f, 0.5, pe_axis=PE)
+    assert_allclose(half, 0.5 * f)
+    target = np.stack([plus, 2.0 * plus], -1).astype(np.float32)
+    out = sc.apply_field(target, half, pe_axis=PE, pe_direction="plus")
+    assert_equal(out.shape, target.shape)
+    assert_equal(out.dtype, np.float32)
+    assert_allclose(out[..., 1], 2.0 * out[..., 0], rtol=1e-5, atol=1e-3)
+    # a larger readout time steepens the field; it is kept invertible
+    scale = 2.0 / np.abs(np.diff(f, axis=PE)).max()
+    jac = sc.field_jacobian(sc.rescale_field(f, scale, pe_axis=PE), pe_axis=PE)
+    assert jac.min() > 0.0 and jac.max() < 2.0
+
+
+@needs_torch
+def test_results_do_not_depend_on_the_thread_count():
+    """Every stage, with motion between the arms so that Stage 0 acts."""
+    plus, minus, _, _ = _make_pair(motion_mm=(0.0, -3.0, 4.0))
+    r1 = _sucor(plus, minus, num_threads=1)
+    r3 = _sucor(plus, minus, num_threads=3)
+    for x, y in zip(r1, r3):
+        assert_array_equal(x, y)
+
+
+@needs_torch
+def test_threads_run_next_to_dipys_openmp():
+    """SuCor's threads do not use torch's OpenMP thread pool, so they run
+    whatever OpenMP runtimes are loaded (DIPY's own extensions bring a second
+    copy of torch's on macOS), and torch's thread count is left as it was."""
+    from dipy.utils.omp import cpu_count
+
+    assert cpu_count() >= 1  # DIPY's OpenMP runtime is initialized
+    plus, minus, _, _ = _make_pair()
+    before = torch.get_num_threads()
+    _, _, field = _sucor(plus, minus, num_threads=4)
+    assert torch.get_num_threads() == before
+    assert sc._num_threads() == 2  # the fixture's, restored
+    assert np.isfinite(field).all()
+
+
+def test_apply_field_without_the_jacobian_factor():
+    """Gradient-echo use: each output voxel is the mean of the signal it is
+    drawn from, so a uniform image stays uniform under any field."""
+    shape = (24, 20, 16)
+    z = np.linspace(-1, 1, shape[PE]).reshape([-1 if k == PE else 1 for k in range(3)])
+    field = np.broadcast_to(1.5 * np.exp(-(z**2) / 0.1), shape).copy()
+    flat = np.full(shape, 100.0)
+    inside = (slice(None),) * PE + (slice(4, -4),)
+
+    summed = sc.apply_field(flat, field, pe_axis=PE)
+    assert np.abs(summed[inside] - 100.0).max() > 5.0
+    # the sum along each PE line is conserved with the factor (the field is
+    # not exactly zero at the two ends of the line)
+    assert_allclose(summed.sum(PE), flat.sum(PE), rtol=1e-4)
+
+    mean = sc.apply_field(flat, field, pe_axis=PE, jacobian_modulation=False)
+    assert_allclose(mean[inside], 100.0, rtol=1e-10)
+    # the two differ by the Jacobian of the correction
+    jac = sc.field_jacobian(field, pe_axis=PE)
+    assert_allclose(summed[inside], (mean * jac)[inside], rtol=1e-10)
+
+
+@needs_torch
+def test_input_validation():
+    plus, minus, _, _ = _make_pair()
+    assert_raises(ValueError, sc.sucor, plus, minus[:-1], VOX)
+    assert_raises(ValueError, sc.sucor, plus[0], minus[0], VOX)
+    assert_raises(ValueError, sc.apply_field, plus, plus[:-1], pe_direction="plus")
+    assert_raises(ValueError, sc.apply_field, plus, plus, pe_direction="up")
+    assert_raises(ValueError, sc.sucor, plus, minus, VOX, interpolation="nearest")
+    assert_raises(ValueError, sc.apply_field, plus, plus, interpolation="nearest")
+
+
+# ---------------------------------------------------------------------------
+# Stage 0: inter-arm motion
+# ---------------------------------------------------------------------------
+
+
+@needs_torch
+def test_alignment_is_a_noop_without_motion():
+    plus, minus, _, _ = _make_pair()
+    _, diag = sc._estimate_arm_alignment(plus, minus, VOX, pe_axis=PE)
+    assert diag["total_trans_mm"] < 1.0, diag
+
+
+@needs_torch
+def test_alignment_recovers_cross_pe_translation():
+    motion = (0.0, -3.0, 4.0)  # mm, nothing along PE (axis 0)
+    plus, minus, _, _ = _make_pair(motion_mm=motion)
+    A, diag = sc._estimate_arm_alignment(plus, minus, VOX, pe_axis=PE)
+    assert A is not None
+    assert abs(diag["total_trans_mm"] - np.linalg.norm(motion)) < 1.0, diag
+
+
+@needs_torch
+def test_pe_parallel_translation_is_a_gauge_freedom():
+    """A shift along PE equals a constant added to the field; Stage 0 must not
+    chase it, and the correction stays self-consistent."""
+    plus, minus, _, _ = _make_pair(motion_mm=(5.0, 0.0, 0.0))
+    _, diag = sc._estimate_arm_alignment(plus, minus, VOX, pe_axis=PE)
+    assert diag["total_trans_mm"] < 1.0, diag
+    c = _sucor(plus, minus, refine=False, harmonize_gain=False)
+    assert _self_nrmse(c[0], c[1]) < 0.25
+
+
+@needs_torch
+def test_alignment_improves_the_correction_under_motion():
+    plus, minus, _, _ = _make_pair(motion_mm=(4.0, -3.0, 0.0))
+    off = _sucor(plus, minus, refine=False, align_arms=False)
+    on = _sucor(plus, minus, refine=False, return_info=True)
+    e_off = _self_nrmse(off[0], off[1])
+    moved = sc.minus_to_plus(on[1], on[3]["minus_affine"], VOX)
+    e_on = _self_nrmse(on[0], moved)
+    assert e_on < 0.7 * e_off, (e_off, e_on)
+
+
+@needs_torch
+def test_minus_arm_is_corrected_in_its_own_frame():
+    motion = (0.0, -3.0, 4.0)
+    plus, minus, field, gt = _make_pair(motion_mm=motion)
+    c1, c2, f, info = _sucor(plus, minus, return_info=True)
+    assert info.get("minus_affine") is not None
+    shift_vox = np.array(motion) / np.array(VOX)
+    gt_minus = ndshift(gt, shift_vox, order=1)
+    e_minus, e_plus = _self_nrmse(c2, gt_minus), _self_nrmse(c1, gt)
+    assert e_minus < 1.25 * e_plus, (e_minus, e_plus)
+    assert e_minus < 0.5 * _self_nrmse(c2, gt), "PE- image was moved onto PE+"
+    m = ndshift(field, shift_vox, order=1) > 0.2 * field.max()
+    f_shift = ndshift(f, shift_vox, order=1)
+    assert np.corrcoef(info["field_minus"][m], f_shift[m])[0, 1] > 0.99
+    assert _self_nrmse(c1, sc.minus_to_plus(c2, info["minus_affine"], VOX)) < 0.25
+
+
+@needs_torch
+def test_still_pair_uses_one_field():
+    plus, minus, _, _ = _make_pair()
+    info = _sucor(plus, minus, refine=False, harmonize_gain=False, return_info=True)[3]
+    assert "field_minus" not in info and "minus_affine" not in info
+    assert sc.minus_to_plus(minus, info.get("minus_affine"), VOX) is minus
+
+
+@needs_torch
+def test_alignment_recovers_a_rotation():
+    from scipy.ndimage import affine_transform
+
+    plus, minus, _, _ = _make_pair()
+    th = np.deg2rad(3.0)
+    c = (np.array(minus.shape) - 1) / 2.0
+    rot = np.array(
+        [[1.0, 0.0, 0.0], [0.0, np.cos(th), -np.sin(th)], [0.0, np.sin(th), np.cos(th)]]
+    )
+    minus = np.clip(affine_transform(minus, rot, offset=c - rot @ c, order=3), 0, None)
+    A, diag = sc._estimate_arm_alignment(plus, minus, VOX, pe_axis=PE)
+    assert A is not None
+    assert abs(diag["total_rot_deg"] - 3.0) < 0.5, diag
+
+
+@needs_torch
+def test_cubic_resampler_runs_the_pipeline():
+    plus, minus, field, _ = _make_pair()
+    kw = {"refine": False, "align_arms": False, "harmonize_gain": False}
+    lin = _sucor(plus, minus, **kw)
+    cub = _sucor(plus, minus, interpolation="cubic", **kw)
+    assert_array_equal(lin[2], cub[2])
+    assert not np.array_equal(lin[0], cub[0])
+    assert cub[0].min() >= 0.0 and cub[1].min() >= 0.0
+
+
+# ---------------------------------------------------------------------------
+# Stage 1: inter-arm gain
+# ---------------------------------------------------------------------------
+
+
+def test_gain_ratio_recovers_a_smooth_log_gain():
+    """The Stage 1 estimator's core: the masked, normalized-convolution
+    smoothing of log(ca / cb) returns a smooth gain inside the head."""
+    n = 64
+    z, y, x = np.meshgrid(*[np.arange(n) - n / 2 + 0.5] * 3, indexing="ij")
+    head = (x**2 + y**2 + z**2) < (0.4 * n) ** 2
+    rng = np.random.default_rng(0)
+    cb = np.where(head, 100.0 + rng.normal(0, 1, head.shape), 0.0)
+    true = 0.2 * z / n
+    g = sc._smooth_log_ratio(cb * np.exp(true), cb, [2.0] * 3, fwhm_mm=12.0)
+    core = (x**2 + y**2 + z**2) < (0.25 * n) ** 2
+    assert np.sqrt(np.mean((g - true)[core] ** 2)) < 0.01
+
+
+@needs_torch
+def test_gain_stage_runs_by_default_and_can_be_switched_off():
+    plus, minus, _, _ = _make_pair()
+    x = (np.arange(plus.shape[0]) - plus.shape[0] / 2.0) / plus.shape[0]
+    minus = minus * np.exp(0.4 * x)[:, None, None]
+    _, _, f_on, on = _sucor(plus, minus, return_info=True)
+    _, _, f_off, off = _sucor(plus, minus, harmonize_gain=False, return_info=True)
+    assert "arm_gain" in on and "arm_gain" not in off
+    assert not np.array_equal(f_on, f_off)

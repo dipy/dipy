@@ -43,6 +43,7 @@ python_sources = ['__init__.py',
   'scalespace.py',
   'streamlinear.py',
   'streamwarp.py',
+  'sucor.py',
   'utils.py',
   ]
 
