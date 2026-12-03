@@ -6,6 +6,8 @@ import numpy as np
 import numpy.testing as npt
 import pytest
 
+# dipy.align.sucor imports torch after allowing a second OpenMP runtime
+from dipy.align.sucor import have_torch
 from dipy.align.tests.test_imwarp import get_synthetic_warped_circle
 from dipy.align.tests.test_parzenhist import setup_random_transform
 from dipy.align.transforms import regtransforms
@@ -24,7 +26,9 @@ from dipy.workflows.align import (
     MotionCorrectionFlow,
     ResliceFlow,
     SlrWithQbxFlow,
+    SuCorFlow,
     SynRegistrationFlow,
+    _readout_scale,
 )
 
 _, have_pd, _ = optional_package("pandas")
@@ -979,3 +983,258 @@ def test_bundlewarp_flow(tmp_path):
 
     assert out_linearly_moved.exists()
     assert out_nonlinearly_moved.exists()
+
+
+def _sucor_pair(tmp_path, *, nvol=2, sidecars=None):
+    """A small opposite-PE pair (PE axis 0) with a known field, saved as NIfTI."""
+    from dipy.align.sucor import apply_field
+
+    shape = (36, 40, 30)
+    z, y, x = np.meshgrid(*[np.linspace(-1, 1, n) for n in shape], indexing="ij")
+    r = np.sqrt((z / 0.8) ** 2 + (y / 0.85) ** 2 + (x / 0.75) ** 2)
+    gt = np.where(r < 1, 100.0, 0.0) + np.where(r < 0.55, 60.0, 0.0)
+    gt[: shape[0] // 2, shape[1] // 2 : shape[1] // 2 + 6] += (
+        40.0 * (r < 1)[: shape[0] // 2, shape[1] // 2 : shape[1] // 2 + 6]
+    )
+    field = 2.5 * np.exp(-((z + 0.3) ** 2 + y**2 + x**2) / 0.3)
+    plus = apply_field(gt, field, pe_axis=0, pe_direction="minus")
+    minus = apply_field(gt, field, pe_axis=0, pe_direction="plus")
+    affine = np.diag([2.0, 2.0, 2.0, 1.0])
+    paths = []
+    for name, vol in (("plus", plus), ("minus", minus)):
+        data = np.stack([vol * (1.0 - 0.3 * k) for k in range(nvol)], -1)
+        path = tmp_path / f"{name}.nii.gz"
+        save_nifti(path, data.astype(np.float32), affine)
+        if sidecars is not None:
+            (tmp_path / f"{name}.json").write_text(
+                f'{{"TotalReadoutTime": {sidecars[name]}}}'
+            )
+        paths.append(path)
+    return paths, field, affine
+
+
+@pytest.mark.skipif(not have_torch, reason="SuCor requires PyTorch")
+def test_sucor_flow_dmri(tmp_path):
+    (fplus, fminus), field, affine = _sucor_pair(tmp_path)
+    flow = SuCorFlow()
+    flow._force_overwrite = True
+    flow.run(str(fplus), str(fminus), out_dir=tmp_path)
+    out = flow.last_generated_outputs
+    c_plus, aff = load_nifti(out["out_plus"])
+    c_minus = load_nifti_data(out["out_minus"])
+    f = load_nifti_data(out["out_field"])
+    jac = load_nifti_data(out["out_jacobian"])
+    npt.assert_equal(c_plus.shape, (36, 40, 30, 2))
+    npt.assert_equal(c_minus.shape, (36, 40, 30, 2))
+    npt.assert_equal(f.shape, field.shape)
+    npt.assert_equal(jac.shape, field.shape)
+    npt.assert_array_equal(aff, affine)
+    npt.assert_(not Path(out["out_bold"]).exists())
+    m = field > 0.2 * field.max()
+    npt.assert_(np.corrcoef(f[m], field[m])[0, 1] > 0.9)
+
+
+@pytest.mark.skipif(not have_torch, reason="SuCor requires PyTorch")
+def test_sucor_flow_series_with_a_single_reverse_b0(tmp_path):
+    (fplus, fminus), field, affine = _sucor_pair(tmp_path, nvol=3)
+    minus = load_nifti_data(fminus)
+    b0_rev = tmp_path / "b0_rev.nii.gz"
+    save_nifti(b0_rev, minus[..., 0], affine)
+    flow = SuCorFlow()
+    flow._force_overwrite = True
+    flow.run(str(fplus), str(b0_rev), out_dir=tmp_path)
+    out = flow.last_generated_outputs
+    npt.assert_equal(load_nifti_data(out["out_plus"]).shape, (36, 40, 30, 3))
+    npt.assert_equal(load_nifti_data(out["out_minus"]).shape, (36, 40, 30))
+    f = load_nifti_data(out["out_field"])
+    m = field > 0.2 * field.max()
+    npt.assert_(np.corrcoef(f[m], field[m])[0, 1] > 0.9)
+
+
+_EDDY_FLOW = """
+import sys
+from pathlib import Path
+import numpy as np
+from dipy.workflows.tests.test_align import _sucor_pair
+from dipy.io.image import load_nifti, load_nifti_data
+from dipy.workflows.align import SuCorFlow
+
+tmp = Path(sys.argv[1])
+(fplus, fminus), field, affine = _sucor_pair(tmp, nvol=6)
+bvals = np.array([0.0, 1000.0, 1000.0, 0.0, 1000.0, 1000.0])
+bvecs = np.array(
+    [[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 0], [0, 0, 1], [0.6, 0.8, 0]], float
+)
+np.savetxt(tmp / "dwi.bval", bvals[None], fmt="%g")
+np.savetxt(tmp / "dwi.bvec", bvecs.T, fmt="%g")
+flow = SuCorFlow()
+flow._force_overwrite = True
+flow.run(
+    str(fplus),
+    str(fminus),
+    eddy=True,
+    eddy_iters=1,
+    bvalues_plus=str(tmp / "dwi.bval"),
+    bvectors_plus=str(tmp / "dwi.bvec"),
+    bvalues_minus=str(tmp / "dwi.bval"),
+    bvectors_minus=str(tmp / "dwi.bvec"),
+    skip_refine=True,
+    num_threads=2,
+    out_dir=tmp,
+)
+out = flow.last_generated_outputs
+series, aff = load_nifti(out["out_eddy_plus"])
+ok = (
+    series.shape == (36, 40, 30, 6)
+    and load_nifti_data(out["out_eddy_minus"]).shape == (36, 40, 30, 6)
+    and np.array_equal(aff, affine)
+    # with eddy the plain outputs are the corrected mean b0 of each series
+    and load_nifti_data(out["out_plus"]).shape == (36, 40, 30)
+    and load_nifti_data(out["out_minus"]).shape == (36, 40, 30)
+    and np.loadtxt(out["out_bvecs_plus"]).shape == (3, 6)
+    and np.loadtxt(out["out_bvecs_minus"]).shape == (3, 6)
+    and np.isfinite(series).all()
+)
+f = load_nifti_data(out["out_field"])
+m = field > 0.2 * field.max()
+print("OK" if ok and np.corrcoef(f[m], field[m])[0, 1] > 0.9 else "NO")
+"""
+
+
+@pytest.mark.skipif(not have_torch, reason="SuCor requires PyTorch")
+def test_sucor_flow_eddy(tmp_path):
+    # in a new interpreter: on macOS, worker processes forked after other
+    # tests have started threads in this one can crash
+    import subprocess
+    import sys
+
+    result = subprocess.run(
+        [sys.executable, "-c", _EDDY_FLOW, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=900,
+    )
+    npt.assert_equal(result.returncode, 0, err_msg=result.stderr[-2000:])
+    npt.assert_equal(result.stdout.strip().splitlines()[-1], "OK")
+
+    (fplus, fminus), _, _ = _sucor_pair(tmp_path)
+    # eddy needs the four gradient files, and is not for BOLD
+    npt.assert_raises(ValueError, SuCorFlow().run, str(fplus), str(fminus), eddy=True)
+    npt.assert_raises(
+        ValueError,
+        SuCorFlow().run,
+        str(fplus),
+        str(fminus),
+        eddy=True,
+        bold_file=str(fplus),
+    )
+
+
+@pytest.mark.skipif(not have_torch, reason="SuCor requires PyTorch")
+def test_sucor_flow_pe_direction(tmp_path):
+    from dipy.io.bids import phase_encoding_axis
+
+    for code, axis in (("i", 0), ("i-", 0), ("j", 1), ("j-", 1), ("k", 2)):
+        npt.assert_equal(phase_encoding_axis(direction=code), axis)
+    npt.assert_raises(ValueError, phase_encoding_axis, direction="x")
+
+    # pe_direction wins over pe_axis: the pair is distorted along axis 0
+    (fplus, fminus), field, _ = _sucor_pair(tmp_path)
+    flow = SuCorFlow()
+    flow._force_overwrite = True
+    flow.run(str(fplus), str(fminus), pe_axis=2, pe_direction="i-", out_dir=tmp_path)
+    f = load_nifti_data(flow.last_generated_outputs["out_field"])
+    m = field > 0.2 * field.max()
+    npt.assert_(np.corrcoef(f[m], field[m])[0, 1] > 0.9)
+
+
+@pytest.mark.skipif(not have_torch, reason="SuCor requires PyTorch")
+def test_sucor_flow_fmri_rescales_by_readout(tmp_path):
+    (fplus, fminus), _, affine = _sucor_pair(
+        tmp_path, nvol=1, sidecars={"plus": 0.1, "minus": 0.1}
+    )
+    bold = load_nifti_data(fplus)[..., 0][..., None] * np.ones(3)
+    fbold = tmp_path / "bold.nii.gz"
+    save_nifti(fbold, bold.astype(np.float32), affine)
+    (tmp_path / "bold.json").write_text('{"TotalReadoutTime": 0.05}')
+
+    outs = {}
+    for scaled in (False, True):
+        flow = SuCorFlow()
+        flow._force_overwrite = True
+        d = tmp_path / str(scaled)
+        kwargs = {} if scaled else {"estimate_readout": 1.0, "apply_readout": 1.0}
+        flow.run(
+            str(fplus),
+            str(fminus),
+            bold_file=str(fbold),
+            skip_refine=True,
+            out_dir=d,
+            **kwargs,
+        )
+        out = flow.last_generated_outputs
+        outs[scaled] = load_nifti_data(out["out_field"])
+        npt.assert_equal(load_nifti_data(out["out_bold"]).shape, bold.shape)
+        npt.assert_(not Path(out["out_plus"]).exists())
+    # the saved field is the one applied to the BOLD series: halved
+    npt.assert_allclose(outs[True], 0.5 * outs[False], rtol=1e-6, atol=1e-6)
+
+    # the BOLD series is resampled without the Jacobian factor by default
+    from dipy.align.sucor import apply_field
+
+    corrected = load_nifti_data(out["out_bold"])
+    expected = apply_field(bold, outs[True], jacobian_modulation=False)
+    npt.assert_allclose(corrected, expected, rtol=1e-5, atol=1e-3)
+    flow = SuCorFlow()
+    flow._force_overwrite = True
+    flow.run(
+        str(fplus),
+        str(fminus),
+        bold_file=str(fbold),
+        bold_jacobian=True,
+        skip_refine=True,
+        out_dir=tmp_path / "jacobian",
+    )
+    kept = load_nifti_data(flow.last_generated_outputs["out_bold"])
+    npt.assert_allclose(kept, apply_field(bold, outs[True]), rtol=1e-5, atol=1e-3)
+    npt.assert_(np.abs(kept - corrected).max() > 1.0)
+
+
+@pytest.mark.skipif(not have_torch, reason="SuCor requires PyTorch")
+def test_sucor_flow_dmri_readout_options(tmp_path):
+    from dipy.align.sucor import apply_field
+
+    (fplus, fminus), _, _ = _sucor_pair(tmp_path, nvol=1)
+    fields, corrected = {}, {}
+    for name, kwargs in (
+        ("as_is", {}),
+        ("halved", {"estimate_readout": 0.1, "apply_readout": 0.05}),
+    ):
+        flow = SuCorFlow()
+        flow._force_overwrite = True
+        flow.run(
+            str(fplus), str(fminus), skip_refine=True, out_dir=tmp_path / name, **kwargs
+        )
+        out = flow.last_generated_outputs
+        fields[name] = load_nifti_data(out["out_field"])
+        corrected[name] = load_nifti_data(out["out_plus"])
+    # the two series are corrected with the rescaled field, which is the one
+    # saved. It is half the other one except on the few PE lines where the fold
+    # projection, which comes after the rescaling, changed the field.
+    halved = np.isclose(fields["halved"], 0.5 * fields["as_is"], rtol=1e-6, atol=1e-6)
+    npt.assert_(halved.mean() > 0.99)
+    expected = apply_field(load_nifti_data(fplus), fields["halved"])
+    npt.assert_allclose(corrected["halved"], expected, rtol=1e-5, atol=1e-3)
+    npt.assert_(np.abs(corrected["halved"] - corrected["as_is"]).max() > 1.0)
+    # one readout time alone gives no ratio
+    npt.assert_raises(
+        ValueError, SuCorFlow().run, str(fplus), str(fminus), apply_readout=0.05
+    )
+
+
+def test_sucor_readout_scale():
+    npt.assert_equal(_readout_scale(None, None), 1.0)
+    npt.assert_allclose(_readout_scale(0.05, 0.1), 2.0)
+    npt.assert_raises(ValueError, _readout_scale, 0.05, None)
+    npt.assert_raises(ValueError, _readout_scale, None, 0.05)
+    npt.assert_raises(ValueError, _readout_scale, 0.0, 0.05)

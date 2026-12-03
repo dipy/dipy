@@ -150,3 +150,13 @@ def test_synb0_syn_flow(tmp_path):
     npt.assert_equal(field.shape, dwi.shape[:3])
     npt.assert_(np.all(np.isfinite(field)))
     npt.assert_(np.any(field != 0))
+
+    # the BIDS phase-encoding direction is checked before anything is loaded
+    npt.assert_raises(
+        ValueError,
+        Synb0SynFlow().run,
+        dwi_path,
+        get_fnames(name="stanford_t1"),
+        pe_direction="x",
+        out_dir=tmp_path,
+    )

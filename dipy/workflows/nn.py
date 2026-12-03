@@ -6,6 +6,7 @@ import numpy as np
 from dipy.align.disco import synb0_syn
 from dipy.core.gradients import gradient_table
 from dipy.denoise.bias_correction import bias_field_correction
+from dipy.io.bids import phase_encoding_axis
 from dipy.io.gradients import read_bvals_bvecs
 from dipy.io.image import load_nifti, load_nifti_data, save_nifti
 from dipy.nn.deepn4 import DeepN4
@@ -309,6 +310,7 @@ class Synb0SynFlow(Workflow):
         apply_deepn4=False,
         b0_to_t1_method="bbr",
         num_threads=None,
+        pe_direction=None,
         out_dir="",
         out_corrected="corrected.nii.gz",
         out_field="field.nii.gz",
@@ -355,6 +357,11 @@ class Synb0SynFlow(Workflow):
             Number of threads used by the registrations, MindGrab, Synb0 and
             the final warping. If None, the default of each step is used; a
             negative value uses all the threads minus $|num_threads + 1|$.
+        pe_direction : string, optional
+            Phase-encoding direction as BIDS writes it in
+            ``PhaseEncodingDirection``: 'i', 'j' or 'k', with or without a
+            trailing '-'. If given, it sets the phase-encoding axis in place
+            of ``pe_axis``.
         out_dir : string or Path, optional
             Directory to save the corrected image and field map.
         out_corrected : string, optional
@@ -366,6 +373,8 @@ class Synb0SynFlow(Workflow):
         ----------
         .. footbibliography::
         """
+        if pe_direction:
+            pe_axis = phase_encoding_axis(direction=pe_direction)
         io_it = self.get_io_iterator()
 
         for dwi_path, t1_path, ocorrected, ofield in io_it:
