@@ -18,6 +18,7 @@ is an MIT-licensed project.
 """
 
 import ast
+from functools import partial
 from importlib import import_module
 from inspect import getmodule, ismethod
 import os
@@ -91,6 +92,7 @@ class ApiDocWriter:
         self.module_skip_patterns = module_skip_patterns
         self.object_skip_patterns = object_skip_patterns
         self.other_defines = other_defines
+        self._parsing_all = set()
 
     def get_package_name(self):
         return self._package_name
@@ -445,26 +447,54 @@ class ApiDocWriter:
         functions = []
         classes = []
         constants = []
-        for name in getattr(mod, "__all__", []):
-            if name.startswith("_") or pat.search(name):
-                continue
-            obj = getattr(mod, name, None)
-            if obj is None or isinstance(obj, ModuleType):
-                continue
-            home = getattr(obj, "__module__", None)
-            if (
-                home
-                and home.startswith(f"{self.package_name}.")
-                and self._survives_exclude(home, "module")
-            ):
-                continue
-            if isinstance(obj, type):
-                classes.append(name)
-            elif callable(obj):
-                functions.append(name)
-            else:
-                constants.append(name)
+        self._parsing_all.add(mod.__name__)
+        try:
+            for name in getattr(mod, "__all__", []):
+                if name.startswith("_") or pat.search(name):
+                    continue
+                obj = getattr(mod, name, None)
+                if obj is None or isinstance(obj, ModuleType):
+                    continue
+                home = getattr(obj.func if isinstance(obj, partial) else obj,
+                               "__module__", None)
+                if isinstance(home, str):
+                    if not (home == self.package_name
+                            or home.startswith(f"{self.package_name}.")):
+                        continue
+                    if self._documents(home, getattr(obj, "__name__", name)):
+                        continue
+                if isinstance(obj, type):
+                    classes.append(name)
+                elif isinstance(obj, (FunctionType, BuiltinFunctionType, partial)):
+                    functions.append(name)
+                else:
+                    constants.append(name)
+        finally:
+            self._parsing_all.discard(mod.__name__)
         return functions, classes, constants
+
+    def _documents(self, uri, name):
+        """Return True if the page generated for module *uri* documents *name*.
+
+        Parameters
+        ----------
+        uri : str
+            Dotted module name.
+        name : str
+            Object name to look for on that module's page.
+
+        Returns
+        -------
+        bool
+            False when *uri* gets no page (private, or removed by a skip
+            pattern), when its parser does not emit *name*, or when *uri* is
+            the module currently being classified.
+
+        """
+        if uri in self._parsing_all or uri not in self.discover_modules():
+            return False
+        functions, classes, constants = self._parse_module_with_import(uri)
+        return name in functions or name in classes or name in constants
 
     def _survives_exclude(self, matchstr, match_type):
         r"""Return True if *matchstr* does not match patterns.
