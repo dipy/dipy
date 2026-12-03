@@ -21,6 +21,7 @@ import traceback
 import nibabel as nib
 import numpy as np
 from scipy import ndimage
+from scipy.linalg import polar
 import trx.trx_file_memmap as tmm
 
 from dipy.align.bundlemin import distance_matrix_mdf
@@ -28,6 +29,7 @@ from dipy.core.geometry import decompose_matrix
 from dipy.core.gradients import (
     get_bval_indices,
     gradient_table,
+    reorient_bvecs,
     unique_bvals_tolerance,
 )
 from dipy.io.bids import _read_json, read_sidecar, split_extension
@@ -76,6 +78,7 @@ QC_THRESHOLDS = {
     "volume_outlier_fraction": 0.03,
     "volume_outlier_ratio": 3.0,
     "motion_large_fd_mm": 2.0,
+    "bvec_reorient_deg": 1.0,
     "long_streamline_mm": 50.0,
     "white_matter_fa": 0.4,
     "ndc": 0.4,
@@ -2920,11 +2923,80 @@ def _motion_affines(*, path):
     return np.moveaxis(values.reshape(4, 4, -1), -1, 0)
 
 
+def _bvecs_reoriented_metric(*, affines, inputs, io_config, out_bvecs):
+    """Check that the saved b-vectors follow the rotation of each volume.
+
+    Parameters
+    ----------
+    affines : ndarray, shape (n, 4, 4)
+        Per-volume affines of the motion correction.
+    inputs : dict
+        Resolved stage parameters, read for the input b-values, b-vectors,
+        ``b0_threshold`` and ``bvecs_tol``.
+    io_config : dict
+        Pipeline ``[io]`` section, the fallback for the gradients.
+    out_bvecs : str
+        b-vectors written by the motion correction.
+
+    Returns
+    -------
+    list of dict
+        One metric record, measure ``bvecs_reoriented``, or none when the
+        gradients or the written b-vectors cannot be read.
+    """
+    if not Path(out_bvecs or "").is_file():
+        return []
+    bvals, bvecs, b0_threshold = _gradients(inputs=inputs, io_config=io_config)
+    if bvals is None or bvecs is None:
+        return []
+    written = np.loadtxt(out_bvecs, ndmin=2)
+    written = written.T if written.shape[0] == 3 else written
+    if not len(bvals) == len(bvecs) == len(written) == len(affines):
+        return []
+    gtab = gradient_table(
+        bvals,
+        bvecs=bvecs,
+        b0_threshold=b0_threshold,
+        atol=float(inputs.get("bvecs_tol", 0.01)),
+    )
+    dwi = ~gtab.b0s_mask
+    expected = reorient_bvecs(
+        gtab,
+        np.moveaxis(affines[dwi], 0, -1),
+        atol=float(inputs.get("bvecs_tol", 0.01)),
+    ).bvecs[dwi]
+    got = written[dwi]
+    error = np.degrees(
+        np.arctan2(
+            np.linalg.norm(np.cross(got, expected), axis=1),
+            np.abs(np.sum(got * expected, axis=1)),
+        )
+    )
+    tol = QC_THRESHOLDS["bvec_reorient_deg"]
+    worst = float(error.max()) if error.size else 0.0
+    return [
+        _metric(
+            name="b-vectors follow the head rotation",
+            value=worst,
+            unit="deg",
+            ok=worst <= tol,
+            rule=f"≤ {tol:g} deg from the rotated input b-vectors",
+            help="Largest angle between a saved b-vector and the input "
+            "b-vector rotated like its volume. Unrotated b-vectors bias FA, "
+            "fiber directions and tractography once the head has turned.",
+            measures={"bvecs_reoriented": worst <= tol},
+        )
+    ]
+
+
 def qc_motion(*, outputs, inputs, io_config):
     """Head motion estimated by the motion correction, in plain terms.
 
-    Every volume is registered to the first one. Its affine is split into
-    a translation and a rotation, and the volume-to-volume movement is
+    Every volume is registered to the first one. Its affine also absorbs
+    eddy-current scaling and shear, which are not head motion: the rotation
+    is the rotation of its polar decomposition, and the translation is the
+    displacement of the center of the image grid, which scaling about that
+    center leaves in place. The volume-to-volume movement is
     summarized by the framewise displacement of Power et al. (2012): the
     sum of the absolute changes of the three translations and of the three
     rotations, the latter turned into millimeters on a 50 mm sphere, the
@@ -2933,12 +3005,12 @@ def qc_motion(*, outputs, inputs, io_config):
     Parameters
     ----------
     outputs : dict
-        Stage outputs, ``out_<param> -> path``; reads ``out_affine`` and
-        ``out_moved``.
+        Stage outputs, ``out_<param> -> path``; reads ``out_affine``,
+        ``out_moved`` and ``out_bvecs``.
     inputs : dict
-        Resolved stage parameters; unused.
+        Resolved stage parameters, read for the input gradients.
     io_config : dict
-        Pipeline ``[io]`` section; unused.
+        Pipeline ``[io]`` section, the fallback for the gradients.
 
     Returns
     -------
@@ -2953,19 +3025,21 @@ def qc_motion(*, outputs, inputs, io_config):
     rounded = np.allclose(affines, np.round(affines, 2)) and not np.allclose(
         affines, np.eye(4)
     )
-    parts = [decompose_matrix(a) for a in affines]
-    scales = np.array([p[0] for p in parts])
-    rotations = np.degrees(np.array([p[2] for p in parts]))
-    translations = np.array([p[3] for p in parts])
+    voxel, center = 2.0, np.zeros(3)
+    moved = outputs.get("out_moved", "")
+    if _is_nifti(path=moved):
+        img = nib.load(moved)
+        voxel = float(max(img.header.get_zooms()[:3]))
+        center = nib.affines.apply_affine(img.affine, (np.array(img.shape[:3]) - 1) / 2)
+    scales = np.array([decompose_matrix(a)[0] for a in affines])
+    rigid = np.tile(np.eye(4), (len(affines), 1, 1))
+    rigid[:, :3, :3] = [polar(a[:3, :3])[0] for a in affines]
+    rotations = np.degrees(np.array([decompose_matrix(r)[2] for r in rigid]))
+    translations = affines[:, :3, :3] @ center + affines[:, :3, 3] - center
     steps = np.abs(np.diff(translations, axis=0)).sum(1) + HEAD_RADIUS_MM * np.abs(
         np.radians(np.diff(rotations, axis=0))
     ).sum(1)
     displacement = np.concatenate([[0.0], steps])
-
-    voxel = 2.0
-    moved = outputs.get("out_moved", "")
-    if _is_nifti(path=moved):
-        voxel = float(max(nib.load(moved).header.get_zooms()[:3]))
     shift = np.linalg.norm(translations, axis=1)
     turn = np.abs(rotations).max(1)
     rot_max = QC_THRESHOLDS["motion_rotation_deg"]
@@ -3043,6 +3117,12 @@ def qc_motion(*, outputs, inputs, io_config):
             "diffusion-weighted volumes.",
         ),
     ]
+    metrics += _bvecs_reoriented_metric(
+        affines=affines,
+        inputs=inputs,
+        io_config=io_config,
+        out_bvecs=outputs.get("out_bvecs", ""),
+    )
     if jumps.size:
         summary = (
             f"Volume{'s' if jumps.size > 1 else ''} "

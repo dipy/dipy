@@ -19,6 +19,7 @@ from urllib.request import Request, urlopen
 import warnings
 import zipfile
 
+import nibabel as nib
 import numpy as np
 import numpy.testing as npt
 import pytest
@@ -1578,7 +1579,7 @@ def test_motion_qc_explains_head_motion(tmp_path):
 def test_motion_qc_mean_framewise_displacement_rule(tmp_path):
     affines = [np.eye(4) for _ in range(5)]
     for k in range(1, 5):
-        affines[k][:3, 3] = [1.5123 * (k % 2), 0, 0]
+        affines[k][:3, 3] = [1.7123 * (k % 2), 0, 0]
     path = str(tmp_path / "affine.txt")
     _write_motion_affines(path, affines)
     result = qc.apply_rules(
@@ -1591,10 +1592,93 @@ def test_motion_qc_mean_framewise_displacement_rule(tmp_path):
         rules=stage_rules(cli="dipy_correct_motion"),
     )
     npt.assert_almost_equal(
-        _metric_value(result, "Mean framewise displacement"), 1.5123
+        _metric_value(result, "Mean framewise displacement"), 1.7123
     )
     assert _statuses(result)["Mean framewise displacement"] == "WARN"
     assert [r["rule"] for r in result["broken"]] == ["max_mean_fd_mm"]
+
+
+def test_motion_qc_checks_bvecs_follow_the_rotation(tmp_path):
+    theta = np.radians(8.0)
+    rotation = np.array(
+        [
+            [np.cos(theta), -np.sin(theta), 0],
+            [np.sin(theta), np.cos(theta), 0],
+            [0, 0, 1],
+        ]
+    )
+    affines = [np.eye(4) for _ in range(5)]
+    for k in range(2, 5):
+        affines[k][:3, :3] = rotation
+    affine_path = str(tmp_path / "affine.txt")
+    _write_motion_affines(affine_path, affines)
+    bvals = np.array([0, 1000, 1000, 1000, 1000])
+    bvecs = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 0, 0], [0, 0, 1.0]])
+    norms = np.array([1, 1.0006, 0.9997, 1.0005, 0.9998])
+    np.savetxt(tmp_path / "dwi.bval", bvals[None])
+    np.savetxt(tmp_path / "dwi.bvec", (bvecs * norms[:, None]).T)
+    rotated = bvecs.copy()
+    rotated[2:] = bvecs[2:] @ rotation
+    inputs = {
+        "bvalues_files": str(tmp_path / "dwi.bval"),
+        "bvectors_files": str(tmp_path / "dwi.bvec"),
+    }
+
+    def check(written):
+        out_bvecs = tmp_path / "moved.bvec"
+        np.savetxt(out_bvecs, written.T)
+        result = qc.apply_rules(
+            qc=qc.run_stage_qc(
+                cli="dipy_correct_motion",
+                outputs={"out_affine": affine_path, "out_bvecs": str(out_bvecs)},
+                inputs=inputs,
+                io_config={},
+            ),
+            rules=stage_rules(cli="dipy_correct_motion"),
+        )
+        assert result["status"] != "ERROR", result["error"]
+        return result
+
+    good = check(rotated)
+    assert _metric_value(good, "b-vectors follow the head rotation") < 1e-3
+    assert "bvecs_reoriented" not in [r["rule"] for r in good["broken"]]
+    bad = check(bvecs)
+    npt.assert_almost_equal(
+        _metric_value(bad, "b-vectors follow the head rotation"), 8.0, decimal=3
+    )
+    assert "bvecs_reoriented" in [r["rule"] for r in bad["broken"]]
+
+
+def test_motion_qc_ignores_scaling_about_the_head(tmp_path):
+    shape, grid = (20, 24, 16), np.diag([2.0, 2.0, 2.0, 1.0])
+    grid[:3, 3] = [30, -80, 10]
+    moved = str(tmp_path / "moved.nii.gz")
+    save_nifti(moved, np.zeros(shape + (5,), dtype=np.float32), grid)
+    center = nib.affines.apply_affine(grid, (np.array(shape) - 1) / 2)
+
+    def scaled(factor):
+        affine = np.diag([1.0, factor, 1.0, 1.0])
+        affine[:3, 3] = center - affine[:3, :3] @ center
+        return affine
+
+    def check(factors):
+        path = str(tmp_path / "affine.txt")
+        _write_motion_affines(path, [scaled(f) for f in factors])
+        return qc.apply_rules(
+            qc=qc.run_stage_qc(
+                cli="dipy_correct_motion",
+                outputs={"out_affine": path, "out_moved": moved},
+                inputs={},
+                io_config={},
+            ),
+            rules=stage_rules(cli="dipy_correct_motion"),
+        )
+
+    eddy = check([1.0, 0.9612, 0.9731, 0.9587, 0.9688])
+    npt.assert_almost_equal(_metric_value(eddy, "Mean framewise displacement"), 0)
+    assert eddy["broken"] == []
+    shrunk = check([1.0, 0.8812, 0.8731, 0.8787, 0.8846])
+    assert [r["rule"] for r in shrunk["broken"]] == ["min_scale"]
 
 
 def test_align_qc_overlays_the_images(tmp_path):
