@@ -1,20 +1,24 @@
 import numpy as np
 import numpy.testing as npt
 import pytest
+from scipy.ndimage import map_coordinates
+from scipy.spatial.distance import mahalanobis
 
 from dipy.stats.analysis import (
     SpectraGrid,
     afq_profile,
+    assignment_map,
     buan_profile,
     compute_robust_centroid,
     create_radial_bins,
     gaussian_weights,
     get_grid_from_atlas,
+    lmm_group_pvalues,
     parameterize_bundle,
     spectra_assignment_map,
     spectra_profile,
 )
-from dipy.tracking.streamline import Streamlines
+from dipy.tracking.streamline import Streamlines, set_number_of_points
 
 
 def test_gaussian_weights():
@@ -221,6 +225,76 @@ def test_buan_profile():
         affine,
         no_disks=10,
     )
+
+
+def test_gaussian_weights_matches_mahalanobis():
+    rng = np.random.default_rng(1234)
+    n_points = 15
+    bundle = Streamlines(
+        [
+            np.cumsum(rng.normal(size=(n_points, 3)), axis=0) + rng.normal(size=3)
+            for _ in range(40)
+        ]
+    )
+    resampled = set_number_of_points(bundle, nb_points=n_points)
+
+    expected = np.zeros((len(bundle), n_points))
+    for node in range(n_points):
+        node_coords = resampled._data[node::n_points]
+        c = np.triu(np.cov(node_coords.T, ddof=0))
+        m = np.mean(node_coords, 0)
+        for fn in range(len(bundle)):
+            expected[fn, node] = mahalanobis(node_coords[fn], m, np.linalg.inv(c))
+
+    w = gaussian_weights(bundle, n_points=n_points, return_mahalnobis=True)
+    npt.assert_allclose(w, expected, rtol=1e-10)
+
+    w = gaussian_weights(bundle, n_points=n_points)
+    npt.assert_allclose(w, (1 / expected) / np.sum(1 / expected, 0), rtol=1e-10)
+
+
+def test_buan_profile_matches_per_disk_loop():
+    rng = np.random.default_rng(42)
+    data = rng.random((40, 40, 40))
+    data[:12] = np.nan
+
+    n_pts = 30
+    x = np.linspace(5, 34, n_pts)
+    base = np.vstack([x, np.full(n_pts, 20.0), np.full(n_pts, 20.0)]).T
+    bundle = Streamlines(
+        [base + rng.normal(scale=2, size=(n_pts, 3)) for _ in range(25)]
+    )
+    model_bundle = Streamlines([base + np.array([0, i, 0]) for i in range(10)])
+    affine = np.eye(4)
+
+    for no_disks in (5, 10, 40):
+        dist, indx = assignment_map(bundle, model_bundle, no_disks)
+        values = map_coordinates(data, bundle.get_data().T, order=1)
+        weights = 1 / (dist + 1e-8)
+        expected = np.full(no_disks, np.nan)
+        for i in range(no_disks):
+            mask = (indx == i) & ~np.isnan(values)
+            if np.any(mask):
+                expected[i] = np.sum(weights[mask] * values[mask]) / np.sum(
+                    weights[mask]
+                )
+
+        profile = buan_profile(
+            model_bundle, bundle, bundle, data, affine, no_disks=no_disks
+        )
+        npt.assert_allclose(profile, expected, rtol=1e-10)
+        assert np.isnan(profile).any()
+
+        reused = buan_profile(
+            model_bundle,
+            bundle,
+            bundle,
+            data,
+            affine,
+            no_disks=no_disks,
+            assignment=(dist, indx),
+        )
+        npt.assert_array_equal(reused, profile)
 
 
 def test_compute_robust_centroid():
@@ -553,3 +627,81 @@ def test_parameterize_bundle_counts_are_raw_occupancy():
         s_idx * counts.shape[1] + r_idx, minlength=counts.size
     ).reshape(counts.shape)
     npt.assert_array_equal(counts, expected)
+
+
+def _lmm_data(rng, *, n_subjects=12, n_segments=6, effect=0.0, subject_sd=0.03):
+    group = np.repeat([0, 1], n_subjects // 2)
+    subject_mean = 0.5 + effect * group + rng.normal(scale=subject_sd, size=n_subjects)
+    rows = []
+    for sub in range(n_subjects):
+        n_points = rng.integers(40, 120)
+        segment = rng.integers(0, n_segments, size=n_points)
+        value = subject_mean[sub] + rng.normal(scale=0.1, size=n_points)
+        rows.append(
+            (value, np.full(n_points, group[sub]), np.full(n_points, sub), segment)
+        )
+    return [np.concatenate(col) for col in zip(*rows)]
+
+
+def test_lmm_group_pvalues():
+    rng = np.random.default_rng(3)
+    values, group, subject, segment = _lmm_data(rng, effect=0.2)
+    p = lmm_group_pvalues(values, group, subject, segment, n_segments=6)
+    npt.assert_equal(p.shape, (6,))
+    assert np.all(p < 1e-3)
+
+    values, group, subject, segment = _lmm_data(rng, effect=0.0)
+    p = lmm_group_pvalues(values, group, subject, segment, n_segments=6)
+    assert np.all((p > 0) & (p <= 1))
+
+    # Out-of-range segments are ignored, string subject labels are accepted.
+    p_str = lmm_group_pvalues(
+        np.append(values, 5.0),
+        np.append(group, 0),
+        np.append(subject.astype(str), "0"),
+        np.append(segment, 6),
+        n_segments=6,
+    )
+    npt.assert_allclose(p_str, p)
+
+    # No or large between-subject variance, a subject missing from a segment.
+    for subject_sd in (0.0, 1.0):
+        data = _lmm_data(rng, subject_sd=subject_sd)
+        p = lmm_group_pvalues(*data, n_segments=6)
+        assert np.all((p > 0) & (p <= 1))
+    keep = ~((subject == 0) & (segment == 0))
+    p = lmm_group_pvalues(
+        values[keep], group[keep], subject[keep], segment[keep], n_segments=6
+    )
+    assert np.all((p > 0) & (p <= 1))
+
+    with pytest.raises(ValueError, match="too small"):
+        lmm_group_pvalues(values, group, subject, segment, n_segments=7)
+    with pytest.raises(ValueError, match="two subjects"):
+        keep = subject >= 5
+        lmm_group_pvalues(
+            values[keep], group[keep], subject[keep], segment[keep], n_segments=6
+        )
+    bad_group = group.copy()
+    bad_group[0] = 1 - bad_group[0]
+    with pytest.raises(ValueError, match="constant"):
+        lmm_group_pvalues(values, bad_group, subject, segment, n_segments=6)
+
+
+def test_lmm_group_pvalues_reference():
+    # Reference p-values from statsmodels MixedLM ("fa ~ group",
+    # groups=subject, REML) refined with Nelder-Mead then BFGS until the REML
+    # log-likelihood stopped improving. The default statsmodels fit stops
+    # earlier on these flat likelihoods and is less accurate.
+    expected = [
+        1.0610017113e-03,
+        4.7657722406e-04,
+        2.9825235964e-03,
+        1.5462117486e-03,
+        2.0929044261e-07,
+        1.0784694816e-02,
+    ]
+    rng = np.random.default_rng(7)
+    values, group, subject, segment = _lmm_data(rng, effect=0.05)
+    p = lmm_group_pvalues(values, group, subject, segment, n_segments=6)
+    npt.assert_allclose(p, expected, rtol=1e-5)

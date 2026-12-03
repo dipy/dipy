@@ -59,27 +59,9 @@ def bundle_adjacency(dtracks0, dtracks1, threshold):
     """
     d01 = bundles_distances_mdf(dtracks0, dtracks1)
 
-    pair12 = []
-
-    for i in range(len(dtracks0)):
-        if np.min(d01[i, :]) < threshold:
-            j = np.argmin(d01[i, :])
-            pair12.append((i, j))
-
-    pair12 = np.array(pair12)
-    pair21 = []
-
-    # solo2 = []
-    for i in range(len(dtracks1)):
-        if np.min(d01[:, i]) < threshold:
-            j = np.argmin(d01[:, i])
-            pair21.append((i, j))
-
-    pair21 = np.array(pair21)
-    A = len(pair12) / float(len(dtracks0))
-    B = len(pair21) / float(len(dtracks1))
-    res = 0.5 * (A + B)
-    return res
+    A = np.count_nonzero(d01.min(axis=1) < threshold) / len(dtracks0)
+    B = np.count_nonzero(d01.min(axis=0) < threshold) / len(dtracks1)
+    return 0.5 * (A + B)
 
 
 @warning_for_keywords()
@@ -263,13 +245,11 @@ class RecoBundles:
         ----------
         .. footbibliography::
         """
-        map_ind = np.zeros(len(streamlines))
-        for i in range(len(streamlines)):
-            map_ind[i] = check_range(streamlines[i], gt=greater_than, lt=less_than)
-        map_ind = map_ind.astype(bool)
+        lengths = length(streamlines) if len(streamlines) else np.zeros(0)
+        map_ind = (lengths > greater_than) & (lengths < less_than)
 
-        self.orig_indices = np.array(list(range(0, len(streamlines))))
-        self.filtered_indices = np.array(self.orig_indices[map_ind])
+        self.orig_indices = np.arange(len(streamlines))
+        self.filtered_indices = self.orig_indices[map_ind]
         self.streamlines = Streamlines(streamlines[map_ind])
         self.nb_streamlines = len(self.streamlines)
         self.verbose = verbose
@@ -738,13 +718,15 @@ class RecoBundles:
         centroid_matrix[centroid_matrix > reduction_thr] = np.inf
 
         mins = np.min(centroid_matrix, axis=0)
-        close_clusters_indices = list(np.where(mins != np.inf)[0])
+        close_clusters_indices = np.flatnonzero(mins != np.inf)
 
-        close_clusters = self.cluster_map[close_clusters_indices]
+        neighb_indices = [self.indices[i] for i in close_clusters_indices]
 
-        neighb_indices = [cluster.indices for cluster in close_clusters]
-
-        neighb_streamlines = Streamlines(chain(*close_clusters))
+        neighb_streamlines = (
+            self.streamlines[np.concatenate(neighb_indices)].copy()
+            if neighb_indices
+            else Streamlines([])
+        )
 
         nb_neighb_streamlines = len(neighb_streamlines)
 
@@ -899,9 +881,7 @@ class RecoBundles:
 
         pruned_streamlines = transf_streamlines[idx]
 
-        initial_indices = list(chain(*neighb_indices))
-        final_indices = [initial_indices[i] for i in pruned_indices]
-        labels = final_indices
+        labels = np.concatenate(neighb_indices)[idx]
         if self.verbose:
             logger.info(f" Number of centroids: {len(rtransf_centroids)}")
             logger.info(
