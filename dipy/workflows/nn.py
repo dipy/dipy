@@ -24,6 +24,8 @@ class EVACPlusFlow(Workflow):
         self,
         input_files,
         save_masked=False,
+        device="auto",
+        num_threads=None,
         out_dir="",
         out_mask="brain_mask.nii.gz",
         out_masked="brain_masked.nii.gz",
@@ -39,6 +41,16 @@ class EVACPlusFlow(Workflow):
             process multiple inputs at once.
         save_masked : bool, optional
             Save mask.
+        device : string, optional
+            Where to run EVAC+: 'auto', 'cpu' or 'cuda'. 'auto' uses CUDA if
+            PyTorch finds an NVIDIA GPU, otherwise the CPU, which needs no deep
+            learning framework.
+        num_threads : int, optional
+            Number of threads to use on the CPU. If None, the value of the
+            ``OMP_NUM_THREADS`` environment variable is used if set, otherwise
+            all available cores. If < 0, the maximal number of threads minus
+            $|num_threads + 1|$ is used (enter -1 to use as many threads as
+            possible). 0 raises an error.
         out_dir : string or Path, optional
             Output directory.
         out_mask : string, optional
@@ -52,6 +64,7 @@ class EVACPlusFlow(Workflow):
         """
         io_it = self.get_io_iterator()
         empty_flag = True
+        evac = EVACPlus(device=device, num_threads=num_threads)
 
         for fpath, mask_out_path, masked_out_path in io_it:
             logger.info(f"Applying evac+ brain extraction on {fpath}")
@@ -59,7 +72,6 @@ class EVACPlusFlow(Workflow):
             data, affine, img, voxsize = load_nifti(
                 fpath, return_img=True, return_voxsize=True
             )
-            evac = EVACPlus()
             mask_volume = evac.predict(data, affine)
             masked_volume = mask_volume * data
 

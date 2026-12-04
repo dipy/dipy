@@ -19,6 +19,7 @@ from cython.parallel cimport prange
 from libc.math cimport sqrt
 from scipy.linalg.cython_blas cimport sgemm
 
+from dipy.nn.conv3d cimport conv_taps
 from dipy.utils.omp import determine_num_threads
 
 
@@ -27,28 +28,6 @@ cdef float LEAKY_RELU_SLOPE = <float>0.01
 cdef char NO_TRANSPOSE = b"N"
 # Number of times the UNet halves the volume size.
 DEPTH = 3
-
-
-cdef void _conv3x3(float[:, :, :, ::1] src, float[:, :, ::1] kernel,
-                   float[:, :, :, ::1] dst, bint accumulate) noexcept nogil:
-    """Zero-padded 3x3x3 convolution, added to ``dst`` if ``accumulate``."""
-    cdef:
-        int hp = <int>src.shape[1]
-        int wp = <int>src.shape[2]
-        int n_in = <int>src.shape[3]
-        int n_out = <int>dst.shape[3]
-        int n_rows = (<int>src.shape[0] - 3) * hp * wp + (hp - 3) * wp + wp - 2
-        int tap, offset
-        float one = 1, beta
-        float *out = &dst[0, 0, 0, 0] + (hp * wp + wp + 1) * n_out
-        float *inp = &src[0, 0, 0, 0]
-
-    for tap in range(27):
-        offset = (tap // 9) * hp * wp + (tap // 3 % 3) * wp + tap % 3
-        beta = 1 if accumulate or tap > 0 else 0
-        sgemm(&NO_TRANSPOSE, &NO_TRANSPOSE, &n_out, &n_rows, &n_in, &one,
-              &kernel[tap, 0, 0], &n_out, inp + offset * n_in, &n_in, &beta,
-              out, &n_out)
 
 
 cdef void _conv1x1(float[:, :, :, ::1] src, float[:, ::1] kernel,
@@ -240,7 +219,7 @@ def _upconv_kernel(weight):
     )
 
 
-def _weight(state, name, shape):
+def weight_from_state(state, name, shape):
     """Fetch a weight from a state dict and check its shape.
 
     Parameters
@@ -260,10 +239,10 @@ def _weight(state, name, shape):
     try:
         weight = np.asarray(state[name], dtype=np.float32)
     except KeyError as e:
-        raise ValueError(f"Missing UNet3D weight {name}") from e
+        raise ValueError(f"Missing weight {name}") from e
     if weight.shape != tuple(shape):
         raise ValueError(
-            f"UNet3D weight {name} should have shape {tuple(shape)}, "
+            f"Weight {name} should have shape {tuple(shape)}, "
             f"got {weight.shape}"
         )
     return weight
@@ -296,13 +275,13 @@ def pack_unet3d_weights(state):
     for i, width in enumerate(widths):
         name = f"ec{i}.0.weight"
         packed[f"ec{i}"] = _conv_kernel(
-            _weight(state, name, (width, previous, 3, 3, 3)), transposed=False
+            weight_from_state(state, name, (width, previous, 3, 3, 3)), transposed=False
         )
         previous = width
     packed["el"] = np.ascontiguousarray(
-        _weight(state, "el.weight", (512, 512, 1, 1, 1))[:, :, 0, 0, 0].T
+        weight_from_state(state, "el.weight", (512, 512, 1, 1, 1))[:, :, 0, 0, 0].T
     )
-    packed["el_bias"] = _weight(state, "el.bias", (512,))
+    packed["el_bias"] = weight_from_state(state, "el.bias", (512,))
 
     # Each level upsamples, then convolves the upsampled activations
     # concatenated with the skip connection, then convolves again.
@@ -312,26 +291,31 @@ def pack_unet3d_weights(state):
         (3, 2, 64, 64, 128),
     ):
         packed[f"dc{up}"] = _upconv_kernel(
-            _weight(state, f"dc{up}.0.weight", (upsampled, upsampled, 2, 2, 2))
+            weight_from_state(
+                state, f"dc{up}.0.weight", (upsampled, upsampled, 2, 2, 2)
+            )
         )
         kernel = _conv_kernel(
-            _weight(state, f"dc{conv}.0.weight",
-                    (upsampled + skip, width, 3, 3, 3)),
+            weight_from_state(
+                state, f"dc{conv}.0.weight", (upsampled + skip, width, 3, 3, 3)
+            ),
             transposed=True,
         )
         packed[f"dc{conv}"] = np.ascontiguousarray(kernel[:, :upsampled])
         packed[f"dc{conv}_skip"] = np.ascontiguousarray(kernel[:, upsampled:])
         packed[f"dc{conv - 1}"] = _conv_kernel(
-            _weight(state, f"dc{conv - 1}.0.weight", (width, width, 3, 3, 3)),
+            weight_from_state(
+                state, f"dc{conv - 1}.0.weight", (width, width, 3, 3, 3)
+            ),
             transposed=True,
         )
     packed["dc0"] = np.ascontiguousarray(
-        _weight(state, "dc0.0.weight", (64, n_out, 1, 1, 1))[:, :, 0, 0, 0]
+        weight_from_state(state, "dc0.0.weight", (64, n_out, 1, 1, 1))[:, :, 0, 0, 0]
     )
     packed["dl"] = np.ascontiguousarray(
-        _weight(state, "dl.weight", (n_out, n_out, 1, 1, 1))[:, :, 0, 0, 0]
+        weight_from_state(state, "dl.weight", (n_out, n_out, 1, 1, 1))[:, :, 0, 0, 0]
     )
-    packed["dl_bias"] = _weight(state, "dl.bias", (n_out,))
+    packed["dl_bias"] = weight_from_state(state, "dl.bias", (n_out,))
     return packed
 
 
@@ -374,12 +358,12 @@ def _block(src, kernel, n_out, n_threads, *, skip=None, skip_kernel=None):
     sums = np.empty((shape[0], n_out))
     stats = np.empty((2, n_out))
     with nogil:
-        _conv3x3(c_src, c_kernel, c_dst, False)
+        conv_taps(c_src, c_kernel, c_dst, 3, False)
     if skip is not None:
         c_skip = skip
         c_skip_kernel = skip_kernel
         with nogil:
-            _conv3x3(c_skip, c_skip_kernel, c_dst, True)
+            conv_taps(c_skip, c_skip_kernel, c_dst, 3, True)
     with nogil:
         _norm_leaky_relu(c_dst, sums, stats, threads)
     return dst
