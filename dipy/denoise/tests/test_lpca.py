@@ -25,6 +25,7 @@ from dipy.denoise.localpca import (
 from dipy.sims.voxel import multi_tensor
 from dipy.testing import assert_warns
 from dipy.testing.decorators import set_random_number_generator
+from dipy.utils.parallel import threadpool_controller
 
 
 def setup_module():
@@ -613,6 +614,19 @@ def test_genpca_num_threads(rng=None):
         assert_equal(sigma, ref_sigma)
     assert_raises(ValueError, mppca, arr, num_threads=0, **kwargs)
     assert_raises(TypeError, mppca, arr, num_threads=1.5, **kwargs)
+
+
+@set_random_number_generator(2468)
+def test_genpca_restores_blas_threads(rng=None):
+    # The kernel limits BLAS to one thread; the previous limits must be back
+    # once it returns, also when it raises.
+    arr = _low_rank_volume(rng, shape=(8, 8, 6), dim=40, dtype=np.float32)
+    blas = threadpool_controller().select(user_api="blas").lib_controllers
+    before = [lib.num_threads for lib in blas]
+    mppca(arr, patch_radius=1, num_threads=2, suppress_warning=True)
+    assert_raises(ValueError, mppca, arr, patch_radius=1, num_threads=0)
+    after = [lib.num_threads for lib in blas]
+    assert_equal(after, before)
 
 
 def test_mppca_background_sigma_finite():

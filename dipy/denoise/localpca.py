@@ -9,6 +9,7 @@ from scipy.ndimage import maximum_filter
 from dipy.denoise._localpca import local_pca_denoise, pca_classifier
 from dipy.denoise.pca_noise_estimate import pca_noise_estimate
 from dipy.utils.deprecator import warning_for_keywords
+from dipy.utils.parallel import threadpool_controller
 
 
 def dimensionality_problem_message(arr, num_samples, spr):
@@ -433,15 +434,18 @@ def genpca(
     )
 
     if not is_svd and not np.issubdtype(calc_dtype, np.complexfloating):
-        theta, thetax, var_acc = local_pca_denoise(
-            np.ascontiguousarray(arr, dtype=calc_dtype),
-            centers,
-            patch_radius_arr,
-            tau_factor,
-            sigma2=None if sigma is None else var,
-            return_var=return_sigma is True and sigma is None,
-            num_threads=num_threads,
-        )
+        # Each OpenMP worker calls BLAS; a multithreaded BLAS (OpenBLAS) would
+        # spawn its own threads inside every worker and oversubscribe the CPU.
+        with threadpool_controller().limit(limits=1, user_api="blas"):
+            theta, thetax, var_acc = local_pca_denoise(
+                np.ascontiguousarray(arr, dtype=calc_dtype),
+                centers,
+                patch_radius_arr,
+                tau_factor,
+                sigma2=None if sigma is None else var,
+                return_var=return_sigma is True and sigma is None,
+                num_threads=num_threads,
+            )
         if var_acc is not None:
             var, thetavar = var_acc, theta
         theta = theta[..., None]
