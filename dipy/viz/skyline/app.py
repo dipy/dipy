@@ -4,13 +4,16 @@ Expose the ``Skyline`` class and the ``skyline``/``skyline_from_files``
 functions used to construct and launch the FURY-based multi-modal viewer.
 """
 
+from functools import partial
 import os
 import time
 
 import numpy as np
 
+from dipy.desktop.constants import MAX_FILES
 from dipy.desktop.dialogs import window_title
 from dipy.desktop.ipc import WindowServer
+from dipy.desktop.links import checked_file
 from dipy.io.utils import split_filename_extension
 from dipy.utils.logging import logger
 from dipy.utils.optpkg import optional_package
@@ -18,7 +21,12 @@ from dipy.viz import actor as viz_actor
 from dipy.viz.skyline.UI.manager import UIWindow
 from dipy.viz.skyline.UI.theme import LOGO_SMALL
 from dipy.viz.skyline.compute import process_async_callbacks, run_async
-from dipy.viz.skyline.io import _valid_shm_coeffs, _validate_sh_basis, load_files
+from dipy.viz.skyline.io import (
+    _valid_shm_coeffs,
+    _validate_sh_basis,
+    file_types,
+    load_files,
+)
 
 fury_trip_msg = (
     "Skyline requires Fury version 2.1.0 or higher."
@@ -42,6 +50,7 @@ if has_fury_v2:
         create_window,
         focus_window,
         is_window_focused,
+        set_drop_callback,
         slice_slider_bounds,
         slice_slider_values_from_state,
         slice_state_from_slider_values,
@@ -326,6 +335,7 @@ class Skyline:
         self._sh_basis = sh_basis
         self._window_server = None
         self._pending_open_paths = []
+        self._awaiting_file_types = False
         self._shown_files = []
         previous_fury_offscreen = os.environ.get("FURY_OFFSCREEN")
         try:
@@ -411,6 +421,7 @@ class Skyline:
                 )
                 self.window._imgui.set_gui(self.draw_ui)
                 if self._visualizer_type == "standalone":
+                    set_drop_callback(self.window, self.handle_drop)
                     loop.call_later(_WINDOW_POLL_SECONDS, self._poll_window_server)
             else:
                 self.UI_window = None
@@ -592,15 +603,95 @@ class Skyline:
             self.window.window.set_title(window_title(names))
         loop.call_later(_WINDOW_POLL_SECONDS, self._poll_window_server)
 
-    def _open_pending_files(self):
-        """Load the files received from other launches once loading is idle.
+    def handle_drop(self, paths):
+        """Queue the files dropped on the window for loading.
 
-        A batch in progress owns the loading counters, so the received files
-        wait until it finishes.
+        Files that Skyline cannot open are skipped, logged and, when the UI
+        exists, announced in the sidebar. The others load once loading is
+        idle, like the files received from other launches.
+
+        Parameters
+        ----------
+        paths : list of str
+            Paths of the dropped files and folders. Only the first
+            ``MAX_FILES`` are considered.
         """
-        if self._pending_open_paths and self._loading_total == 0:
-            paths, self._pending_open_paths = self._pending_open_paths, []
+        errors = []
+        if len(paths) > MAX_FILES:
+            errors.append(
+                f"Skyline opens at most {MAX_FILES} files at a time; "
+                f"{len(paths) - MAX_FILES} ignored."
+            )
+            paths = paths[:MAX_FILES]
+        for text in paths:
+            try:
+                path = str(checked_file(text))
+            except ValueError as err:
+                errors.append(str(err))
+                continue
+            if path not in self._pending_open_paths:
+                self._pending_open_paths.append(path)
+        for error in errors:
+            logger.warning(error)
+        if errors and self.UI_window is not None:
+            notice = errors[0]
+            if len(errors) > 1:
+                notice += f" (+{len(errors) - 1} more)"
+            self.UI_window.show_notice(notice)
+
+    def _open_pending_files(self):
+        """Load the files received from other launches or dropped here.
+
+        A batch in progress owns the loading counters, so the files wait until
+        it finishes, and so do they while a type choice is open. When the
+        sidebar exists, files whose extension several types share are not
+        loaded until it asks which type each one is.
+        """
+        if (
+            not self._pending_open_paths
+            or self._loading_total
+            or self._awaiting_file_types
+        ):
+            return
+        paths, self._pending_open_paths = self._pending_open_paths, []
+        options = {path: file_types(path) for path in paths}
+        shared = {path: kinds for path, kinds in options.items() if kinds}
+        if shared and self.UI_window is not None:
+            self._awaiting_file_types = True
+            self.UI_window.ask_file_types(
+                shared,
+                partial(
+                    self._open_typed_files,
+                    filenames=[path for path in paths if path not in shared],
+                ),
+            )
+        else:
             self._append_visualization(filenames=paths)
+
+    def _open_typed_files(self, kinds, sh_basis, *, filenames):
+        """Load files once their types are chosen.
+
+        Parameters
+        ----------
+        kinds : dict or None
+            Chosen ``dipy.viz.skyline.io.FILE_TYPE_LABELS`` key of each file
+            whose type was asked, or None when the choice was cancelled and
+            those files are dropped.
+        sh_basis : str
+            SH basis the files chosen as ODFs are read with.
+        filenames : list of str
+            Files loaded as detected from their extension.
+        """
+        self._awaiting_file_types = False
+        batch = {
+            "filenames": list(filenames),
+            "rois": [],
+            "peaks": [],
+            "shm_coeffs": [],
+        }
+        for path, kind in (kinds or {}).items():
+            batch[kind].append(path)
+        self._append_visualization(**batch, sh_basis=sh_basis)
 
     def draw_ui(self):
         """Draw the ImGui overlay for a single frame.
@@ -618,6 +709,7 @@ class Skyline:
                 len(self.visualizations) == 0
                 and self._loading_total == 0
                 and not self._pending_open_paths
+                and not self._awaiting_file_types
             )
             self.UI_window.render()
         finally:

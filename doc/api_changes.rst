@@ -125,6 +125,10 @@ DIPY 1.13.0 changes
   mutates ``a`` in place and returns ``self`` instead of returning a new
   ``StatefulTractogram`` object.
 
+- ``dipy.io.utils.split_filename_extension`` now treats ``.GZ`` in any letter case
+  as a compression suffix. ``"SCAN.NII.GZ"`` returns ``("SCAN", ".NII.GZ")``
+  instead of ``("SCAN.NII", ".GZ")``. The case of the returned extension is kept.
+
 **Workflows / CLI**
 
 - Color FA outputs from ``dipy_fit_dti``, ``dipy_fit_dki``, and ``dipy_fit_fwdti``

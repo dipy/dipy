@@ -428,6 +428,37 @@ def test_update_loader_toggles_the_overlay_and_message(ui):
     assert window._loading_message == "Loading Files..."
 
 
+def _drawn_vertices(ui, window):
+    ui.frame(window.render)
+    ui.frame(window.render)
+    return imgui.get_draw_data().total_vtx_count
+
+
+def test_show_notice_draws_until_it_expires(ui):
+    window = _window()
+    empty = _drawn_vertices(ui, window)
+
+    window.show_notice("Skyline cannot open 'a.txt': unsupported file type")
+    shown = _drawn_vertices(ui, window)
+    window.show_notice("Skyline cannot open 'a.txt'", duration=0)
+    expired = _drawn_vertices(ui, window)
+
+    assert shown > empty
+    assert expired == empty
+
+
+def test_dropping_an_unsupported_file_shows_a_notice(ui, import_viewer, tmp_path):
+    window = _window()
+    import_viewer.UI_window = window
+    empty = _drawn_vertices(ui, window)
+    bad = tmp_path / "notes.txt"
+    bad.write_text("x")
+
+    import_viewer.handle_drop([str(bad)])
+
+    assert _drawn_vertices(ui, window) > empty
+
+
 def test_render_draws_an_empty_sidebar(ui):
     window = _window()
 
@@ -772,3 +803,82 @@ def test_global_slices_remain_interactive_with_collapsed_groups(
         np.testing.assert_array_equal(chunk.cross_section, np.round(before[2]))
     assert window.section_open_states == expansion
     assert window._group_open == groups
+
+
+def test_dropped_nifti_waits_for_a_type_while_the_sidebar_asks(
+    ui, import_viewer, tmp_path
+):
+    window = _window()
+    import_viewer.UI_window = window
+    empty = _drawn_vertices(ui, window)
+    first = tmp_path / "first.nii.gz"
+    second = tmp_path / "second.nii.gz"
+    save_nifti(str(first), np.ones(SHAPE, dtype=np.float32), AFFINE)
+    save_nifti(str(second), np.ones(SHAPE, dtype=np.float32), AFFINE)
+    import_viewer.handle_drop([str(first)])
+
+    import_viewer._open_pending_files()
+
+    assert import_viewer._pending_open_paths == []
+    assert import_viewer._loading_total == 0
+    assert _drawn_vertices(ui, window) > empty
+    import_viewer.handle_drop([str(second)])
+    import_viewer._open_pending_files()
+    assert import_viewer._pending_open_paths == [str(second)]
+    assert import_viewer._loading_total == 0
+
+
+def test_dropped_sh_coefficients_are_preselected_as_odfs(ui, import_viewer, tmp_path):
+    window = _window()
+    import_viewer.UI_window = window
+    odfs = tmp_path / "odf.nii.gz"
+    image = tmp_path / "vol.nii.gz"
+    save_nifti(str(odfs), np.zeros((2, 2, 2, 15), dtype=np.float32), AFFINE)
+    save_nifti(str(image), np.zeros(SHAPE, dtype=np.float32), AFFINE)
+
+    import_viewer.handle_drop([str(odfs), str(image)])
+    import_viewer._open_pending_files()
+
+    assert window._type_choice["selected"] == {
+        str(odfs): "shm_coeffs",
+        str(image): "filenames",
+    }
+
+
+def test_type_choice_states_the_assumed_basis_only_when_odfs_are_chosen(
+    ui, import_viewer, tmp_path
+):
+    odfs = tmp_path / "odf.nii.gz"
+    image = tmp_path / "vol.nii.gz"
+    save_nifti(str(odfs), np.zeros((2, 2, 2, 15), dtype=np.float32), AFFINE)
+    save_nifti(str(image), np.zeros(SHAPE, dtype=np.float32), AFFINE)
+    drawn = {}
+    for path in (odfs, image):
+        window = _window(sh_basis="tournier19")
+        import_viewer.UI_window = window
+        import_viewer.handle_drop([str(path)])
+        import_viewer._open_pending_files()
+        drawn[path.name] = _drawn_vertices(ui, window)
+        import_viewer._awaiting_file_types = False
+
+    assert drawn["odf.nii.gz"] > drawn["vol.nii.gz"]
+
+
+def test_type_choice_dialog_fits_the_odf_note_without_scrolling(
+    ui, import_viewer, tmp_path
+):
+    window = _window()
+    import_viewer.UI_window = window
+    image = tmp_path / "vol.nii.gz"
+    save_nifti(str(image), np.zeros(SHAPE, dtype=np.float32), AFFINE)
+    import_viewer.handle_drop([str(image)])
+    import_viewer._open_pending_files()
+    for _ in range(3):
+        ui.frame(window.render)
+
+    window._type_choice["selected"][str(image)] = "shm_coeffs"
+    for _ in range(3):
+        ui.frame(window.render)
+
+    popup = imgui.internal.find_window_by_name("Select File Types##file_types")
+    assert (popup.scroll_max.x, popup.scroll_max.y) == (0.0, 0.0)
