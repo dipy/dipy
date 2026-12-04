@@ -541,7 +541,7 @@ def norm(q_form):
     return np.sqrt(np.sum(np.sum(np.abs(q_form**2), -1), -1))
 
 
-def mode(q_form):
+def mode(q_form=None, *, evals=None, axis=-1):  # pep3102: ignore
     r"""
     Mode (MO) of a diffusion tensor.
 
@@ -552,14 +552,24 @@ def mode(q_form):
 
     Parameters
     ----------
-    q_form : ndarray
+    q_form : ndarray, optional
         The quadratic form of a tensor, or an array with quadratic forms of
         tensors. Should be of shape (x, y, z, 3, 3) or (n, 3, 3) or (3, 3).
+    evals : ndarray, optional
+        Eigenvalues of a diffusion tensor, e.g. ``tenfit.evals``. Faster than
+        `q_form`, as no eigendecomposition is needed.
+    axis : int, optional
+        Axis of `evals` which contains 3 eigenvalues. Not used with `q_form`.
 
     Returns
     -------
     mode : array
         Calculated tensor mode in each spatial coordinate.
+
+    Raises
+    ------
+    ValueError
+        If neither or both of `q_form` and `evals` are given.
 
     Notes
     -----
@@ -575,28 +585,31 @@ def mode(q_form):
         Mode = 3*\sqrt{6}*det(\widetilde{A}/norm(\widetilde{A}))
 
     Where $\widetilde{A}$ is the deviatoric part of the tensor quadratic form.
+    Its eigenvalues are $\mu_i = \lambda_i - MD$ and its norm is NA (see
+    :func:`norm_anisotropy`), so the determinant is computed as
+    $\prod_i (\mu_i / NA)$. Dividing by NA before the product avoids underflow
+    for small, nearly equal eigenvalues. A tensor with non-finite entries
+    gives NaN.
 
     References
     ----------
     .. footbibliography::
 
     """
-    A_squiggle = deviatoric(q_form)
-    A_s_norm = norm(A_squiggle)
+    if (q_form is None) == (evals is None):
+        raise ValueError("Pass exactly one of q_form or evals")
+    if q_form is not None:
+        q_form = np.asarray(q_form)
+        finite = np.isfinite(q_form).all(axis=(-2, -1))
+        evals = np.full(
+            q_form.shape[:-1], np.nan, dtype=np.result_type(q_form, np.float32)
+        )
+        evals[finite] = np.linalg.eigvalsh(q_form[finite])
+        axis = -1
+    dev, na = _deviatoric_evals(evals, axis=axis)
+    return 3 * np.sqrt(6) * (dev / np.where(na == 0, 1, na)).prod(axis=0)
 
-    mode = np.zeros_like(A_s_norm)
-    nonzero = A_s_norm != 0
-    A_squiggle_nonzero = A_squiggle[nonzero]
-    # Add two dims for the (3,3), so that it can broadcast on A_squiggle
-    A_s_norm_nonzero = A_s_norm[nonzero].reshape(-1, 1, 1)
 
-    mode_nonzero = 3 * np.sqrt(6) * determinant(A_squiggle_nonzero / A_s_norm_nonzero)
-    mode[nonzero] = mode_nonzero
-
-    return mode
-
-
-@warning_for_keywords()
 def norm_anisotropy(evals, *, axis=-1):
     r"""
     Norm of anisotropy (NA) of a diffusion tensor.
@@ -606,11 +619,11 @@ def norm_anisotropy(evals, *, axis=-1):
 
     Parameters
     ----------
-    evals : array-like
+    evals : ndarray
         Eigenvalues of a diffusion tensor, e.g. ``tenfit.evals``. Unlike
-        :func:`mode`, :func:`deviatoric` and :func:`isotropic`, this function
-        does not take the quadratic form: a (..., 3, 3) tensor is not
-        rejected, but each row is read as a set of eigenvalues.
+        :func:`deviatoric` and :func:`isotropic`, this function does not take
+        the quadratic form: a (..., 3, 3) tensor is not rejected, but each row
+        is read as a set of eigenvalues.
     axis : int, optional
         Axis of `evals` which contains 3 eigenvalues.
 
@@ -667,31 +680,6 @@ def _deviatoric_evals(evals, *, axis=-1):
     evals = _roll_evals(evals, axis=axis)
     dev = evals - evals.mean(axis=0)
     return dev, np.sqrt((dev * dev).sum(axis=0))
-
-
-def _mode_from_evals(evals):
-    """Tensor mode computed from eigenvalues, without building 3x3 tensors.
-
-    The eigenvalues of the deviatoric tensor are ``mu = evals - MD``, so its
-    determinant is ``prod(mu)`` and its Frobenius norm is NA. Mode is then
-    ``3 * sqrt(6) * prod(mu / NA)``, equal to :func:`mode` applied to the
-    quadratic form. Normalizing before the product, as :func:`mode` does,
-    avoids underflow for small, nearly equal eigenvalues. Returns 0 where NA
-    is exactly zero, like :func:`mode`.
-
-    Parameters
-    ----------
-    evals : ndarray
-        Eigenvalues of a diffusion tensor, shape (..., 3).
-
-    Returns
-    -------
-    mode : ndarray
-        Tensor mode, shape (...).
-    """
-    dev, na = _deviatoric_evals(evals)
-    # Where NA == 0, dev is 0 too, so dividing by 1 gives mode 0
-    return 3 * np.sqrt(6) * (dev / np.where(na == 0, 1, na)).prod(axis=0)
 
 
 @warning_for_keywords()
@@ -1140,7 +1128,7 @@ class TensorFit:
         """
         Tensor mode calculated from cached eigenvalues.
         """
-        return _mode_from_evals(self.evals)
+        return mode(evals=self.evals)
 
     @auto_attr
     def na(self):
