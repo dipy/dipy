@@ -204,6 +204,26 @@ def test_mode_evals(rng=None):
     npt.assert_raises(ValueError, mode, q_form, evals=evals)
 
 
+@set_random_number_generator()
+def test_mode_isotropic(rng=None):
+    for dtype in (np.float32, np.float64):
+        for scale in (7e-4, 3e-3, 0.1, 1.0, 1e3):
+            iso = np.full(3, scale, dtype=dtype)
+            assert mode(evals=iso) == 0
+            assert mode(np.diag(iso)) == 0
+
+        evecs = np.linalg.qr(rng.standard_normal((100, 3, 3)))[0]
+        lam = rng.uniform(1e-4, 1e-2, 100)
+        q_form = (lam[:, None, None] * evecs @ evecs.transpose(0, 2, 1)).astype(dtype)
+        assert np.all(mode(q_form) == 0)
+
+    evals = rng.random((1000, 3))
+    evals[:, 1] = evals[:, 0]
+    result = mode(evals=evals)
+    assert np.all(np.abs(result) <= 1)
+    npt.assert_array_almost_equal(np.abs(result), 1)
+
+
 def test_tensor_model():
     fdata, fbval, fbvec = get_fnames(name="small_25")
     data1 = load_nifti_data(fdata)
