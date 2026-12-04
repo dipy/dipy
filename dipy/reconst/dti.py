@@ -123,7 +123,7 @@ def _roll_evals(evals, *, axis=-1):
         have length 3.
 
     axis : int, optional
-        The axis of the array which contains the 3 eigenvals. Default: -1
+        The axis of the array which contains the 3 eigenvals.
 
     Returns
     -------
@@ -132,13 +132,11 @@ def _roll_evals(evals, *, axis=-1):
         the first axis.
 
     """
-    # asanyarray converts lists but keeps subclasses such as masked arrays
     evals = np.asanyarray(evals)
     if evals.ndim == 0:
         raise ValueError("evals must have at least one dimension")
 
-    # rollaxis raises AxisError (a ValueError) for an out-of-range axis
-    evals = np.rollaxis(evals, axis)
+    evals = np.moveaxis(evals, axis, 0)
     if evals.shape[0] != 3:
         msg = f"Expecting 3 eigenvalues, got {evals.shape[0]}"
         raise ValueError(msg)
@@ -242,8 +240,7 @@ def geodesic_anisotropy(evals, *, axis=-1):
     log1 = np.zeros(ev1.shape)
     log2 = np.zeros(ev1.shape)
     log3 = np.zeros(ev1.shape)
-    # A boolean mask, unlike np.nonzero, also works for a single (0-d) voxel
-    idx = ev1 != 0
+    idx = np.ma.filled(ev1 != 0, False)
 
     # this is the definition in :footcite:p:`Batchelor2005`
     detD = np.power(ev1 * ev2 * ev3, 1 / 3.0)
