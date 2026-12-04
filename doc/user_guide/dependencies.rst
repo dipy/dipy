@@ -42,7 +42,6 @@ The following packages are required only for specific DIPY modules:
 
 * cvxpy_ - convex optimization (required for some reconstruction models)
 * scikit-learn_ - machine learning utilities
-* statsmodels_ - statistical analysis
 * pandas_ - data manipulation and analysis
 * pytorch_ - deep learning models
 * tensorflow_ - deep learning models (deprecated since DIPY 1.10, removed in

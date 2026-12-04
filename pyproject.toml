@@ -165,7 +165,7 @@ benchmark = [
 
 [project.optional-dependencies]
 viz = ["fury>=2.1.0", "imgui_bundle>=1.93.0", "wgpu>=0.33.0", "matplotlib"]
-ml = ["scikit_learn", "pandas", "statsmodels>=0.14.0", "tables", "torch", "wgpu>=0.31.0"]
+ml = ["scikit_learn", "pandas", "tables", "torch", "wgpu>=0.31.0"]
 cu13 = [
     "nvidia-cuda-runtime",
     "cuda-python<14",

@@ -1131,14 +1131,12 @@ def slr_with_qbx(
         logger.info(f"Static streamlines size {len(static)}")
         logger.info(f"Moving streamlines size {len(moving)}")
 
-    def check_range(streamline, *, gt=greater_than, lt=less_than):
-        if (length(streamline) > gt) & (length(streamline) < lt):
-            return True
-        else:
-            return False
+    def in_range(streamlines):
+        lengths = length(streamlines) if len(streamlines) else np.zeros(0)
+        return (lengths > greater_than) & (lengths < less_than)
 
-    streamlines1 = Streamlines(static[np.array([check_range(s) for s in static])])
-    streamlines2 = Streamlines(moving[np.array([check_range(s) for s in moving])])
+    streamlines1 = Streamlines(static[in_range(static)])
+    streamlines2 = Streamlines(moving[in_range(moving)])
 
     if len(streamlines1) == 0:
         msg = (

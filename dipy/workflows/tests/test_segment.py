@@ -169,6 +169,34 @@ def test_recobundles_flow(tmp_path):
     npt.assert_equal(bmd_value < 1, True)
 
 
+def test_labels_bundles_flow_shared_tractogram(tmp_path):
+    data_path = get_fnames(name="fornix")
+    sft = load_tractogram(data_path, "same", bbox_valid_check=False)
+    tractogram_path = tmp_path / "whole.trk"
+    save_tractogram(sft, tractogram_path, bbox_valid_check=False)
+
+    labels = {"A_labels.npy": np.arange(0, 40), "B_labels.npy": np.array([], int)}
+    for fname, idx in labels.items():
+        np.save(tmp_path / fname, idx)
+
+    out_dir = tmp_path / "out"
+    LabelsBundlesFlow(force=True, mix_names=True).run(
+        tractogram_path, tmp_path / "*_labels.npy", out_dir=out_dir
+    )
+
+    for fname, idx in labels.items():
+        out = out_dir / f"whole_{Path(fname).stem}__recognized_orig.trx"
+        bundle = load_tractogram(out, "same", bbox_valid_check=False)
+        npt.assert_array_equal(bundle.affine, sft.affine)
+        npt.assert_equal(len(bundle), len(idx))
+        if len(idx):
+            npt.assert_allclose(
+                bundle.streamlines.get_data(),
+                sft.streamlines[idx].get_data(),
+                atol=1e-5,
+            )
+
+
 @set_random_number_generator()
 def test_classify_tissue_flow_hmrf(tmp_path, rng=None):
     # Small structured volume (30x30x5 = 4500 voxels, ~70x smaller than

@@ -32,7 +32,6 @@ wgpu>=0.33.0
 matplotlib
 scikit_learn
 pandas
-statsmodels>=0.14.0
 tables
 torch
 wgpu>=0.31.0

@@ -586,9 +586,11 @@ def save_buan_profiles_hdf5(fname, dt, *, key=None):
     if key is None:
         key, _ = split_filename_extension(fname)
 
-    store = pd.HDFStore(filename_hdf5, complevel=9)
-    store.append(key, df, data_columns=True, complevel=9)
-    store.close()
+    # Building PyTables indexes on every column and zlib level 9 dominated the
+    # BUAN runtime; queries on data columns still work without the indexes and
+    # zlib level 1 gives a similar file size for these integer-heavy tables.
+    with pd.HDFStore(filename_hdf5, complevel=1, complib="zlib") as store:
+        store.append(key, df, data_columns=True, index=False)
 
 
 @warning_for_keywords()
