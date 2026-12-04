@@ -1,4 +1,5 @@
 cython_sources = [
+  '_localpca',
   'denspeed',
   'enhancement_kernel',
   'pca_noise_estimate',
