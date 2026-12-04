@@ -135,3 +135,11 @@ def test_read_bvals_bvecs(tmp_path):
         assert_true(len(w) == 1)
         assert_true(issubclass(w[0].category, UserWarning))
         assert_true("Detected only 1 direction on" in str(w[0].message))
+
+    with warnings.catch_warnings(record=True) as w:
+        bval_none, bvecs_single = read_bvals_bvecs(None, tmp_path / bv_single_volume)
+        assert bval_none is None
+        npt.assert_array_equal(bvecs_single, np.zeros((1, 3)))
+        assert_true(len(w) == 1)
+        assert_true(issubclass(w[0].category, UserWarning))
+        assert_true("Detected only 1 direction on" in str(w[0].message))

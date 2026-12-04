@@ -72,7 +72,8 @@ def read_bvals_bvecs(fbvals, fbvecs):
         raise OSError("bvec file should have three rows")
     if bvecs.ndim != 2:
         bvecs = bvecs[None, ...]
-        bvals = bvals[None, ...]
+        if bvals is not None:
+            bvals = bvals[None, ...]
         msg = "Detected only 1 direction on your bvec file. For diffusion "
         msg += "dataset, it is recommended to have at least 3 directions."
         msg += "You may have problems during the reconstruction step."
