@@ -62,9 +62,11 @@ from dipy.io.bids import (
     write_dataset_description,
 )
 from dipy.io.image import load_nifti, load_nifti_data
+from dipy.io.utils import split_filename_extension
 from dipy.utils.logging import file_handler, logger
 from dipy.utils.optpkg import optional_package
 from dipy.workflows import interactive, report, templates
+from dipy.workflows.align import ResliceFlow
 from dipy.workflows.cli import cli_flows
 from dipy.workflows.multi_io import _resolve_path_or_pattern, connect_output_paths
 from dipy.workflows.qc import qc_result, run_stage_qc
@@ -1826,6 +1828,69 @@ def _downstream_stages(*, stage_name, dependencies):
     return found
 
 
+def _upstream_stages(*, stage_name, dependencies):
+    """Stages a stage depends on, directly or through other stages.
+
+    Parameters
+    ----------
+    stage_name : str
+        Name of the stage.
+    dependencies : dict
+        Mapping of stage name to the set of stages it depends on.
+
+    Returns
+    -------
+    set of str
+        Names of the stages it depends on.
+    """
+    found = set()
+    queue = deque([stage_name])
+    while queue:
+        for name in dependencies.get(queue.popleft(), ()):
+            if name not in found:
+                found.add(name)
+                queue.append(name)
+    return found
+
+
+def _reslice_user_mask(*, mask_file, reslice_stage, io_config):
+    """Reslice a user-provided mask to the voxel size of a reslice stage.
+
+    The mask is resampled with nearest-neighbour interpolation and the
+    ``new_vox_size`` the stage runs with, so that starting from the same
+    native grid it lands on the grid of the resliced data.
+
+    Parameters
+    ----------
+    mask_file : str
+        Path to the mask, on the native grid of the data.
+    reslice_stage : dict
+        Configuration of the ``dipy_reslice`` stage.
+    io_config : dict
+        IO configuration.
+
+    Returns
+    -------
+    str
+        Path to the resliced mask, written to the output directory as
+        ``<mask name>_<stage name>``, or ``mask_file`` itself when its voxel
+        size already matches.
+    """
+    params = _stage_run_params(
+        resolved_config=resolve_stage_parameters(reslice_stage, {}, io_config)
+    )
+    name, ext = split_filename_extension(mask_file)
+    flow = ResliceFlow(force=True)
+    flow.run(
+        mask_file,
+        new_vox_size=params.get("new_vox_size"),
+        order=0,
+        out_dir=io_config.get("out_dir", "."),
+        out_resliced=f"{name}_{reslice_stage['name']}{ext}",
+    )
+    return str(flow.last_generated_outputs["out_resliced"])
+
+
 def _stage_params_fingerprint(
     *, stage_config, resolved_outputs, io_config, known_stages
 ):
@@ -2168,7 +2233,12 @@ def execute_semantic_pipeline(
     # =====================================================================
 
     user_mask_stages = set()
-    if io_config.get("mask"):
+    user_mask = io_config.get("mask")
+    if user_mask:
+        reslice_stages = {
+            s["name"] for s in pipeline_stages if s.get("cli") == "dipy_reslice"
+        }
+        resliced_masks = {}
         for stage in pipeline_stages:
             cli_name = stage.get("cli", "")
             if not cli_name:
@@ -2179,11 +2249,23 @@ def execute_semantic_pipeline(
                 continue
             if "out_mask" in stage_outputs:
                 sname = stage["name"]
-                resolved_outputs.setdefault(sname, {})["out_mask"] = io_config["mask"]
+                mask = user_mask
+                upstream = reslice_stages & _upstream_stages(
+                    stage_name=sname, dependencies=dependencies
+                )
+                if upstream:  # the stage sees resliced data: reslice the mask alike
+                    reslice_name = max(upstream, key=full_execution_order.index)
+                    if reslice_name not in resliced_masks:
+                        resliced_masks[reslice_name] = _reslice_user_mask(
+                            mask_file=user_mask,
+                            reslice_stage=stage_map[reslice_name],
+                            io_config=io_config,
+                        )
+                    mask = resliced_masks[reslice_name]
+                resolved_outputs.setdefault(sname, {})["out_mask"] = mask
                 user_mask_stages.add(sname)
                 logger.info(
-                    f"Skipping stage '{sname}' — using user-provided mask: "
-                    f"{io_config['mask']}"
+                    f"Skipping stage '{sname}' — using user-provided mask: {mask}"
                 )
 
     executed = set()
