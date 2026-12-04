@@ -15,16 +15,16 @@ import numpy as np
 cimport numpy as cnp
 from scipy.linalg.cython_blas cimport dgemm, dsyrk, sgemm, ssyrk
 from scipy.linalg.cython_lapack cimport (
+    dlarfg,
     dorm2r,
     dstein,
     dsterf,
     dsyevd,
-    dsytrd,
+    slarfg,
     sorm2r,
     sstein,
     ssterf,
     ssyevd,
-    ssytrd,
 )
 
 from dipy.utils.omp import determine_num_threads
@@ -84,16 +84,61 @@ cdef inline void _gemm(char transa, char transb, int m, int n, int k,
               c, &ldc)
 
 
-cdef inline int _sytrd(int m, floating *a, floating *d, floating *e,
-                       floating *tau, floating *work,
-                       int lwork) noexcept nogil:
-    cdef char uplo = b"L"
-    cdef int info = 0
-    if floating is float:
-        ssytrd(&uplo, &m, a, &m, d, e, tau, work, &lwork, &info)
-    else:
-        dsytrd(&uplo, &m, a, &m, d, e, tau, work, &lwork, &info)
-    return info
+cdef inline void _tridiag(int m, floating *a, floating *d, floating *e,
+                          floating *tau) noexcept nogil:
+    """Reduce the lower triangle of ``a`` to tridiagonal form.
+
+    Same algorithm, outputs and reflector storage as LAPACK ``sytd2`` with
+    ``uplo="L"``, so ``sterf``, ``stein`` and ``orm2r`` apply unchanged. The
+    symmetric matrix-vector product and rank-2 update are done in place
+    instead of with ``symv`` / ``syr2``: OpenBLAS takes a process-wide lock
+    in ``symv`` to get a scratch buffer, which serialises the OpenMP workers.
+    ``tau`` doubles as scratch for ``w``, as in LAPACK.
+    """
+    cdef int i, r, c, nl
+    cdef int one = 1
+    cdef floating taui, alpha, vc, wc, t
+    cdef floating *v
+    cdef floating *b
+    cdef floating *w
+    for i in range(m - 1):
+        nl = m - 1 - i
+        v = a + (i + 1) + i * m
+        if floating is float:
+            slarfg(&nl, v, v + 1 if nl > 1 else v, &one, &taui)
+        else:
+            dlarfg(&nl, v, v + 1 if nl > 1 else v, &one, &taui)
+        e[i] = v[0]
+        if taui != 0:
+            v[0] = 1
+            b = a + (i + 1) + (i + 1) * m
+            w = tau + i
+            for r in range(nl):
+                w[r] = 0
+            for c in range(nl):
+                vc = v[c]
+                t = 0
+                w[c] += b[c + c * m] * vc
+                for r in range(c + 1, nl):
+                    w[r] += b[r + c * m] * vc
+                    t += b[r + c * m] * v[r]
+                w[c] += t
+            t = 0
+            for r in range(nl):
+                w[r] *= taui
+                t += w[r] * v[r]
+            alpha = -0.5 * taui * t
+            for r in range(nl):
+                w[r] += alpha * v[r]
+            for c in range(nl):
+                vc = v[c]
+                wc = w[c]
+                for r in range(c, nl):
+                    b[r + c * m] -= v[r] * wc + w[r] * vc
+            v[0] = e[i]
+        d[i] = a[i + i * m]
+        tau[i] = taui
+    d[m - 1] = a[(m - 1) + (m - 1) * m]
 
 
 cdef inline int _sterf(int m, floating *d, floating *e) noexcept nogil:
@@ -268,7 +313,7 @@ cdef void _denoise_voxel(floating *arr, Geometry *g, int i, int j, int k,
             xc[s + q * n] = xc[s + q * n] - mean[q]
 
     _syrk(g.gram, n, dim, m, xc, a)
-    _sytrd(m, a, d, e, tau, work, lwork)
+    _tridiag(m, a, d, e, tau)
     for q in range(m):
         ev[q] = d[q]
         e2[q] = e[q]
@@ -340,8 +385,8 @@ cdef void _run(floating[:, :, :, ::1] arr, cnp.uint8_t[:, :, ::1] mask,
                floating *var_acc):
     cdef int n = g.n
     cdef int m = g.m
-    # Large enough for sytrd/ormtr (64 * m), stein (5 * m) and syevd.
-    cdef int lwork = max(64 * m, 1 + 6 * m + 2 * m * m)
+    # Large enough for syevd; orm2r (m) and stein (5 * m) need less.
+    cdef int lwork = 1 + 6 * m + 2 * m * m
     cdef Py_ssize_t wsize = (3 * n * g.dim + 2 * m * m + g.dim + 7 * m
                              + lwork)
     cdef Py_ssize_t iwsize = 12 * m
