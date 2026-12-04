@@ -15,12 +15,12 @@ import numpy as np
 cimport numpy as cnp
 from scipy.linalg.cython_blas cimport dgemm, dsyrk, sgemm, ssyrk
 from scipy.linalg.cython_lapack cimport (
-    dormtr,
+    dorm2r,
     dstein,
     dsterf,
     dsyevd,
     dsytrd,
-    sormtr,
+    sorm2r,
     sstein,
     ssterf,
     ssyevd,
@@ -139,16 +139,21 @@ cdef inline int _syevd(int m, floating *a, floating *w, floating *work,
 
 cdef inline int _ormtr(int m, int ncols, floating *a, floating *tau,
                        floating *c, floating *work, int lwork) noexcept nogil:
+    # Same as ``ormtr(side="L", uplo="L", trans="N")``, unblocked: the
+    # blocked path goes through level-3 BLAS, and each call takes the
+    # OpenBLAS global buffer lock, which serialises the OpenMP workers.
     cdef char side = b"L"
-    cdef char uplo = b"L"
     cdef char trans = b"N"
+    cdef int mq = m - 1
     cdef int info = 0
+    if mq < 1:
+        return 0
     if floating is float:
-        sormtr(&side, &uplo, &trans, &m, &ncols, a, &m, tau, c, &m, work,
-               &lwork, &info)
+        sorm2r(&side, &trans, &mq, &ncols, &mq, a + 1, &m, tau, c + 1, &m,
+               work, &info)
     else:
-        dormtr(&side, &uplo, &trans, &m, &ncols, a, &m, tau, c, &m, work,
-               &lwork, &info)
+        dorm2r(&side, &trans, &mq, &ncols, &mq, a + 1, &m, tau, c + 1, &m,
+               work, &info)
     return info
 
 
