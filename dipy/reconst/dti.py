@@ -541,7 +541,7 @@ def norm(q_form):
     return np.sqrt(np.sum(np.sum(np.abs(q_form**2), -1), -1))
 
 
-def mode(q_form):
+def mode(q_form=None, *, evals=None, axis=-1):  # pep3102: ignore
     r"""
     Mode (MO) of a diffusion tensor.
 
@@ -552,21 +552,33 @@ def mode(q_form):
 
     Parameters
     ----------
-    q_form : ndarray
+    q_form : ndarray, optional
         The quadratic form of a tensor, or an array with quadratic forms of
         tensors. Should be of shape (x, y, z, 3, 3) or (n, 3, 3) or (3, 3).
+        Each tensor must be symmetric: only its lower triangle is read.
+    evals : ndarray, optional
+        Eigenvalues of a diffusion tensor, e.g. ``tenfit.evals``. Faster than
+        `q_form`, as no eigendecomposition is needed.
+    axis : int, optional
+        Axis of `evals` which contains 3 eigenvalues. Not used with `q_form`.
 
     Returns
     -------
     mode : array
         Calculated tensor mode in each spatial coordinate.
 
+    Raises
+    ------
+    ValueError
+        If neither or both of `q_form` and `evals` are given.
+
     Notes
     -----
     Mode ranges between -1 (planar anisotropy) and +1 (linear anisotropy)
     with 0 representing orthotropy. Mode is undefined for isotropic tensors:
     0 is returned when the deviatoric part is exactly zero, but nearly
-    isotropic tensors can give unstable values anywhere in [-1, 1]. Mode is
+    isotropic tensors give unstable values, and rounding can push them out of
+    [-1, 1], up to $\pm\sqrt{2}$. Mode is
     calculated with the following equation (equation 9 in
     :footcite:p:`Ennis2006`):
 
@@ -575,28 +587,33 @@ def mode(q_form):
         Mode = 3*\sqrt{6}*det(\widetilde{A}/norm(\widetilde{A}))
 
     Where $\widetilde{A}$ is the deviatoric part of the tensor quadratic form.
+    Its eigenvalues are $\mu_i = \lambda_i - MD$ and its norm is NA (see
+    :func:`norm_anisotropy`), so the determinant is computed as
+    $\prod_i (\mu_i / NA)$. Dividing by NA before the product reduces underflow
+    for small eigenvalues, but NA itself underflows for eigenvalues near the
+    square root of the smallest normal float. A tensor with non-finite entries
+    gives NaN.
 
     References
     ----------
     .. footbibliography::
 
     """
-    A_squiggle = deviatoric(q_form)
-    A_s_norm = norm(A_squiggle)
+    if (q_form is None) == (evals is None):
+        raise ValueError("Pass exactly one of q_form or evals")
+    if q_form is not None:
+        q_form = np.asarray(q_form)
+        finite = np.isfinite(q_form).all(axis=(-2, -1))
+        evals = np.full(
+            q_form.shape[:-1], np.nan, dtype=np.result_type(q_form, np.float32)
+        )
+        evals[finite] = np.linalg.eigvalsh(q_form[finite])
+        axis = -1
+    dev, na = _deviatoric_evals(evals, axis=axis)
+    return 3 * np.sqrt(6) * (dev / np.where(na == 0, 1, na)).prod(axis=0)
 
-    mode = np.zeros_like(A_s_norm)
-    nonzero = A_s_norm != 0
-    A_squiggle_nonzero = A_squiggle[nonzero]
-    # Add two dims for the (3,3), so that it can broadcast on A_squiggle
-    A_s_norm_nonzero = A_s_norm[nonzero].reshape(-1, 1, 1)
 
-    mode_nonzero = 3 * np.sqrt(6) * determinant(A_squiggle_nonzero / A_s_norm_nonzero)
-    mode[nonzero] = mode_nonzero
-
-    return mode
-
-
-def norm_anisotropy(q_form):
+def norm_anisotropy(evals, *, axis=-1):
     r"""
     Norm of anisotropy (NA) of a diffusion tensor.
 
@@ -605,9 +622,13 @@ def norm_anisotropy(q_form):
 
     Parameters
     ----------
-    q_form : ndarray
-        The quadratic form of a tensor, or an array with quadratic forms of
-        tensors. Should be of shape (x, y, z, 3, 3) or (n, 3, 3) or (3, 3).
+    evals : ndarray
+        Eigenvalues of a diffusion tensor, e.g. ``tenfit.evals``. Unlike
+        :func:`deviatoric` and :func:`isotropic`, this function does not take
+        the quadratic form: a (..., 3, 3) tensor is not rejected, but each row
+        is read as a set of eigenvalues.
+    axis : int, optional
+        Axis of `evals` which contains 3 eigenvalues.
 
     Returns
     -------
@@ -627,18 +648,41 @@ def norm_anisotropy(q_form):
 
     .. math::
 
-        NA = \lVert \widetilde{D} \rVert
+        NA = \lVert \widetilde{A} \rVert
             = \sqrt{(\lambda_1-MD)^2 + (\lambda_2-MD)^2 + (\lambda_3-MD)^2}
 
-    Where :math:`\widetilde{D}` is the deviatoric part of the tensor quadratic form.
+    Where :math:`\widetilde{A}` is the deviatoric part of the tensor quadratic
+    form (see :func:`deviatoric`). NA is computed from the eigenvalues, using the
+    right-hand side, so the 3x3 tensor is never built.
 
     References
     ----------
     .. footbibliography::
     """
+    _, na = _deviatoric_evals(evals, axis=axis)
+    return na
 
-    A_squiggle = deviatoric(q_form)
-    return norm(A_squiggle)
+
+def _deviatoric_evals(evals, *, axis=-1):
+    """Eigenvalues of the deviatoric tensor and their norm (NA).
+
+    Parameters
+    ----------
+    evals : ndarray
+        Eigenvalues of a diffusion tensor.
+    axis : int, optional
+        Axis of `evals` which contains 3 eigenvalues.
+
+    Returns
+    -------
+    dev : ndarray
+        ``evals - MD``, with the 3 eigenvalues on the first axis.
+    na : ndarray
+        Norm of anisotropy, ``sqrt(sum(dev**2))``.
+    """
+    evals = _roll_evals(evals, axis=axis)
+    dev = evals - evals.mean(axis=0)
+    return dev, np.sqrt((dev * dev).sum(axis=0))
 
 
 @warning_for_keywords()
@@ -1085,16 +1129,16 @@ class TensorFit:
     @auto_attr
     def mode(self):
         """
-        Tensor mode calculated from the tensor quadratic form.
+        Tensor mode calculated from cached eigenvalues.
         """
-        return mode(self.quadratic_form)
+        return mode(evals=self.evals)
 
     @auto_attr
     def na(self):
         """
-        Norm of anisotropy (NA) calculated from the tensor quadratic form.
+        Norm of anisotropy (NA) calculated from cached eigenvalues.
         """
-        return norm_anisotropy(self.quadratic_form)
+        return norm_anisotropy(self.evals)
 
     @auto_attr
     def md(self):

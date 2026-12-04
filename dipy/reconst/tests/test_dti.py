@@ -101,28 +101,62 @@ def test_mode_with_isotropic():
 @set_random_number_generator()
 def test_norm_anisotropy(rng=None):
     # Isotropic tensors have no anisotropic component
-    npt.assert_almost_equal(norm_anisotropy(np.eye(3) * 2.5), 0)
+    npt.assert_almost_equal(norm_anisotropy(np.array([2.5, 2.5, 2.5])), 0)
 
-    # NA is the Frobenius norm of the deviatoric tensor, which equals the
-    # root sum of squared deviations of the eigenvalues from MD
+    # NA is the Frobenius norm of the deviatoric tensor. Cross-check the
+    # eigenvalue formula against the tensor definition on rotated tensors.
     evals = rng.random((4, 5, 6, 3))
-    # Random rotations, so the tensors are not axis aligned
     evecs = np.linalg.qr(rng.standard_normal(evals.shape[:-1] + (3, 3)))[0]
     q_form = dti.vec_val_vect(evecs, evals)
-    md = evals.mean(axis=-1, keepdims=True)
-    expected = np.sqrt(np.sum((evals - md) ** 2, axis=-1))
-    npt.assert_array_almost_equal(norm_anisotropy(q_form), expected)
+    expected = dti.norm(dti.deviatoric(q_form))
+    npt.assert_array_almost_equal(norm_anisotropy(evals), expected)
 
     # FA is NA normalized by the tensor norm: FA = sqrt(3/2) * NA / ||D||
     fa = fractional_anisotropy(evals)
     npt.assert_array_almost_equal(
-        fa, np.sqrt(3 / 2) * norm_anisotropy(q_form) / dti.norm(q_form)
+        fa, np.sqrt(3 / 2) * norm_anisotropy(evals) / dti.norm(q_form)
     )
 
-    # Supported shapes: (3, 3), (n, 3, 3) and (x, y, z, 3, 3)
-    npt.assert_equal(norm_anisotropy(q_form[0, 0, 0]).shape, ())
-    npt.assert_equal(norm_anisotropy(q_form[0, 0]).shape, (6,))
-    npt.assert_equal(norm_anisotropy(q_form).shape, (4, 5, 6))
+    # Supported shapes: (3,), (n, 3) and (x, y, z, 3)
+    npt.assert_equal(norm_anisotropy(evals[0, 0, 0]).shape, ())
+    npt.assert_equal(norm_anisotropy(evals[0, 0]).shape, (6,))
+    npt.assert_equal(norm_anisotropy(evals).shape, (4, 5, 6))
+
+
+@set_random_number_generator()
+def test_mode_evals(rng=None):
+    evals = rng.random((4, 5, 6, 3))
+    evecs = np.linalg.qr(rng.standard_normal(evals.shape[:-1] + (3, 3)))[0]
+    q_form = dti.vec_val_vect(evecs, evals)
+    dev = dti.deviatoric(q_form)
+    expected = 3 * np.sqrt(6) * dti.determinant(dev / dti.norm(dev)[..., None, None])
+    npt.assert_array_almost_equal(mode(evals=evals), expected)
+    npt.assert_array_almost_equal(mode(q_form), expected)
+    npt.assert_array_almost_equal(mode(q_form=q_form[0]), expected[0])
+
+    special = np.array(
+        [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [2.0, 1.0, 1.0], [1.0, 2.0, 2.0]]
+    )
+    npt.assert_array_almost_equal(mode(evals=special), [0, 0, 1, -1])
+    npt.assert_equal(mode(evals=evals[0, 0, 0]).shape, ())
+    npt.assert_equal(mode(q_form[0, 0, 0]).shape, ())
+
+    for dtype, scale in [(np.float32, 1e-20), (np.float64, 1e-110)]:
+        small = np.array([1.0, 2.0, 4.0], dtype=dtype) * dtype(scale)
+        npt.assert_almost_equal(
+            mode(evals=small),
+            mode(evals=np.array([1.0, 2.0, 4.0])),
+            decimal=5,
+        )
+
+    nan_q_form = q_form[0, 0].copy()
+    nan_q_form[2, 0, 1] = np.nan
+    result = mode(nan_q_form)
+    assert np.isnan(result[2])
+    npt.assert_array_almost_equal(np.delete(result, 2), np.delete(expected[0, 0], 2))
+
+    npt.assert_raises(ValueError, mode)
+    npt.assert_raises(ValueError, mode, q_form, evals=evals)
 
 
 def test_tensor_model():
