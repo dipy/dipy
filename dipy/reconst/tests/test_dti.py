@@ -169,29 +169,39 @@ def test_norm_anisotropy(rng=None):
 
 
 @set_random_number_generator()
-def test_mode_from_evals(rng=None):
-    # The eigenvalue formula matches mode() on the quadratic form
+def test_mode_evals(rng=None):
     evals = rng.random((4, 5, 6, 3))
     evecs = np.linalg.qr(rng.standard_normal(evals.shape[:-1] + (3, 3)))[0]
     q_form = dti.vec_val_vect(evecs, evals)
-    npt.assert_array_almost_equal(dti._mode_from_evals(evals), mode(q_form))
+    dev = dti.deviatoric(q_form)
+    expected = 3 * np.sqrt(6) * dti.determinant(dev / dti.norm(dev)[..., None, None])
+    npt.assert_array_almost_equal(mode(evals=evals), expected)
+    npt.assert_array_almost_equal(mode(q_form), expected)
+    npt.assert_array_almost_equal(mode(q_form=q_form[0]), expected[0])
 
-    # Isotropic -> 0, linear -> +1, planar -> -1 (as in test_mode_with_isotropic)
     special = np.array(
         [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [2.0, 1.0, 1.0], [1.0, 2.0, 2.0]]
     )
-    npt.assert_array_almost_equal(dti._mode_from_evals(special), [0, 0, 1, -1])
-    npt.assert_equal(dti._mode_from_evals(evals[0, 0, 0]).shape, ())
+    npt.assert_array_almost_equal(mode(evals=special), [0, 0, 1, -1])
+    npt.assert_equal(mode(evals=evals[0, 0, 0]).shape, ())
+    npt.assert_equal(mode(q_form[0, 0, 0]).shape, ())
 
-    # Mode is scale invariant. Small eigenvalues must not underflow to NaN,
-    # which happens if prod(evals - MD) and NA**3 are computed separately.
     for dtype, scale in [(np.float32, 1e-20), (np.float64, 1e-110)]:
         small = np.array([1.0, 2.0, 4.0], dtype=dtype) * dtype(scale)
         npt.assert_almost_equal(
-            dti._mode_from_evals(small),
-            dti._mode_from_evals(np.array([1.0, 2.0, 4.0])),
+            mode(evals=small),
+            mode(evals=np.array([1.0, 2.0, 4.0])),
             decimal=5,
         )
+
+    nan_q_form = q_form[0, 0].copy()
+    nan_q_form[2, 0, 1] = np.nan
+    result = mode(nan_q_form)
+    assert np.isnan(result[2])
+    npt.assert_array_almost_equal(np.delete(result, 2), np.delete(expected[0, 0], 2))
+
+    npt.assert_raises(ValueError, mode)
+    npt.assert_raises(ValueError, mode, q_form, evals=evals)
 
 
 def test_tensor_model():
