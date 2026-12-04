@@ -114,6 +114,9 @@ def _fit_denoising_model(train, vol_idx, model, alpha, *, copy_X=True):
         The fitted model instance if version is 3.
     cur_x : ndarray
         The patches corresponding to all volumes except the held out volume.
+        The fit may have overwritten this array (`copy_X=False`, or an
+        estimator that was itself created with `copy_X=False`), so do not
+        predict from it.
 
     """
     if isinstance(model, str):
@@ -659,9 +662,12 @@ def _patch2self_version1(
                 )
         else:
             for vol_idx in range(0, data_b0s.shape[3]):
-                b0_model, cur_x = _fit_denoising_model(
+                b0_model, _ = _fit_denoising_model(
                     train_b0, vol_idx, model, alpha=alpha
                 )
+                # Predict from a fresh split: an estimator created with
+                # copy_X=False centres the array it was fitted on in place.
+                cur_x, _ = _vol_split(train_b0, vol_idx)
                 denoised_b0s[..., vol_idx] = b0_model.predict(cur_x.T).reshape(
                     data_b0s.shape[0], data_b0s.shape[1], data_b0s.shape[2]
                 )
@@ -695,9 +701,9 @@ def _patch2self_version1(
                 logger.info(f"Denoised DWI Volume: {vol_idx}")
     else:
         for vol_idx in range(0, data_dwi.shape[3]):
-            dwi_model, cur_x = _fit_denoising_model(
-                train_dwi, vol_idx, model, alpha=alpha
-            )
+            dwi_model, _ = _fit_denoising_model(train_dwi, vol_idx, model, alpha=alpha)
+            # Predict from a fresh split, as for the b0 volumes above.
+            cur_x, _ = _vol_split(train_dwi, vol_idx)
             denoised_dwi[..., vol_idx] = dwi_model.predict(cur_x.T).reshape(
                 data_dwi.shape[0], data_dwi.shape[1], data_dwi.shape[2]
             )
