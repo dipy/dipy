@@ -240,7 +240,7 @@ def geodesic_anisotropy(evals, *, axis=-1):
     log1 = np.zeros(ev1.shape)
     log2 = np.zeros(ev1.shape)
     log3 = np.zeros(ev1.shape)
-    idx = np.ma.filled(ev1 != 0, False)
+    idx = np.asarray(np.ma.filled(ev1 != 0, False), dtype=bool)
 
     # this is the definition in :footcite:p:`Batchelor2005`
     detD = np.power(ev1 * ev2 * ev3, 1 / 3.0)

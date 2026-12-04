@@ -71,6 +71,7 @@ def test_roll_evals():
     npt.assert_array_almost_equal(
         geodesic_anisotropy(masked), [geodesic_anisotropy(evals[0]), 0]
     )
+    npt.assert_equal(geodesic_anisotropy(masked[1]), 0)
 
 
 @pytest.mark.parametrize(
