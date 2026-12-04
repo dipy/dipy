@@ -811,6 +811,34 @@ def find_opposite_pe_fmap(*, root, dwi_path, dwi_metadata, entities):
     return None, {}
 
 
+def phase_encoding_axis(*, direction):
+    """Voxel axis of a BIDS ``PhaseEncodingDirection``.
+
+    Parameters
+    ----------
+    direction : str
+        'i', 'j' or 'k', with or without a trailing '-'.
+
+    Returns
+    -------
+    int
+        0, 1 or 2. The polarity, which the trailing '-' gives, is dropped.
+
+    Raises
+    ------
+    ValueError
+        If ``direction`` is not a BIDS phase-encoding direction.
+    """
+    axes = {"i": 0, "j": 1, "k": 2}
+    code = str(direction).strip().rstrip("-+")
+    if code not in axes:
+        raise ValueError(
+            "The phase-encoding direction must be 'i', 'j' or 'k', optionally "
+            f"followed by '-', not {direction!r}"
+        )
+    return axes[code]
+
+
 def phase_encoding_info(*, run):
     """Collect the acquisition metadata a distortion correction would need.
 

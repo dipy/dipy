@@ -253,6 +253,157 @@ def test_optional_stages_to_skip():
     npt.assert_equal(error.value.stage, "t1_seg")
 
 
+def test_optional_stage_fallback():
+    stages = [
+        {"name": "motion", "cli": "x", "input_files": "${io.dwi}"},
+        {
+            "name": "distortion",
+            "cli": "x",
+            "input_files": "${motion.out_moved}",
+            "reverse": "${io.dwi_opp_phase}",
+            "optional": True,
+            "fallback": {"out_plus": "${motion.out_moved}"},
+        },
+        {"name": "bias", "cli": "x", "input_files": "${distortion.out_plus}"},
+    ]
+    order = ["motion", "distortion", "bias"]
+
+    # the stage after the skipped one reads its fallback, and is not optional
+    skipped = optional_stages_to_skip(
+        pipeline_stages=stages, execution_order=order, io_config={"dwi": "a"}
+    )
+    npt.assert_equal(skipped, {"distortion": "no value for io.dwi_opp_phase"})
+
+    # an output without a fallback still stops the run
+    stages[2]["field"] = "${distortion.out_field}"
+    with pytest.raises(PipelineError) as error:
+        optional_stages_to_skip(
+            pipeline_stages=stages, execution_order=order, io_config={"dwi": "a"}
+        )
+    npt.assert_equal(error.value.stage, "bias")
+
+
+def test_optional_stage_unless():
+    stages = [
+        {"name": "motion", "cli": "x", "input_files": "${io.dwi}"},
+        {
+            "name": "from_t1",
+            "cli": "x",
+            "input_files": "${motion.out_moved}",
+            "t1": "${io.t1w}",
+            "optional": True,
+            "unless": "${io.dwi_opp_phase}",
+            "fallback": {"out_corrected": "${motion.out_moved}"},
+        },
+        {
+            "name": "from_pair",
+            "cli": "x",
+            "input_files": "${motion.out_moved}",
+            "reverse": "${io.dwi_opp_phase}",
+            "optional": True,
+            "fallback": {"out_plus": "${from_t1.out_corrected}"},
+        },
+        {"name": "bias", "cli": "x", "input_files": "${from_pair.out_plus}"},
+    ]
+    order = ["motion", "from_t1", "from_pair", "bias"]
+
+    def skips(**io):
+        return optional_stages_to_skip(
+            pipeline_stages=stages, execution_order=order, io_config={"dwi": "a", **io}
+        )
+
+    # exactly one of the two alternatives runs, the pair first
+    npt.assert_equal(
+        skips(t1w="t", dwi_opp_phase="r"),
+        {"from_t1": "not needed with io.dwi_opp_phase"},
+    )
+    npt.assert_equal(skips(t1w="t"), {"from_pair": "no value for io.dwi_opp_phase"})
+    npt.assert_equal(skips(dwi_opp_phase="r"), {"from_t1": "no value for io.t1w"})
+    npt.assert_equal(
+        skips(),
+        {
+            "from_t1": "no value for io.t1w",
+            "from_pair": "no value for io.dwi_opp_phase",
+        },
+    )
+
+
+def test_validate_pipeline_config_unless():
+    stage = {
+        "name": "b0",
+        "cli": "dipy_extract_b0",
+        "input_files": "${io.dwi}",
+        "bvalues_files": "${io.bvals}",
+        "optional": True,
+        "unless": "${io.other}",
+    }
+    npt.assert_equal(validate_pipeline_config([stage]), (True, []))
+
+    is_valid, errors = validate_pipeline_config([{**stage, "optional": False}])
+    npt.assert_equal(is_valid, False)
+    npt.assert_equal("'unless' needs 'optional = true'" in errors[0], True)
+
+    is_valid, errors = validate_pipeline_config([{**stage, "unless": "other"}])
+    npt.assert_equal(is_valid, False)
+    npt.assert_equal("'unless' takes references to [io] entries" in errors[0], True)
+
+
+def test_validate_pipeline_config_fallback():
+    stage = {
+        "name": "b0",
+        "cli": "dipy_extract_b0",
+        "input_files": "${io.other}",
+        "bvalues_files": "${io.bvals}",
+        "optional": True,
+        "fallback": {"out_b0": "${io.dwi}"},
+    }
+    npt.assert_equal(validate_pipeline_config([stage]), (True, []))
+
+    is_valid, errors = validate_pipeline_config(
+        [{**stage, "fallback": {"out_nothing": "${io.dwi}"}}]
+    )
+    npt.assert_equal(is_valid, False)
+    npt.assert_equal("unknown outputs ['out_nothing']" in errors[0], True)
+
+    is_valid, errors = validate_pipeline_config([{**stage, "optional": False}])
+    npt.assert_equal(is_valid, False)
+    npt.assert_equal("needs 'optional = true'" in errors[0], True)
+
+
+def test_execute_pipeline_optional_fallback():
+    with TemporaryDirectory() as tmp:
+        paths = _phantom(tmp)
+        config = {
+            "pipeline": [
+                {
+                    "name": "other_b0",
+                    "cli": "dipy_extract_b0",
+                    "input_files": "${io.other}",
+                    "bvalues_files": "${io.bvals}",
+                    "out_b0": "other_b0.nii.gz",
+                    "optional": True,
+                    "fallback": {"out_b0": "${io.dwi}"},
+                },
+                {
+                    "name": "b0",
+                    "cli": "dipy_extract_b0",
+                    "input_files": "${other_b0.out_b0}",
+                    "bvalues_files": "${io.bvals}",
+                },
+            ]
+        }
+        info = execute_semantic_pipeline(
+            config=config, io_config={**paths, "other": "", "out_dir": tmp}
+        )
+        npt.assert_equal(info["stages"][0]["skipped"], "optional")
+        npt.assert_equal(info["stages"][0]["outputs"], {})
+        npt.assert_equal(os.path.exists(os.path.join(tmp, "other_b0.nii.gz")), False)
+        # the next stage ran on the fallback, the DWI itself
+        npt.assert_equal(info["stages"][1]["success"], True)
+        npt.assert_equal("skipped" in info["stages"][1], False)
+        npt.assert_equal(os.path.exists(info["stages"][1]["outputs"]["out_b0"]), True)
+
+
 def test_detect_and_resolve_output_conflicts():
     config = {
         "pipeline": [
@@ -876,15 +1027,77 @@ def test_full_pipeline_skips_t1_registration_without_t1():
         info = execute_semantic_pipeline(
             config=config, io_config=io_config, dry_run=True
         )
+        no_opposite_pe = {
+            "distortion_correction": "no value for io.dwi_opp_phase, io.pe_dir"
+        }
         npt.assert_equal(
-            info["optional_skips"], {"t1_registration": "no value for io.t1w"}
+            info["optional_skips"],
+            {
+                **no_opposite_pe,
+                "synb0_correction": "no value for io.pe_dir, io.t1w",
+                "t1_registration": "no value for io.t1w",
+            },
         )
 
         io_config["t1w"] = paths["dwi"]
         info = execute_semantic_pipeline(
             config=config, io_config=io_config, dry_run=True
         )
-        npt.assert_equal(info["optional_skips"], {})
+        npt.assert_equal(
+            info["optional_skips"],
+            {**no_opposite_pe, "synb0_correction": "no value for io.pe_dir"},
+        )
+
+
+@pytest.mark.parametrize("pipeline_name", ["preprocessing", "full"])
+def test_pipelines_correct_distortion_with_an_opposite_pe_image(pipeline_name):
+    with TemporaryDirectory() as tmp:
+        paths = _phantom(tmp)
+        config = tomllib.loads(
+            templates.get_predefined_pipeline(pipeline_name=pipeline_name)
+        )
+        io_config = {**config["io"], **paths, "t1w": paths["dwi"], "out_dir": tmp}
+
+        # the images alone are not enough: the PE axis must be known
+        io_config["dwi_opp_phase"] = paths["dwi"]
+        info = execute_semantic_pipeline(
+            config=config, io_config=io_config, dry_run=True
+        )
+        npt.assert_equal(
+            info["optional_skips"],
+            {
+                "distortion_correction": "no value for io.pe_dir",
+                "synb0_correction": "no value for io.pe_dir",
+            },
+        )
+
+        # with an opposite-PE image SuCor runs, and Synb0-SyN is left out
+        io_config["pe_dir"] = "j-"
+        info = execute_semantic_pipeline(
+            config=config, io_config=io_config, dry_run=True
+        )
+        npt.assert_equal(
+            info["optional_skips"],
+            {"synb0_correction": "not needed with io.dwi_opp_phase"},
+        )
+        order = info["execution_order"]
+        npt.assert_equal(
+            order.index("motion_correction")
+            < order.index("synb0_correction")
+            < order.index("distortion_correction")
+            < order.index("bias_correction"),
+            True,
+        )
+
+        # without one, Synb0-SyN corrects the distortion from the T1 image
+        io_config["dwi_opp_phase"] = ""
+        info = execute_semantic_pipeline(
+            config=config, io_config=io_config, dry_run=True
+        )
+        npt.assert_equal(
+            info["optional_skips"],
+            {"distortion_correction": "no value for io.dwi_opp_phase"},
+        )
 
 
 def test_execute_pipeline_optional_t1_registration():
@@ -1355,11 +1568,13 @@ def test_interactive_pipeline_config_is_valid():
         [s["name"] for s in stages[:6]],
         ["denoise_patch2self", "gibbs", "motion", "bias", "reslice", "mask"],
     )
-    # the order documented in the full template, after denoising
+    # the order documented in the full template, after denoising; the
+    # interactive builder takes no opposite-PE image, so it has no distortion
+    # correction
     full = tomllib.loads(templates.get_predefined_pipeline(pipeline_name="full"))
-    npt.assert_equal(
-        [s["cli"] for s in stages[1:5]], [s["cli"] for s in full["pipeline"][1:5]]
-    )
+    distortion = ("synb0_correction", "distortion_correction")
+    full_clis = [s["cli"] for s in full["pipeline"] if s["name"] not in distortion]
+    npt.assert_equal([s["cli"] for s in stages[1:5]], full_clis[1:5])
 
     # every stage after motion correction reads the rotated b-vectors
     after_motion = stages[3:]
