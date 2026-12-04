@@ -555,6 +555,7 @@ def mode(q_form=None, *, evals=None, axis=-1):  # pep3102: ignore
     q_form : ndarray, optional
         The quadratic form of a tensor, or an array with quadratic forms of
         tensors. Should be of shape (x, y, z, 3, 3) or (n, 3, 3) or (3, 3).
+        Each tensor must be symmetric: only its lower triangle is read.
     evals : ndarray, optional
         Eigenvalues of a diffusion tensor, e.g. ``tenfit.evals``. Faster than
         `q_form`, as no eigendecomposition is needed.
@@ -576,7 +577,8 @@ def mode(q_form=None, *, evals=None, axis=-1):  # pep3102: ignore
     Mode ranges between -1 (planar anisotropy) and +1 (linear anisotropy)
     with 0 representing orthotropy. Mode is undefined for isotropic tensors:
     0 is returned when the deviatoric part is exactly zero, but nearly
-    isotropic tensors can give unstable values anywhere in [-1, 1]. Mode is
+    isotropic tensors give unstable values, and rounding can push them out of
+    [-1, 1], up to $\pm\sqrt{2}$. Mode is
     calculated with the following equation (equation 9 in
     :footcite:p:`Ennis2006`):
 
@@ -587,8 +589,9 @@ def mode(q_form=None, *, evals=None, axis=-1):  # pep3102: ignore
     Where $\widetilde{A}$ is the deviatoric part of the tensor quadratic form.
     Its eigenvalues are $\mu_i = \lambda_i - MD$ and its norm is NA (see
     :func:`norm_anisotropy`), so the determinant is computed as
-    $\prod_i (\mu_i / NA)$. Dividing by NA before the product avoids underflow
-    for small, nearly equal eigenvalues. A tensor with non-finite entries
+    $\prod_i (\mu_i / NA)$. Dividing by NA before the product reduces underflow
+    for small eigenvalues, but NA itself underflows for eigenvalues near the
+    square root of the smallest normal float. A tensor with non-finite entries
     gives NaN.
 
     References
