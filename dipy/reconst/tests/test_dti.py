@@ -583,6 +583,18 @@ def test_rwls_rnlls_irls_fit():
     npt.assert_raises(AssertionError, model.fit, YN)
 
 
+def test_tensor_predict_invalid_mask_shape():
+    _, gtab = dsi_voxels()
+    model = TensorModel(gtab)
+    params = np.zeros((2, 4, 12))
+    mask = np.ones((2, 4, 1), dtype=bool)
+
+    with npt.assert_raises_regex(
+        ValueError, "Mask is not the same shape as tensor parameters."
+    ):
+        model.predict(params, mask=mask)
+
+
 def test_masked_array_with_tensor():
     data, gtab = dsi_voxels()
     data = data[:2, :4, 0]
@@ -599,12 +611,13 @@ def test_masked_array_with_tensor():
     npt.assert_equal(tensor.evals.shape, (2, 4, 3))
     npt.assert_equal(tensor.evecs.shape, (2, 4, 3, 3))
 
+    # Check that the prediction is zero outside the mask
     s0 = 1000
-    prediction = tensor.predict(gtab, S0=s0)
-    # Current behavior is wrong:
-    npt.assert_almost_equal(prediction[0, 1], s0 * np.ones(gtab.bvals.shape[0]))
-    # Desired behavior is failing:
-    npt.assert_almost_equal(prediction[0, 1], np.zeros(gtab.bvals.shape[0]))
+    prediction = tensor_model.predict(tensor.model_params, S0=s0, mask=mask)
+    npt.assert_array_equal(
+        prediction[~mask],
+        np.zeros((np.count_nonzero(~mask), gtab.bvals.shape[0])),
+    )
 
     tensor = tensor[0]
     npt.assert_equal(tensor.shape, (4,))
