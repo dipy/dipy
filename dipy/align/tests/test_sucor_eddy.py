@@ -8,9 +8,11 @@ from numpy.testing import assert_allclose, assert_equal, assert_raises
 from scipy.ndimage import gaussian_filter, map_coordinates
 
 from dipy.align import sucor_eddy
-
-# dipy.align.sucor allows a second OpenMP runtime before torch is imported
 import dipy.align.sucor as sc
+from dipy.align.sucor_kernels import (
+    gradient_normal_equations,
+    rigid_eddy_normal_equations,
+)
 
 
 def _blob(shape, *, seed=0):
@@ -53,6 +55,157 @@ def test_joint_resample():
     out = sucor_eddy._joint_resample(raw, field, np.gradient(field, axis=0), None, 0)
     inside = (slice(3, -3),) * 3
     assert np.corrcoef(out[inside].ravel(), vol[inside].ravel())[0, 1] > 0.99
+
+
+def test_joint_resample_matches_separate_interpolations():
+    # one pass of the kernel against the three interpolations it stands for
+    rng = np.random.default_rng(3)
+    shape = (14, 16, 12)
+    vol = _blob(shape, seed=2)
+    A = np.eye(4)
+    A[:3, :3] += rng.normal(0, 0.02, (3, 3))
+    A[:3, 3] = [0.6, -4.3, 2.1]  # some samples leave the volume
+    for pe in range(3):
+        field = gaussian_filter(rng.normal(0, 8, shape), 2.0)
+        grad = np.ascontiguousarray(np.gradient(field, axis=pe))
+        x = np.indices(shape, dtype=np.float64).reshape(3, -1)
+        x = A[:3, :3] @ x + A[:3, 3:4]
+        f_at = map_coordinates(field, x, order=1, mode="nearest")
+        g_at = map_coordinates(grad, x, order=1, mode="nearest")
+        x[pe] += f_at
+        expected = map_coordinates(vol, x, order=1, mode="nearest") * np.abs(1 + g_at)
+        out = sucor_eddy._joint_resample(vol, field, grad, A, pe)
+        assert_allclose(out.reshape(-1), expected, rtol=1e-10, atol=1e-10)
+        # without motion the field is read at the voxels
+        x = np.indices(shape, dtype=np.float64).reshape(3, -1)
+        x[pe] += field.reshape(-1)
+        expected = map_coordinates(vol, x, order=1, mode="nearest")
+        expected *= np.abs(1 + grad.reshape(-1))
+        out = sucor_eddy._joint_resample(vol, field, grad, None, pe)
+        assert_allclose(out.reshape(-1), expected, rtol=1e-12, atol=1e-12)
+
+
+def test_pullback():
+    rng = np.random.default_rng(4)
+    lines = rng.random((30, 17)) + 0.1
+    cdf = sc._cdf_batch(lines)
+    # no displacement: the lines come back
+    assert_allclose(sucor_eddy._pullback(cdf, np.zeros_like(lines)), lines, atol=1e-12)
+    # a shift by one voxel moves the lines by one voxel
+    out = sucor_eddy._pullback(cdf, np.ones_like(lines))
+    assert_allclose(out[:, :-1], lines[:, 1:], atol=1e-12)
+    assert_allclose(out[:, -1], 0.0, atol=1e-12)
+    # a field that keeps the line's ends in place conserves each line's sum
+    u = gaussian_filter(rng.normal(0, 2.0, lines.shape), (0, 2.0))
+    u[:, [0, -1]] = 0.0
+    u[:, 1:-1] *= 0.3  # monotonic mapping
+    out = sucor_eddy._pullback(cdf, u)
+    assert_allclose(out.sum(1), lines.sum(1), rtol=1e-12)
+    # a subset of the lines
+    rows = np.array([3, 4, 11, 29])
+    assert_equal(sucor_eddy._pullback(cdf, u, rows=rows), out[rows])
+
+
+def test_gradient_normal_equations():
+    rng = np.random.default_rng(5)
+    warped = rng.random((12, 9))
+    where = np.flatnonzero(rng.random(warped.size) < 0.6)
+    basis = rng.normal(size=(where.size, 4))
+    target = rng.random(where.size)
+    normal, rhs = np.empty((4, 4)), np.empty(4)
+    gradient_normal_equations(warped, where, basis, target, normal, rhs)
+    A = np.gradient(warped, axis=1).reshape(-1)[where, None] * basis
+    assert_allclose(normal, A.T @ A, rtol=1e-12)
+    assert_allclose(rhs, A.T @ (target - warped.reshape(-1)[where]), rtol=1e-11)
+
+
+def _rigid_problem():
+    """A volume, and the same volume after a rigid motion and a displacement along
+    PE that is linear in position: (static, moving, affine, motion, shear)."""
+    static = np.zeros((40, 44, 36))
+    static[6:-6, 6:-6, 6:-6] = _blob((28, 32, 24), seed=3) - 4.0
+    static = gaussian_filter(static, 1.5)
+    affine = np.diag([2.5, 2.5, 2.5, 1.0])
+    affine[:3, 3] = [-40.0, -50.0, -30.0]
+    center = affine[:3, :3] @ ((np.array(static.shape) - 1) / 2.0) + affine[:3, 3]
+    motion = sucor_eddy._rigid_about(
+        np.deg2rad([1.0, -2.0, 1.5]), np.array([1.0, -0.5, 0.8]), center
+    )
+    shear = np.array([0.01, 0.02, -0.015])
+    # static(x) = (1 + shear[0]) * moving(motion @ (x + (shear @ (x - center)) * pe))
+    grid = np.argwhere(np.ones(static.shape, dtype=bool))
+    y = grid @ affine[:3, :3].T + affine[:3, 3]
+    z = (y - motion[:3, 3]) @ motion[:3, :3]
+    x = z - np.outer(((z - center) @ shear) / (1 + shear[0]), [1.0, 0.0, 0.0])
+    vox = (x - affine[:3, 3]) / 2.5
+    moving = map_coordinates(static, vox.T, order=3, mode="nearest")
+    return static, moving.reshape(static.shape) / (1 + shear[0]), affine, motion, shear
+
+
+def test_rigid_registration_with_a_linear_distortion():
+    static, moving, affine, motion, _ = _rigid_problem()
+    A = sucor_eddy._register_rigid(moving, static, affine, 0)
+    # the two transforms send the corners of the volume to the same places
+    corners = np.array(
+        [[i, j, k, 1.0] for i in (0, 39) for j in (0, 43) for k in (0, 35)]
+    )
+    world = corners @ affine.T
+    assert_allclose(world @ A.T, world @ motion.T, atol=0.1)  # mm
+    # nor does the brightness of the moving volume matter
+    A = sucor_eddy._register_rigid(3.0 * moving, static, affine, 0)
+    assert_allclose(world @ A.T, world @ motion.T, atol=0.1)
+    # identical volumes do not move
+    A = sucor_eddy._register_rigid(static, static, affine, 0)
+    assert_allclose(A, np.eye(4), atol=1e-9)
+
+
+def test_rigid_eddy_normal_equations():
+    static, moving, affine, _, _ = _rigid_problem()
+    grad = np.ascontiguousarray(np.gradient(moving))
+    inverse = np.linalg.inv(affine)
+    center = affine[:3, :3] @ ((np.array(static.shape) - 1) / 2.0) + affine[:3, 3]
+    pe = np.array([1.0, 0.0, 0.0])
+    threshold = 0.05 * static.max()
+    A = sucor_eddy._rigid_about(np.array([0.01, 0.02, -0.01]), np.full(3, 0.7), center)
+    shear = np.array([0.004, -0.002, 0.003])
+
+    def reference(step):
+        sub = static[::step, ::step, ::step]
+        keep = sub > threshold
+        x = (np.argwhere(keep) * step) @ affine[:3, :3].T + affine[:3, 3]
+        r0 = x - center
+        xp = (x + np.outer(r0 @ shear, pe)) @ A[:3, :3].T + A[:3, 3]
+        v = (xp @ inverse[:3, :3].T + inverse[:3, 3]).T
+        inside = np.all((v >= 0) & (v <= np.array(moving.shape)[:, None] - 1), axis=0)
+        m = map_coordinates(moving, v, order=1, mode="nearest")
+        gw = np.stack(
+            [map_coordinates(g, v, order=1, mode="nearest") for g in grad], axis=1
+        )
+        gw = gw @ inverse[:3, :3]
+        jac = 1.0 + shear @ pe
+        along_pe = gw @ (A[:3, :3] @ pe)
+        J = np.concatenate(
+            [
+                jac * np.cross(xp - center, gw),
+                jac * gw,
+                jac * along_pe[:, None] * r0 + np.outer(m, pe),
+            ],
+            axis=1,
+        )[inside]
+        u, t = (jac * m)[inside], sub[keep][inside]
+        scale = (u @ t) / (u @ u)
+        return scale**2 * (J.T @ J), -scale * (J.T @ (scale * u - t)), scale
+
+    normal, rhs = np.empty((9, 9)), np.empty(9)
+    for step in (1, 2):
+        scale = rigid_eddy_normal_equations(
+            moving, grad, static, step, threshold, affine, inverse, A, shear, pe,
+            center, normal, rhs,
+        )  # fmt: skip
+        want_normal, want_rhs, want_scale = reference(step)
+        assert_allclose(scale, want_scale, rtol=1e-12)
+        assert_allclose(normal, want_normal, rtol=1e-9)
+        assert_allclose(rhs, want_rhs, rtol=1e-9, atol=1e-9 * abs(want_rhs).max())
 
 
 def test_quadratic_field_recovers_a_nonlinear_warp():
@@ -166,7 +319,7 @@ def run(num_processes, **extra):
 
 def _run_script(body, *, tmp_path=None):
     """Run in a new interpreter: on macOS, worker processes forked after DIPY
-    or torch have started threads in the parent can crash. With ``tmp_path``
+    has started threads in the parent can crash. With ``tmp_path``
     the script is run from a file, which spawned workers need."""
     command = [sys.executable, "-c", _SERIES + body]
     if tmp_path is not None:

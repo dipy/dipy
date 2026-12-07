@@ -1313,7 +1313,7 @@ class SuCorFlow(Workflow):
         SuCor estimates a displacement field along the phase-encoding (PE)
         axis from a pair of EPI volumes acquired with opposite PE polarity and
         corrects the data with a mass-conserving pullback of that field (see
-        :func:`dipy.align.sucor.sucor`). Requires PyTorch.
+        :func:`dipy.align.sucor.sucor`).
 
         In diffusion MRI, give the two DWI series: the field is estimated from
         volume ``b0_ref`` of the pair, and both series are corrected. In
@@ -1396,7 +1396,8 @@ class SuCorFlow(Workflow):
         bvectors_minus : string or Path, optional
             With ``eddy``: b-vectors file of ``input_files_minus``.
         device : string, optional
-            Torch device: 'cpu', 'cuda', 'mps' or 'auto'.
+            Where the field refinement runs: 'cpu', 'webgpu' (a GPU, with
+            the wgpu package) or 'auto' (the GPU where one is found).
         num_threads : int, optional
             Number of CPU threads. Default: all usable CPUs. With ``eddy`` it
             is also the number of worker processes, one volume each.

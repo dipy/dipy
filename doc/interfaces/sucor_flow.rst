@@ -21,8 +21,6 @@ invertible for both acquisitions. See
 :ref:`sphx_glr_examples_built_preprocessing_susceptibility_correction_sucor.py`
 for the method on simulated data.
 
-SuCor requires PyTorch (``pip install torch``).
-
 DIPY does not distribute an opposite-PE dataset, so the commands below use
 placeholder file names: use your own data.
 
@@ -135,23 +133,13 @@ The defaults reproduce the method as published. The main options are:
   difference between the two acquisitions.
 - ``--interpolation cubic``: a sharper interpolation of the correction along PE.
   Like the default, it conserves the signal sum along each PE line.
-- ``--device cuda``: run on a GPU (``mps`` on Apple silicon). Results on a GPU
-  agree with the CPU's to rounding.
+- ``--device webgpu``: run the field refinement on a GPU through WebGPU. This
+  needs the ``wgpu`` package (``pip install "dipy[webgpu]"``) and works with
+  the GPUs of all vendors. ``--device auto`` uses the GPU where one is found.
+  Results on a GPU agree with the CPU's to rounding.
 - ``--num_threads``: number of CPU threads (results do not depend on it).
 
 Use ``dipy_correct_sucor -h`` for the full list.
-
-.. note::
-
-   The command line is not affected by what follows. When calling
-   :func:`dipy.align.sucor.sucor` from Python on macOS, PyTorch and DIPY each
-   load their own copy of the OpenMP runtime, and only the copy loaded first
-   can run more than one thread. SuCor itself is safe, since it does not use
-   PyTorch's threads. In your own code in the same process, either call
-   ``torch.set_num_threads(1)`` before multi-threaded PyTorch code (DIPY
-   imported first), or pass ``num_threads=1`` to DIPY's OpenMP functions
-   (``torch`` imported first). Otherwise the first case crashes and the
-   second hangs.
 
 ----------
 References
