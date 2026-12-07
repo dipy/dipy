@@ -4,11 +4,13 @@ import itertools
 import os
 from pathlib import Path
 import re
+import sys
 
 import numpy as np
 
 from dipy.io.utils import split_filename_extension
 from dipy.utils.deprecator import warning_for_keywords
+from dipy.utils.logging import logger
 from dipy.workflows.base import get_args_default
 
 
@@ -37,6 +39,40 @@ def _resolve_path_or_pattern(path):
             if Path(path).is_dir()
             else []
         )
+
+
+def _resolve_matching_files(files, *, n_inputs, label):
+    """Resolve optional per-input files and check there is one per input.
+
+    Parameters
+    ----------
+    files : str or Path or list or None
+        File paths, directories or glob patterns.
+    n_inputs : int
+        Number of input volumes.
+    label : str
+        Name of the files, used in error messages.
+
+    Returns
+    -------
+    list of Path or None
+        One resolved file per input, or None when ``files`` is None.
+    """
+    if files is None:
+        return None
+    if not isinstance(files, list):
+        files = [files]
+    resolved = []
+    for pattern in files:
+        matches = _resolve_path_or_pattern(pattern)
+        if not matches:
+            logger.error(f"{label} file not found: {pattern}")
+            sys.exit(1)
+        resolved.extend(matches)
+    if n_inputs and len(resolved) != n_inputs:
+        logger.error(f"{len(resolved)} {label} files for {n_inputs} input volumes.")
+        sys.exit(1)
+    return resolved
 
 
 def common_start(sa, sb):
