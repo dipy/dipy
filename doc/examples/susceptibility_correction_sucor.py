@@ -24,8 +24,7 @@ shared-field model cannot represent) and the smooth intensity difference
 between them.
 
 In this example we simulate a reversed-PE pair with a known field, correct it,
-and compare the result with the ground truth. The stages run on PyTorch, an
-optional dependency of DIPY.
+and compare the result with the ground truth.
 """
 
 import matplotlib.pyplot as plt

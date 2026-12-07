@@ -6,8 +6,6 @@ import numpy as np
 import numpy.testing as npt
 import pytest
 
-# dipy.align.sucor imports torch after allowing a second OpenMP runtime
-from dipy.align.sucor import have_torch
 from dipy.align.tests.test_imwarp import get_synthetic_warped_circle
 from dipy.align.tests.test_parzenhist import setup_random_transform
 from dipy.align.transforms import regtransforms
@@ -1013,7 +1011,6 @@ def _sucor_pair(tmp_path, *, nvol=2, sidecars=None):
     return paths, field, affine
 
 
-@pytest.mark.skipif(not have_torch, reason="SuCor requires PyTorch")
 def test_sucor_flow_dmri(tmp_path):
     (fplus, fminus), field, affine = _sucor_pair(tmp_path)
     flow = SuCorFlow()
@@ -1034,7 +1031,6 @@ def test_sucor_flow_dmri(tmp_path):
     npt.assert_(np.corrcoef(f[m], field[m])[0, 1] > 0.9)
 
 
-@pytest.mark.skipif(not have_torch, reason="SuCor requires PyTorch")
 def test_sucor_flow_series_with_a_single_reverse_b0(tmp_path):
     (fplus, fminus), field, affine = _sucor_pair(tmp_path, nvol=3)
     minus = load_nifti_data(fminus)
@@ -1101,7 +1097,6 @@ print("OK" if ok and np.corrcoef(f[m], field[m])[0, 1] > 0.9 else "NO")
 """
 
 
-@pytest.mark.skipif(not have_torch, reason="SuCor requires PyTorch")
 def test_sucor_flow_eddy(tmp_path):
     # in a new interpreter: on macOS, worker processes forked after other
     # tests have started threads in this one can crash
@@ -1130,7 +1125,6 @@ def test_sucor_flow_eddy(tmp_path):
     )
 
 
-@pytest.mark.skipif(not have_torch, reason="SuCor requires PyTorch")
 def test_sucor_flow_pe_direction(tmp_path):
     from dipy.io.bids import phase_encoding_axis
 
@@ -1148,7 +1142,6 @@ def test_sucor_flow_pe_direction(tmp_path):
     npt.assert_(np.corrcoef(f[m], field[m])[0, 1] > 0.9)
 
 
-@pytest.mark.skipif(not have_torch, reason="SuCor requires PyTorch")
 def test_sucor_flow_fmri_rescales_by_readout(tmp_path):
     (fplus, fminus), _, affine = _sucor_pair(
         tmp_path, nvol=1, sidecars={"plus": 0.1, "minus": 0.1}
@@ -1200,7 +1193,6 @@ def test_sucor_flow_fmri_rescales_by_readout(tmp_path):
     npt.assert_(np.abs(kept - corrected).max() > 1.0)
 
 
-@pytest.mark.skipif(not have_torch, reason="SuCor requires PyTorch")
 def test_sucor_flow_dmri_readout_options(tmp_path):
     from dipy.align.sucor import apply_field
 

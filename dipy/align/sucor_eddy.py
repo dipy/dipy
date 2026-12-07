@@ -10,6 +10,10 @@ the eddy currents (linear in space by default, or quadratic), and corrects the
 volume for the susceptibility field, the motion and the eddy field in one
 resampling. Prediction and estimation are repeated a few times.
 
+The rigid motion is found by least squares, together with a displacement along
+PE that is linear in position. Without that displacement the fit would take
+part of the eddy distortion for a rotation of the head.
+
 The Gaussian process has no settings to choose: its parameters are fitted to
 each dataset by maximising the marginal likelihood.
 
@@ -19,15 +23,19 @@ acquisition, and :func:`eddy_correct_series` one series given its field.
 """
 
 import contextlib
-import logging
 import os
 import sys
 
 import numpy as np
 from tqdm import tqdm
 
-# dipy.align.sucor allows a second OpenMP runtime before torch is imported
 import dipy.align.sucor as _S
+from dipy.align.sucor_kernels import (
+    gradient_normal_equations,
+    joint_resample,
+    pullback_field,
+    rigid_eddy_normal_equations,
+)
 from dipy.utils.logging import logger
 
 __all__ = [
@@ -261,8 +269,6 @@ def worker_blas_single_thread():
     setter = _accelerate_blas_setter()
     if setter is not None:
         setter(1)  # BLAS_THREADING_SINGLE_THREADED
-    if _S.have_torch:
-        _S.torch.set_num_threads(1)  # the pool parallelises over volumes
     # DIPY read its default thread count from OMP_NUM_THREADS when dipy.utils.omp
     # was imported, which in a forked worker was in the parent: set it here too,
     # or the registration of every volume runs on all the cores
@@ -330,46 +336,19 @@ def _poly_basis_edges(sh, order):
     return _cached_array("basis_edges", (tuple(sh), order), build)
 
 
-def _row_start_index(n_rows, n):
-    """Flat index of the first CDF entry of each of n_rows lines (a prefix of the
-    longest one built so far for this n)."""
-    hit = _CACHE.get("row_base")
-    if hit is None or hit[0] != n or hit[1].shape[0] < n_rows:
-        hit = _CACHE["row_base"] = (
-            n,
-            (np.arange(n_rows, dtype=np.intp) * (n + 1))[:, None],
-        )
-    return hit[1][:n_rows]
-
-
-def _pullback_cdf(cdf, mapped_edges, n):
-    """``sucor._pullback_batch`` given the lines' CDF (``sucor._cdf_batch``), bit for
-    bit.
-
-    The voxel edges are at j - 0.5, so the edge to the left of a mapped edge is found by
-    rounding, not by a search (corrected where rounding ``me + 0.5`` crosses an
-    integer). The distance from that edge is the interpolation weight, and the two CDF
-    values are looked up by flat index."""
-    me = np.clip(mapped_edges, -0.5, n - 0.5)
-    k = np.floor(me + 0.5)
-    k -= (k - 0.5) > me
-    np.minimum(k, n - 1, out=k)
-    flat = k.astype(np.intp)
-    flat += _row_start_index(cdf.shape[0], n)
-    k -= 0.5
-    w = np.subtract(me, k, out=me)
-    cf = cdf.reshape(-1)
-    c_l = cf.take(flat)
-    flat += 1
-    c_r = cf.take(flat)
-    c_r -= c_l
-    c_r *= w
-    c_r += c_l
-    return np.abs(np.diff(c_r, axis=1))
+def _pullback(cdf, u_centers, *, rows=None):
+    """PE lines resampled through the center field ``u_centers`` (all lines), given
+    the lines' CDF (``sucor._cdf_batch``). ``rows``: the lines to resample, default
+    all. As ``sucor._pullback_batch``, without a search: the voxel edges are at
+    j - 0.5, so the edge to the left of a moved edge is found by rounding."""
+    n = u_centers.shape[1]
+    out = np.empty((cdf.shape[0] if rows is None else rows.size, n))
+    pullback_field(cdf, u_centers, rows, out)
+    return out
 
 
 def _least_squares(A, b):
-    """Least-squares solution of A x = b for a tall A (voxels x 4 or 10)."""
+    """Least-squares solution of A x = b (minimum norm if A is rank deficient)."""
     return np.linalg.lstsq(A, b, rcond=None)[0]
 
 
@@ -386,8 +365,7 @@ def _register_low_order_field(a, p, n, edges, order, mask_last, *, n_gn=3, cdf=N
 
     ``cdf``: ``sucor._cdf_batch`` of the acquired lines, if the caller has it. Only the
     PE lines that hold a masked voxel are resampled during the fit, the basis is cached
-    per shape, and the quadratic derivative is formed on the masked voxels only. None of
-    this changes the numbers."""
+    per shape, and the quadratic derivative is formed on the masked voxels only."""
     sh = a.shape  # (*other, n), PE last
     B = _poly_basis(sh, order)  # (Nvox, k)
     k = B.shape[1]
@@ -406,19 +384,14 @@ def _register_low_order_field(a, p, n, edges, order, mask_last, *, n_gn=3, cdf=N
         new_row = np.empty(n_lines, dtype=np.intp)
         new_row[rows] = np.arange(rows.size)
         m_sub = midx + (new_row[line] - line) * n
-        cdf_fit = cdf[rows]
     else:
-        rows, m_sub, cdf_fit = None, midx, cdf
+        rows, m_sub = None, midx
     p_m = p.reshape(-1)[midx]
     edge_row = edges[None, :]
 
     def pull(u_c):
         """Pullback of the fitted lines through the centre field u_c (all lines)."""
-        return _pullback_cdf(
-            cdf_fit,
-            edge_row + _edges_from_centers(u_c if rows is None else u_c[rows], n),
-            n,
-        )
+        return _pullback(cdf, u_c, rows=rows)
 
     coef = np.zeros(k)
     if order == "quadratic":
@@ -463,13 +436,13 @@ def _register_low_order_field(a, p, n, edges, order, mask_last, *, n_gn=3, cdf=N
             (B @ coef).reshape(sh) if displacement is None else displacement.reshape(sh)
         )
     Bm = B[midx]
+    normal, rhs = np.empty((k, k)), np.empty(k)
     for _ in range(n_gn):
         warped = pull((B @ coef).reshape(-1, n))
-        # The linear fit approximates the derivative by the image gradient.
-        g = np.gradient(warped, axis=1).reshape(-1)
-        A = g[m_sub, None] * Bm
-        rhs = p_m - warped.reshape(-1)[m_sub]
-        dcoef = _least_squares(A, rhs)
+        # The linear fit approximates the derivative by the image gradient. Its
+        # least-squares step is solved from the normal equations (k by k).
+        gradient_normal_equations(warped, m_sub, Bm, p_m, normal, rhs)
+        dcoef = _least_squares(normal, rhs)
         if not np.all(np.isfinite(dcoef)):
             break
         coef = coef + dcoef
@@ -522,7 +495,7 @@ def estimate_volume_eddy_field(acq, pred, pe_axis, *, field_model="linear"):
     field = _register_low_order_field(
         a, p, n, edges, field_model, p > 0.05 * p.max(), cdf=cdf
     )
-    c_lines = _pullback_cdf(cdf, edges[None, :] + _edges_from_centers(field, n), n)
+    c_lines = _pullback(cdf, field.reshape(-1, n))
     corrected = np.moveaxis(c_lines.reshape(a.shape), -1, pe_axis)
     out_dtype = np.asarray(acq).dtype
     if np.issubdtype(out_dtype, np.integer):
@@ -648,37 +621,22 @@ def _context_fields(c):
     return f
 
 
-def _voxel_grid(shape):
-    """Voxel coordinates (3, Nvox) of a grid."""
-    return _cached_array(
-        "grid", tuple(shape), lambda: np.indices(shape, dtype=np.float64).reshape(3, -1)
-    )
-
-
 def _joint_resample(raw_vol, susc, susc_grad, A, pe_axis):
     """Correct a raw volume for motion and susceptibility in one trilinear
     interpolation.
 
     Each voxel x of the output grid is moved by the motion ``A`` (voxel space) to x1,
     then along PE by the susceptibility field at x1. The raw volume is sampled there and
-    multiplied by |1 + d(field)/d(pe)| at x1. ``A`` None means no motion; the field and
-    its gradient are then used as stored, without interpolating them. ``susc`` and
-    ``susc_grad`` (the field's PE gradient, the same for every volume): C-contiguous
-    float64."""
-    from scipy.ndimage import map_coordinates
-
-    shape = raw_vol.shape
-    grid = _voxel_grid(shape)
-    if A is None:
-        x_raw = grid.copy()
-        f_at, g_at = susc.reshape(-1), susc_grad.reshape(-1)
-    else:
-        x_raw = A[:3, :3] @ grid + A[:3, 3:4]
-        f_at = map_coordinates(susc, x_raw, order=1, mode="nearest")
-        g_at = map_coordinates(susc_grad, x_raw, order=1, mode="nearest")
-    x_raw[pe_axis] += f_at
-    sampled = map_coordinates(raw_vol, x_raw, order=1, mode="nearest")
-    return (sampled * np.abs(1.0 + g_at)).reshape(shape)
+    multiplied by |1 + d(field)/d(pe)| at x1; samples outside the volume take its edge
+    values. ``A`` None means no motion; the field and its gradient are then used as
+    stored, without interpolating them. ``susc`` and ``susc_grad`` (the field's PE
+    gradient, the same for every volume): C-contiguous float64."""
+    raw_vol = np.ascontiguousarray(raw_vol, dtype=np.float64)
+    out = np.empty(raw_vol.shape)
+    if A is not None:
+        A = np.ascontiguousarray(A, dtype=np.float64)
+    joint_resample(raw_vol, susc, susc_grad, A, pe_axis, out)
+    return out
 
 
 _RIGID_DS = 2  # rigid motion is estimated on volumes downsampled by this factor
@@ -689,6 +647,65 @@ def _downsample(vol):
     from scipy.ndimage import zoom
 
     return zoom(vol, 1.0 / _RIGID_DS, order=1)
+
+
+# (Gaussian sigma in voxels, subsampling) of each level of the rigid registration
+_RIGID_LEVELS = ((1.5, 2), (0.0, 1))
+
+
+def _rigid_about(rotvec, shift, center):
+    """World affine of a rotation about ``center`` followed by a translation."""
+    from scipy.spatial.transform import Rotation
+
+    A = np.eye(4)
+    A[:3, :3] = Rotation.from_rotvec(rotvec).as_matrix()
+    A[:3, 3] = center - A[:3, :3] @ center + shift
+    return A
+
+
+def _register_rigid(moving, static, affine, pe_axis, *, max_iter=20, tol=1e-3):
+    """Rigid motion that brings ``moving`` onto ``static``, by Gauss-Newton on the sum
+    of squared differences. A displacement along PE that is linear in position and
+    an intensity scale are fitted with it and discarded
+    (``rigid_eddy_normal_equations``). Without the scale, a volume that is brighter
+    or darker than its prediction, such as the only b0 of a series, is misplaced.
+
+    Both volumes are on the grid of ``affine``. Returns the world affine A with
+    ``moving(A x) ~ static(x)``, the convention of
+    :func:`dipy.align.affine_registration`. The fit uses the voxels where ``static``
+    is above 5% of its maximum, and stops when a step moves no point of a 60 mm
+    sphere by more than about ``tol`` mm.
+    """
+    from scipy.ndimage import gaussian_filter
+
+    moving = np.ascontiguousarray(moving, dtype=np.float64)
+    static = np.ascontiguousarray(static, dtype=np.float64)
+    affine = np.ascontiguousarray(affine, dtype=np.float64)
+    inverse = np.ascontiguousarray(np.linalg.inv(affine))
+    center = affine[:3, :3] @ ((np.array(static.shape) - 1) / 2.0) + affine[:3, 3]
+    pe = affine[:3, pe_axis] / np.linalg.norm(affine[:3, pe_axis])
+    A = np.eye(4)
+    shear = np.zeros(3)
+    normal = np.empty((9, 9))
+    rhs = np.empty(9)
+    for sigma, step in _RIGID_LEVELS:
+        mov = gaussian_filter(moving, sigma) if sigma > 0 else moving
+        sta = gaussian_filter(static, sigma) if sigma > 0 else static
+        threshold = 0.05 * sta[::step, ::step, ::step].max()
+        grad = np.ascontiguousarray(np.gradient(mov))
+        for _ in range(max_iter):
+            rigid_eddy_normal_equations(
+                mov, grad, sta, step, threshold, affine, inverse, A, shear, pe,
+                center, normal, rhs,
+            )  # fmt: skip
+            normal[np.diag_indices(9)] *= 1.0 + 1e-6
+            d = np.linalg.solve(normal, rhs)
+            A = _rigid_about(d[:3], d[3:6], center) @ A
+            shear += d[6:]
+            moved = np.linalg.norm(d[:3]) + np.linalg.norm(d[6:])
+            if moved * 60.0 + np.linalg.norm(d[3:6]) < tol:
+                break
+    return A
 
 
 def _correct_volume_susceptibility_only(v):
@@ -716,37 +733,16 @@ def _correct_volume(c, raw_v, pred_v, sc0_d):
     if c["do_rigid"]:
         if sc0_d is None:
             sc0_d = _downsample(_joint_resample(raw_v, susc, grad, None, pe))
-        from dipy.align import affine_registration
-
-        # the registration logs every level of every volume
-        dipy_logger = logging.getLogger("dipy")
-        level = dipy_logger.level
-        dipy_logger.setLevel(logging.ERROR)
+        # The head motion is one rigid transform in world space, so it is estimated on
+        # volumes downsampled by ``_RIGID_DS`` (about 8 times fewer voxels) and applied
+        # at full resolution.
+        aff_d = affine.copy()
+        aff_d[:3, :3] = affine[:3, :3] * _RIGID_DS  # coarser voxels
         try:
-            # The head motion is one rigid transform in world space, so it is estimated
-            # on volumes downsampled by ``_RIGID_DS`` (about 8 times fewer voxels, about
-            # 8 times faster) and applied at full resolution. This registration is the
-            # slowest step per volume.
-            ds = _RIGID_DS
-            pred_d = _downsample(pred_v)
-            aff_d = affine.copy()
-            aff_d[:3, :3] = affine[:3, :3] * ds  # coarser voxels
-            _, A_world = affine_registration(
-                sc0_d,
-                pred_d,
-                moving_affine=aff_d,
-                static_affine=aff_d,
-                pipeline=["center_of_mass", "translation", "rigid"],
-                level_iters=[100, 30],
-                sigmas=[1.5, 0.0],
-                factors=[2, 1],
-                ret_metric=False,
-            )
+            A_world = _register_rigid(sc0_d, _downsample(pred_v), aff_d, pe)
             A_vox = np.linalg.inv(affine) @ A_world @ affine  # world->full-res voxel
-        except Exception:
+        except np.linalg.LinAlgError:  # nothing to fit, such as an empty prediction
             A_vox = np.eye(4)
-        finally:
-            dipy_logger.setLevel(level)
         rigid, _ = _decompose_affine(A_vox, pe)
         R = rigid[:3, :3].copy()
     else:
@@ -875,8 +871,7 @@ def eddy_correct_series(
     _context_fields(ctx)  # the field's PE gradient, once
     info = {"iter_updates": [], "n_workers": n_workers, "field_model": field_model}
 
-    # Built once here so that forked workers share them: voxel grid, polynomial basis.
-    _voxel_grid((X, Y, Z))
+    # Built once here so that forked workers share it: the polynomial basis.
     sh_last = tuple(np.moveaxis(np.empty((X, Y, Z), dtype=bool), pe_axis, -1).shape)
     _poly_basis(sh_last, field_model)
     if field_model == "quadratic":
@@ -1085,18 +1080,18 @@ def eddy_correct_pair(
     minus_series = minus_full
     if minus_affine is not None:
         A = np.asarray(minus_affine, dtype=np.float64)
-        minus_series = np.stack(
-            [
-                _S._apply_world_affine(
-                    np.asarray(minus_full[..., k], np.float64),
-                    A,
-                    plus_full.shape[:3],
-                    voxel_size,
-                )
-                for k in range(minus_full.shape[-1])
-            ],
-            -1,
-        ).astype(np.float32)
+        minus_series = np.empty(
+            plus_full.shape[:3] + minus_full.shape[3:], dtype=np.float32
+        )
+
+        def move(k):
+            minus_series[..., k] = _S._apply_world_affine(
+                minus_full[..., k], A, plus_full.shape[:3], voxel_size
+            )
+
+        # one volume per thread: the resampling releases the GIL
+        with _S._threads(num_processes):
+            list(_S._pool()[0].map(move, range(minus_full.shape[-1])))
     kw = {
         "affine": affine,
         "n_iter": n_iter,

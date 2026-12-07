@@ -22,7 +22,9 @@ position ("PE-last"); lines along it are called columns. The estimation runs
 in float64 (Stages 2 and 3) and float32 (Stages 0 and 4), and the corrected
 images keep the dtype of the input.
 
-The stages run on PyTorch, which is an optional dependency of DIPY.
+The stages run on the CPU, with NumPy, SciPy and Cython kernels. The
+refinement (Stage 4) can also run on a GPU through WebGPU, with the optional
+``wgpu`` package.
 
 :func:`sucor` runs the pipeline. :func:`apply_field` applies a field to other
 data, :func:`rescale_field` adapts it to another readout time,
@@ -30,46 +32,36 @@ data, :func:`rescale_field` adapts it to another readout time,
 corrected PE- image onto the PE+ grid.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import functools
 import math
 import os
 import time
 
-# PyTorch bundles an OpenMP runtime, and so do other wheels (DIPY's own macOS
-# wheel bundles libomp). Whichever copy initializes second aborts the process
-# with "OMP: Error #15" unless duplicates are allowed, so this is needed to
-# import torch next to DIPY at all. On macOS only the runtime loaded first can
-# then run a thread pool, which is why SuCor never starts torch's: see
-# ``_threads``, and the Notes of ``sucor`` for what this means for callers.
-os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
-
-import numpy as np  # noqa: E402
-from scipy.ndimage import gaussian_filter  # noqa: E402
-
-from dipy.utils.logging import logger  # noqa: E402
-from dipy.utils.multiproc import (  # noqa: E402
-    determine_num_processes,
-    get_usable_cpu_affinity,
+import numpy as np
+import scipy.fft as sfft
+from scipy.ndimage import (
+    affine_transform,
+    binary_erosion,
+    gaussian_filter,
+    gaussian_filter1d,
+    zoom,
 )
-from dipy.utils.optpkg import optional_package  # noqa: E402
+from scipy.optimize import isotonic_regression
+
+from dipy.align import sucor_webgpu
+from dipy.align.sucor_kernels import (
+    cdf_lines,
+    ssd_grad,
+    ssd_grad_motion,
+    upsample_trilinear,
+)
+from dipy.utils.logging import logger
+from dipy.utils.multiproc import determine_num_processes, get_usable_cpu_affinity
+from dipy.utils.parallel import _available_ram
 
 __all__ = ["sucor", "apply_field", "rescale_field", "field_jacobian", "minus_to_plus"]
-
-torch, have_torch, _ = optional_package("torch", min_version="2.2.0")
-if have_torch:
-    import torch.nn.functional as F
-else:
-    F = None
-
-
-def _check_torch():
-    if not have_torch:
-        raise ImportError(
-            "SuCor requires PyTorch (>= 2.2.0). Install it with "
-            "'pip install torch' or 'pip install dipy[ml]'."
-        )
-
 
 # ============================================================================
 # Constants
@@ -125,8 +117,7 @@ _FOLD_EPS = 0.01
 #: there: trilinear smooths the resampled arm alone, cubic B-spline far less.
 _ARM_RESAMPLE_ORDER = 3
 
-_BLOCK_LINES = 1024  # PE lines per block of ``_FluidSSD.value_grad``
-_BLOCK_WORKERS = 4  # threads that share its blocks
+_BLOCK_LINES = 1024  # PE lines per block of the line kernels
 
 
 # ============================================================================
@@ -137,10 +128,10 @@ _BLOCK_WORKERS = 4  # threads that share its blocks
 def _blas_single_thread(fn):
     """Run ``fn`` with the loaded BLAS libraries on one thread.
 
-    The torch stages make only tiny BLAS calls, but each wakes a multithreaded
-    BLAS pool whose threads then spin on the cores SuCor's own threads need.
-    The BLAS thread count does not change the results. A no-op without
-    threadpoolctl."""
+    For code that runs in SuCor's own threads and makes many small BLAS
+    calls: each call wakes a multithreaded BLAS pool whose threads then spin
+    on the cores SuCor's threads need. The BLAS thread count does not change
+    the results. A no-op without threadpoolctl."""
 
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
@@ -155,15 +146,19 @@ def _blas_single_thread(fn):
 
 
 def _resolve_device(device):
-    """``device`` as a torch.device; "auto": CUDA, else Apple MPS, else CPU."""
-    if device is None or str(device) == "auto":
-        if torch.cuda.is_available():
-            return torch.device("cuda")
-        mps = getattr(torch.backends, "mps", None)
-        if mps is not None and mps.is_available():
-            return torch.device("mps")
-        return torch.device("cpu")
-    return torch.device(device)
+    """``device`` as "cpu" or "webgpu"; "auto": WebGPU where a GPU is found,
+    else the CPU."""
+    device = "cpu" if device is None else str(device)
+    if device not in ("cpu", "webgpu", "auto"):
+        raise ValueError(f"device must be 'cpu', 'webgpu' or 'auto', not {device!r}")
+    if device == "cpu":
+        return device
+    reason = sucor_webgpu.unavailable_reason()
+    if reason is None:
+        return "webgpu"
+    if device == "webgpu":
+        raise RuntimeError(f"SuCor cannot run on WebGPU: {reason}")
+    return "cpu"
 
 
 _POOLS = {}
@@ -176,8 +171,6 @@ def _num_threads():
 
 def _pool():
     """A thread pool with SuCor's thread count, kept for reuse."""
-    from concurrent.futures import ThreadPoolExecutor
-
     n = _num_threads()
     key = (os.getpid(), n)  # a forked worker makes its own
     if key not in _POOLS:
@@ -194,6 +187,17 @@ def _on_slabs(job, n):
         return
     cuts = _cuts(n, nt)
     list(pool.map(job, map(slice, cuts[:-1], cuts[1:])))
+
+
+def _on_blocks(job, n, *, size=_BLOCK_LINES):
+    """Run ``job(start, stop)`` over consecutive blocks of ``size`` that cover
+    ``range(n)``, on the thread pool. The blocks are smaller than a thread's
+    share, so that threads on faster cores take more of them."""
+    pool, nt = _pool()
+    if nt == 1 or n <= size:
+        job(0, n)
+        return
+    list(pool.map(lambda start: job(start, min(start + size, n)), range(0, n, size)))
 
 
 def _cuts(m, k):
@@ -228,23 +232,16 @@ def _resolve_num_threads(num_threads):
 def _threads(num_threads):
     """Context: SuCor on ``num_threads`` threads (default: the usable CPUs).
 
-    The threads are SuCor's own pool (``_pool``), SciPy's FFT workers and the
-    pullback's; torch's intra-op threading is off inside the context and
-    restored on exit. Every CPU stage is cut into slabs or blocks of lines
-    that the pool's threads work through with torch, NumPy and SciPy calls
-    that release the GIL, so torch's OpenMP thread pool is never started.
-    That keeps SuCor independent of the OpenMP runtimes in the process: where
-    a second copy of torch's runtime is loaded (DIPY's own on macOS), threads
-    started by torch's copy crash. The results do not depend on the thread
-    count."""
-    old, old_torch = _THREADS[0], torch.get_num_threads()
+    The threads are SuCor's own pool (``_pool``), which works through slabs
+    of a volume or blocks of lines with NumPy, SciPy and Cython calls that
+    release the GIL, and SciPy's FFT workers. The results do not depend on
+    the thread count."""
+    old = _THREADS[0]
     _THREADS[0] = _resolve_num_threads(num_threads)
-    torch.set_num_threads(1)
     try:
         yield
     finally:
         _THREADS[0] = old
-        torch.set_num_threads(old_torch)
 
 
 def _threaded(fn):
@@ -252,7 +249,6 @@ def _threaded(fn):
 
     @functools.wraps(fn)
     def wrapper(*args, num_threads=None, **kwargs):
-        _check_torch()
         with _threads(num_threads):
             return fn(*args, num_threads=num_threads, **kwargs)
 
@@ -583,10 +579,9 @@ def _column_ot_blocks(a_lines, b_lines, idx_v, ma_v, mb_v, mbar, line_conf, edge
 # ============================================================================
 # Stage 3: Charbonnier regularization (FFT-preconditioned half-quadratic IRLS)
 # ============================================================================
-# Reductions are the only torch operations whose result could depend on the
-# number of threads (a parallel sum splits its input by thread). They go
-# through _tsum, which sums fixed-size chunks and then the chunk partials, an
-# order that does not depend on the thread count. Medians use exact selection.
+# The arithmetic is NumPy's, on slabs of the volume in threads. A slab is
+# computed exactly as the whole volume would be, and every sum runs over the
+# whole array, so the result does not depend on the thread count.
 
 
 def _mad_std(x):
@@ -635,56 +630,26 @@ def _estimate_field_noise(field0, valid_mask):
     return [s if s is not None else overall for s in per_axis]
 
 
-_TSUM_ROW = 4096
 _SQRT2 = float(np.sqrt(2.0))
 
 
-def _tsum(x, *, row=None):
-    """Thread-count-independent sum of a float64 tensor: each row of ``row``
-    elements (default: the last dimension) is reduced by one thread in a fixed
-    order, then the row sums are reduced."""
-    if row is None:
-        row = x.shape[-1] if x.dim() > 1 else _TSUM_ROW
-    x = x.reshape(-1)
-    n = x.numel()
-    if n % row:
-        pad = (-n) % row
-        x = torch.cat([x, x.new_zeros(pad)])
-    return x.view(-1, row).sum(dim=1).sum()
+def _narrow(u, ax, start, length):
+    """View of ``length`` indices of axis ``ax`` of ``u``, from ``start``."""
+    return u[(slice(None),) * ax + (slice(start, start + length),)]
 
 
-def _tmean(x):
-    return _tsum(x) / x.numel()
-
-
-def _tmedian(x):
-    """``np.median``: the middle value, or the mean of the two middle values."""
-    x = x.reshape(-1)
-    n = x.numel()
-    hi = torch.kthvalue(x, n // 2 + 1).values
-    if n % 2:
-        return hi
-    lo = torch.kthvalue(x, n // 2).values
-    return (lo + hi) / 2.0
-
-
-def _tdiff(u, ax):
-    n = u.shape[ax]
-    return u.narrow(ax, 1, n - 1) - u.narrow(ax, 0, n - 1)
-
-
-def _t_diag_slices(u, ax0, ax1, direction):
+def _diag_slices(u, ax0, ax1, direction):
     """(dst, src) views of a diagonal difference in the (ax0, ax1) plane:
     u[i+1, j+1] - u[i, j] (direction +1) or u[i+1, j] - u[i, j+1]
     (direction -1)."""
     n0, n1 = u.shape[ax0], u.shape[ax1]
-    hi, lo = u.narrow(ax0, 1, n0 - 1), u.narrow(ax0, 0, n0 - 1)
+    hi, lo = _narrow(u, ax0, 1, n0 - 1), _narrow(u, ax0, 0, n0 - 1)
     if direction == 1:
-        return hi.narrow(ax1, 1, n1 - 1), lo.narrow(ax1, 0, n1 - 1)
-    return hi.narrow(ax1, 0, n1 - 1), lo.narrow(ax1, 1, n1 - 1)
+        return _narrow(hi, ax1, 1, n1 - 1), _narrow(lo, ax1, 0, n1 - 1)
+    return _narrow(hi, ax1, 0, n1 - 1), _narrow(lo, ax1, 1, n1 - 1)
 
 
-def _t_apply_artur_op(u, w_data, w_axis, w_diag, shape):
+def _apply_artur_op(u, w_data, w_axis, w_diag, shape):
     """The operator of one reweighting step: the data term plus the weighted
     axis and diagonal difference operators.
 
@@ -692,14 +657,14 @@ def _t_apply_artur_op(u, w_data, w_axis, w_diag, shape):
     direction), pre-scaled once per step, and each term is scattered straight
     into the output.
 
-    On the CPU the operator runs on slabs of the first axis on the thread
-    pool. A slab is computed with one more plane on each side, which gives
-    every voxel inside it all of its terms, in the same order."""
+    The operator runs on slabs of the first axis on the thread pool. A slab is
+    computed with one more plane on each side, which gives every voxel inside
+    it all of its terms, in the same order."""
     u = u.reshape(shape)
     n0 = shape[0]
-    if u.device.type != "cpu" or len(shape) < 2:
+    if len(shape) < 2:
         return _artur_op(u, w_data, w_axis, w_diag).reshape(-1)
-    out = torch.empty_like(u)
+    out = np.empty_like(u)
 
     def job(sl):
         lo, hi = max(sl.start - 1, 0), min(sl.stop + 1, n0)
@@ -724,15 +689,16 @@ def _artur_op(u, w_data, w_axis, w_diag):
     out = w_data * u
     for lw, ax in w_axis:
         n = shape[ax]
-        g = lw * _tdiff(u, ax)
-        out.narrow(ax, 0, n - 1).sub_(g)
-        out.narrow(ax, 1, n - 1).add_(g)
+        g = lw * np.diff(u, axis=ax)
+        lo, hi = _narrow(out, ax, 0, n - 1), _narrow(out, ax, 1, n - 1)
+        lo -= g
+        hi += g
     for lw, ax0, ax1, direction in w_diag:
-        dst, src = _t_diag_slices(u, ax0, ax1, direction)
+        dst, src = _diag_slices(u, ax0, ax1, direction)
         g = lw * (dst - src)
-        odst, osrc = _t_diag_slices(out, ax0, ax1, direction)
-        odst.add_(g)
-        osrc.sub_(g)
+        odst, osrc = _diag_slices(out, ax0, ax1, direction)
+        odst += g
+        osrc -= g
     return out
 
 
@@ -740,52 +706,37 @@ def _slab_map(fn, u, axes):
     """``fn(u)`` for an elementwise ``fn`` of differences of ``u`` along
     ``axes``, computed on slabs of another axis on the thread pool."""
     free = [d for d in range(u.ndim) if d not in axes]
-    if u.device.type != "cpu" or not free:
+    if not free:
         return fn(u)
     ax = max(free, key=u.shape.__getitem__)
     shape = list(u.shape)
     for d in axes:
         shape[d] -= 1
-    out = torch.empty(shape, dtype=u.dtype)
+    out = np.empty(shape, dtype=u.dtype)
 
     def job(sl):
-        out.narrow(ax, sl.start, sl.stop - sl.start).copy_(
-            fn(u.narrow(ax, sl.start, sl.stop - sl.start))
+        _narrow(out, ax, sl.start, sl.stop - sl.start)[...] = fn(
+            _narrow(u, ax, sl.start, sl.stop - sl.start)
         )
 
     _on_slabs(job, u.shape[ax])
     return out
 
 
-def _t_cross_pe_grad_std(u):
-    """``_cross_pe_grad_std`` on a torch tensor."""
-    gc = torch.cat([_tdiff(u, ax).reshape(-1) for ax in range(u.ndim - 1)])
-    nz = gc[gc != 0]
-    if nz.numel() < 10:
-        return 0.0
-    med = _tmedian(nz)
-    return float(_tmedian(torch.abs(nz - med)) / 0.6745)
-
-
-def _as_f64(a, dev):
-    return torch.as_tensor(np.ascontiguousarray(a), dtype=torch.float64, device=dev)
-
-
-def _t_const_weight_symbol(shape, lams, w_axis_means, w_diag_means, dev):
+def _const_weight_symbol(shape, lams, w_axis_means, w_diag_means):
     """Fourier symbol of the operator with every weight replaced by its mean.
 
     ``lams``: the regularization weight of each axis. The symbol is the
     preconditioner of the conjugate gradients and, with unit weights, the L2
-    problem of the Morozov search. The cosine factors are evaluated in NumPy
-    (they are tiny); the broadcast sums run in torch."""
+    problem of the Morozov search."""
     ndim = len(shape)
-    K = torch.ones(shape, dtype=torch.float64, device=dev)
+    K = np.ones(shape, dtype=np.float64)
     for ax in range(ndim):
         k = np.fft.fftfreq(shape[ax]) * 2.0 * np.pi
         sym1d = 2.0 * (1.0 - np.cos(k))
         slc = [1] * ndim
         slc[ax] = shape[ax]
-        K = K + (lams[ax] * w_axis_means[ax]) * _as_f64(sym1d, dev).reshape(slc)
+        K = K + (lams[ax] * w_axis_means[ax]) * sym1d.reshape(slc)
     pair_idx = 0
     for i in range(ndim):
         for j in range(i + 1, ndim):
@@ -804,56 +755,41 @@ def _t_const_weight_symbol(shape, lams, w_axis_means, w_diag_means, dev):
             slc = [1] * ndim
             slc[i] = shape[i]
             slc[j] = shape[j]
-            K = K + _as_f64(term, dev).reshape(slc)
+            K = K + term.reshape(slc)
             pair_idx += 1
     return K
 
 
-def _t_rfft(x, workers):
-    if x.is_cuda:
-        return torch.fft.rfftn(x)
-    import scipy.fft as _sfft  # multithreaded pocketfft on CPU
-
-    return torch.from_numpy(_sfft.rfftn(x.numpy(), workers=workers))
-
-
-def _t_irfft(X, shape, workers):
-    if X.is_cuda:
-        return torch.fft.irfftn(X, s=shape)
-    import scipy.fft as _sfft
-
-    return torch.from_numpy(_sfft.irfftn(X.numpy(), s=shape, workers=workers))
-
-
 def _rfft_half(K):
     """The rfft half of a real, even Fourier symbol."""
-    return K[..., : K.shape[-1] // 2 + 1].contiguous()
+    return np.ascontiguousarray(K[..., : K.shape[-1] // 2 + 1])
 
 
-def _t_morozov_lambda_l2(field0_t, valid_t, sigma_pe_target, pe_ratio):
+def _morozov_lambda_l2(field0, valid, sigma_pe_target, pe_ratio):
     """Regularization weight by the discrepancy principle on the L2 problem
     (closed form in Fourier space): bisection on lambda until the cross-PE
     gradient noise of the solution matches ``sigma_pe_target``."""
-    shape = tuple(field0_t.shape)
+    shape = field0.shape
     ndim = len(shape)
     nw = _num_threads()
-    f_hat = _t_rfft(field0_t * valid_t, nw)
+    f_hat = sfft.rfftn(field0 * valid, workers=nw)
 
     def solve(lam_perp):
-        K = _t_const_weight_symbol(
+        K = _const_weight_symbol(
             shape,
             [lam_perp] * (ndim - 1) + [lam_perp * pe_ratio],
             [1.0] * ndim,
             [(1.0, 1.0)] * (ndim * (ndim - 1) // 2),
-            field0_t.device,
         )
-        return _t_irfft(f_hat / torch.clamp(_rfft_half(K), min=1e-12), shape, nw)
+        return sfft.irfftn(
+            f_hat / np.maximum(_rfft_half(K), 1e-12), s=shape, workers=nw
+        )
 
     lo, hi = 1e-3, 1e4
     best_lam = 1.0
     for _ in range(20):
         mid = float(np.sqrt(lo * hi))
-        gn = _t_cross_pe_grad_std(solve(mid))
+        gn = _cross_pe_grad_std(solve(mid))
         if abs(gn - sigma_pe_target) / max(sigma_pe_target, 1e-12) < 0.05:
             return mid
         if gn > sigma_pe_target:
@@ -864,28 +800,29 @@ def _t_morozov_lambda_l2(field0_t, valid_t, sigma_pe_target, pe_ratio):
     return best_lam
 
 
-def _t_pcg(matvec, psolve, b, x0, rtol, maxiter, *, row=None):
-    """``scipy.sparse.linalg.cg``, step for step, on torch vectors."""
+def _pcg(matvec, psolve, b, x0, rtol, maxiter):
+    """``scipy.sparse.linalg.cg``, step for step, with sums that do not go
+    through BLAS (whose threads would change the last bits)."""
 
     def dot(a, c):
-        return _tsum(a * c, row=row)
+        return float(np.sum(a * c))
 
-    x = x0.clone()
-    bnrm2 = float(torch.sqrt(dot(b, b)))
+    x = x0.copy()
+    bnrm2 = math.sqrt(dot(b, b))
     atol = rtol * bnrm2
     if bnrm2 == 0:
-        return b.clone()
-    r = b - matvec(x) if bool(torch.any(x != 0)) else b.clone()
+        return b.copy()
+    r = b - matvec(x) if np.any(x != 0) else b.copy()
     rho_prev, p = None, None
     for it in range(maxiter):
-        if float(torch.sqrt(dot(r, r))) < atol:
+        if math.sqrt(dot(r, r)) < atol:
             return x
         z = psolve(r)
         rho_cur = dot(r, z)
         if it > 0:
             p = p * (rho_cur / rho_prev) + z
         else:
-            p = z.clone()
+            p = z.copy()
         q = matvec(p)
         alpha = rho_cur / dot(p, q)
         x = x + alpha * p
@@ -894,7 +831,6 @@ def _t_pcg(matvec, psolve, b, x0, rtol, maxiter, *, row=None):
     return x
 
 
-@_blas_single_thread
 def _charbonnier_regularize(
     field0,
     valid_field,
@@ -903,7 +839,6 @@ def _charbonnier_regularize(
     n_artur=5,
     cg_maxiter=20,
     cg_tol=1e-4,
-    device="cpu",
     verbose=False,
 ):
     r"""Edge-preserving regularization of a PE-last field (Stage 3).
@@ -941,8 +876,6 @@ def _charbonnier_regularize(
         Conjugate-gradient iterations per IRLS step.
     cg_tol : float, optional
         Relative CG tolerance.
-    device : str, optional
-        Torch device with float64 support.
     verbose : bool, optional
         Log the IRLS progress.
 
@@ -955,7 +888,6 @@ def _charbonnier_regularize(
     -----
     The energy is convex and the iteration starts from ``field0``.
     """
-    dev = torch.device(device)
     shape = field0.shape
     ndim = field0.ndim
 
@@ -965,14 +897,14 @@ def _charbonnier_regularize(
     delta = tau * sigma_cross
     pe_ratio = (sigma_pe / max(sigma_cross, 1e-8)) ** 2
 
-    f0 = _as_f64(field0, dev)
-    valid_f = _as_f64(valid_field.astype(np.float64), dev)
+    f0 = np.ascontiguousarray(field0, dtype=np.float64)
+    valid_f = valid_field.astype(np.float64)
 
     def weight_fn(t):
         # Charbonnier IRLS weight: phi'(t) / (2 t)
-        return 1.0 / (delta * torch.sqrt(delta * delta + t * t))
+        return 1.0 / (delta * np.sqrt(delta * delta + t * t))
 
-    lam_perp = _t_morozov_lambda_l2(f0, valid_f, sigma_pe, pe_ratio)
+    lam_perp = _morozov_lambda_l2(f0, valid_f, sigma_pe, pe_ratio)
     lam_pe = lam_perp * pe_ratio
     lams = [lam_perp] * (ndim - 1) + [lam_pe]
     if verbose:
@@ -985,65 +917,69 @@ def _charbonnier_regularize(
         (i, j, d) for i in range(ndim) for j in range(i + 1, ndim) for d in (+1, -1)
     ]
 
-    u = f0.clone()
+    u = f0.copy()
     rhs = (valid_f * f0).reshape(-1)
 
     for it in range(n_artur):
         w_axis_list, w_axis_means = [], []
         for ax in range(ndim):
-            w = _slab_map(lambda v, ax=ax: weight_fn(_tdiff(v, ax)), u, (ax,))
+            w = _slab_map(lambda v, ax=ax: weight_fn(np.diff(v, axis=ax)), u, (ax,))
             w_axis_list.append((_slab_map(lambda v, ax=ax: lams[ax] * v, w, ()), ax))
-            w_axis_means.append(float(_tmean(w)))
+            w_axis_means.append(float(np.mean(w)))
 
         w_diag_list, means = [], []
         for ax0, ax1, direction in diag_pairs:
 
             def diag_weight(v, *, ax0=ax0, ax1=ax1, direction=direction):
-                dst, src = _t_diag_slices(v, ax0, ax1, direction)
+                dst, src = _diag_slices(v, ax0, ax1, direction)
                 return weight_fn((dst - src) / _SQRT2)
 
             w = _slab_map(diag_weight, u, (ax0, ax1))
             lam = np.sqrt(lams[ax0] * lams[ax1])
             lw = _slab_map(lambda v, lam=lam: (0.25 * lam) * v, w, ())
             w_diag_list.append((lw, ax0, ax1, direction))
-            means.append(float(_tmean(w)))
+            means.append(float(np.mean(w)))
         # (+1, -1) of each pair of axes
         w_diag_means = list(zip(means[0::2], means[1::2]))
 
         matvec = functools.partial(
-            _t_apply_artur_op,
+            _apply_artur_op,
             w_data=valid_f,
             w_axis=w_axis_list,
             w_diag=w_diag_list,
             shape=shape,
         )
-        symbol = _t_const_weight_symbol(shape, lams, w_axis_means, w_diag_means, dev)
+        symbol = _const_weight_symbol(shape, lams, w_axis_means, w_diag_means)
         precond = functools.partial(
             _fft_precond,
-            inv_sym=_rfft_half(1.0 / torch.clamp(symbol, min=1e-8)),
+            inv_sym=_rfft_half(1.0 / np.maximum(symbol, 1e-8)),
             shape=shape,
             workers=_num_threads(),
         )
 
-        u_new = _t_pcg(
-            matvec, precond, rhs, u.reshape(-1), cg_tol, cg_maxiter, row=shape[-1]
-        ).reshape(shape)
-        change = float(torch.sqrt(_tmean((u_new - u) ** 2)))
+        u_new = _pcg(matvec, precond, rhs, u.reshape(-1), cg_tol, cg_maxiter).reshape(
+            shape
+        )
+        change = math.sqrt(float(np.mean((u_new - u) ** 2)))
         u = u_new
         if verbose:
             logger.info(
                 f"  IRLS {it + 1}/{n_artur}: change={change:.5f} "
-                f"xPE_noise={_t_cross_pe_grad_std(u):.4f}"
+                f"xPE_noise={_cross_pe_grad_std(u):.4f}"
             )
         if change < 1e-5:
             break
 
-    return u.cpu().numpy()
+    return u
 
 
 def _fft_precond(r, *, inv_sym, shape, workers):
     """The constant-weight Fourier preconditioner applied to the vector ``r``."""
-    out = _t_irfft(_t_rfft(r.reshape(shape), workers) * inv_sym, shape, workers)
+    out = sfft.irfftn(
+        sfft.rfftn(r.reshape(shape), workers=workers) * inv_sym,
+        s=shape,
+        workers=workers,
+    )
     return out.reshape(-1)
 
 
@@ -1052,51 +988,10 @@ def _fft_precond(r, *, inv_sym, shape, workers):
 # ============================================================================
 # The field descends the sum of squared differences (SSD) between the two
 # corrected images, each obtained by the sum-conserving pullback of Stage 5
-# written in torch. Each step's gradient is smoothed by an anisotropic
-# Gaussian (the fluid regularization) and scaled so that the largest field
-# change is the level's maximum step; every ``_DENOISE_EVERY`` steps the field
-# goes through an edge-aware diffusion. Coarse levels first.
-
-_GAUSS_KERNELS = {}
-
-
-def _gaussian_t(x, sigmas, *, order=None):
-    """``_gaussian_mt`` on a torch tensor, on its device: separable,
-    edge-replicated, truncated at 4 sigma as SciPy's.
-
-    The accumulation is float32 (SciPy's is float64), so the result equals
-    ``_gaussian_mt`` to rounding. Each axis is one 2-D convolution with a
-    k x 1 kernel over a batch of slices."""
-    nd = x.ndim
-    y = x if nd == 3 else x.reshape((1,) * (3 - nd) + tuple(x.shape))
-    off = 3 - nd
-    for ax in range(nd) if order is None else order:
-        sg = float(sigmas[ax])
-        if not sg > 1e-15:
-            continue
-        key = (sg, str(x.device), x.dtype)
-        w = _GAUSS_KERNELS.get(key)
-        if w is None:
-            r = int(4.0 * sg + 0.5)
-            k = np.exp(-0.5 / (sg * sg) * np.arange(-r, r + 1, dtype=np.float64) ** 2)
-            w = _GAUSS_KERNELS[key] = torch.as_tensor(
-                k / k.sum(), dtype=x.dtype, device=x.device
-            )
-        r = (w.numel() - 1) // 2
-        a = ax + off
-        if a == 2:  # along the last axis: slices are (B, 1, H, W)
-            z = F.conv2d(
-                F.pad(y.unsqueeze(1), (r, r, 0, 0), mode="replicate"),
-                w.view(1, 1, 1, -1),
-            )
-            y = z.squeeze(1)
-        else:  # bring the axis to H, the other leading one to the batch
-            z = (y if a == 1 else y.transpose(0, 1)).unsqueeze(1)
-            z = F.conv2d(
-                F.pad(z, (0, 0, r, r), mode="replicate"), w.view(1, 1, -1, 1)
-            ).squeeze(1)
-            y = z if a == 1 else z.transpose(0, 1)
-    return y.reshape(x.shape)
+# (``dipy.align.sucor_kernels``). Each step's gradient is smoothed by an
+# anisotropic Gaussian (the fluid regularization) and scaled so that the
+# largest field change is the level's maximum step; every ``_DENOISE_EVERY``
+# steps the field goes through an edge-aware diffusion. Coarse levels first.
 
 
 def _gaussian_mt(x, sigmas, *, order=None):
@@ -1106,8 +1001,6 @@ def _gaussian_mt(x, sigmas, *, order=None):
     The code per line is the same, so the bits are the same. ``order``: the
     axes in the order they are filtered (default 0, 1, ...; the intermediate
     results are rounded to ``x.dtype``, so the order is part of the result)."""
-    from scipy.ndimage import gaussian_filter1d
-
     pool, nt = _pool()
     cur, out = x, None
     for ax in range(x.ndim) if order is None else order:
@@ -1152,10 +1045,16 @@ def _block_sub(v, ss):
 
 
 def _upsample(f, target):
-    ft = torch.from_numpy(f)[None, None]
-    return F.interpolate(ft, size=list(target), mode="trilinear", align_corners=True)[
-        0, 0
-    ].numpy()
+    """Trilinear resampling of a float32 volume onto a grid of shape
+    ``target`` with the same corner voxels."""
+    f = np.ascontiguousarray(f, dtype=np.float32)
+    out = np.empty(tuple(target), dtype=np.float32)
+    _on_blocks(
+        lambda lo, hi: upsample_trilinear(f, out[lo:hi], lo, out.shape[0]),
+        out.shape[0],
+        size=8,
+    )
+    return out
 
 
 def _pm_denoise(u, axes, delta, *, n_it=4, dt=0.2):
@@ -1164,85 +1063,29 @@ def _pm_denoise(u, axes, delta, *, n_it=4, dt=0.2):
     ``1 / sqrt(1 + (d / delta)^2)``.
 
     Flat regions diffuse while sharp displacement edges (air-tissue
-    boundaries) are kept; the PE axis is left untouched. ``u``: torch tensor;
-    a new tensor is returned."""
-    if u.device.type == "cpu":
-        # NumPy's operations (torch.sqrt is not correctly rounded in every
-        # build, so NumPy keeps the field the same on every platform), on
-        # slabs in threads: a slab is cut along an axis other than the one
-        # differenced, so it needs no neighbors.
-        pool, nt = _pool()
-        un = u.numpy()
-        nd = un.ndim
-        for _ in range(n_it):
-            upd = np.zeros_like(un)
-            for ax in axes:
-                lo = [slice(None)] * nd
-                lo[ax] = slice(0, -1)
-                hi = [slice(None)] * nd
-                hi[ax] = slice(1, None)
-
-                def job(sl, *, un=un, upd=upd, ax=ax, lo=tuple(lo), hi=tuple(hi)):
-                    d = np.diff(un[sl], axis=ax)
-                    flux = (1.0 / np.sqrt(1.0 + (d / delta) ** 2)) * d
-                    up = upd[sl]
-                    up[lo] += flux
-                    up[hi] -= flux
-
-                list(pool.map(job, _slabs(un.shape, ax, nt)))
-            un = un + dt * upd
-        return torch.from_numpy(un)
+    boundaries) are kept; the PE axis is left untouched. Runs on slabs in
+    threads: a slab is cut along an axis other than the one differenced, so
+    it needs no neighbors. A new array is returned."""
+    pool, nt = _pool()
+    nd = u.ndim
     for _ in range(n_it):
-        upd = torch.zeros_like(u)
+        upd = np.zeros_like(u)
         for ax in axes:
-            d = u.diff(dim=ax)
-            flux = torch.rsqrt(1.0 + (d / delta) ** 2) * d
-            m = d.shape[ax]
-            upd.narrow(ax, 0, m).add_(flux)
-            upd.narrow(ax, 1, m).sub_(flux)
+            lo = [slice(None)] * nd
+            lo[ax] = slice(0, -1)
+            hi = [slice(None)] * nd
+            hi[ax] = slice(1, None)
+
+            def job(sl, *, u=u, upd=upd, ax=ax, lo=tuple(lo), hi=tuple(hi)):
+                d = np.diff(u[sl], axis=ax)
+                flux = (1.0 / np.sqrt(1.0 + (d / delta) ** 2)) * d
+                up = upd[sl]
+                up[lo] += flux
+                up[hi] -= flux
+
+            list(pool.map(job, _slabs(u.shape, ax, nt)))
         u = u + dt * upd
     return u
-
-
-def _cdf_lines(img_lines):
-    """Cumulative sums along the lines: (N, n) -> (N, n + 1)."""
-    N, n = img_lines.shape
-    cdf = torch.zeros(N, n + 1, device=img_lines.device, dtype=img_lines.dtype)
-    cdf[:, 1:] = torch.cumsum(torch.clamp(img_lines, min=0.0), dim=1)
-    return cdf
-
-
-def _left_index(me, n):
-    """Index (as float) of the voxel edge left of each mapped edge, and
-    f + 0.5: what ``searchsorted(arange(n + 1) - 0.5, me).clamp(1, n) - 1``
-    returns, without the search.
-
-    With f = floor(me), the first edge not below me is f + 1 if
-    me <= f + 0.5 and f + 2 otherwise; f + 0.5 is exact in floating point and
-    so is the comparison. (Not floor(me + 0.5): in float32 that lands on the
-    wrong side of an integer boundary for edges on or near the grid, which is
-    everywhere the displacement is zero, and the refinement amplifies the
-    difference.)"""
-    f = torch.floor(me)
-    thr = f + 0.5
-    f.add_(me > thr).clamp_(0, n - 1)
-    return f, thr
-
-
-def _pullback_cached(cdf, mapped_edges, lo, hi):
-    """Differentiable mass-conserving CDF pullback of the lines whose CDF is
-    ``cdf`` (differentiable in ``mapped_edges`` and ``cdf``)."""
-    n = cdf.shape[1] - 1
-    me = torch.clamp(mapped_edges, lo, hi)
-    with torch.no_grad():
-        f, _ = _left_index(me, n)
-        x_l = f - 0.5
-        il = f.long()
-    c_l = torch.gather(cdf, 1, il)
-    c_r = torch.gather(cdf, 1, il + 1)
-    w = me - x_l  # the edges are one voxel apart: no division
-    cm = c_l + w * (c_r - c_l)
-    return torch.abs(cm[:, 1:] - cm[:, :-1])
 
 
 class _FluidSSD:
@@ -1254,274 +1097,155 @@ class _FluidSSD:
 
     def __init__(self, a_pe, *, b_pe=None):
         self.shape = tuple(a_pe.shape)
-        self.n = n = self.shape[-1]
-        self.N = N = int(np.prod(self.shape[:-1]))
-        dt, dev = a_pe.dtype, a_pe.device
-        self.cdf_a = _cdf_lines(a_pe.reshape(N, n))
-        self.cdf_b = None if b_pe is None else _cdf_lines(b_pe.reshape(N, n))
-        orig = torch.arange(n + 1, device=dev, dtype=dt) - 0.5
-        self.lo, self.hi = float(orig[0]), float(orig[-1])
-        self.edges = orig.unsqueeze(0)
-        self.den = 4.0 * N * n
-        self.g0 = torch.ones((), device=dev, dtype=dt) / self.den
+        self.n = self.shape[-1]
+        self.N = int(np.prod(self.shape[:-1]))
+        self.cdf_a = self._cdf(a_pe)
+        self.cdf_b = None if b_pe is None else self._cdf(b_pe)
+        self.den = 4.0 * self.N * self.n
+        self._line_ssd = np.empty(self.N, dtype=np.float64)
 
-    def _edges_field(self, U):
-        """Voxel-center displacements (N, n) -> voxel-edge displacements
-        (N, n + 1)."""
-        N, n = U.shape[0], self.n
-        ue = torch.empty(N, n + 1, device=U.device, dtype=U.dtype)
-        mid = ue[:, 1:-1]
-        mid.copy_(U[:, :-1]).add_(U[:, 1:]).mul_(0.5)
-        # The two FOV-end edges take the displacement of the interior edge
-        # next to them, not of the end voxel: the interior edge averages
-        # cancel the alternating component (+a, -a, ...) of a line, and end
-        # edges that followed the end voxel would let the data at the FOV ends
-        # drive that component along the whole line. Lines of 2 voxels have
-        # no interior edge to copy and keep the end voxels.
-        if n > 2:
-            ue[:, 0] = ue[:, 1]
-            ue[:, -1] = ue[:, -2]
-        else:
-            ue[:, 0] = U[:, 0]
-            ue[:, -1] = U[:, -1]
-        return ue
+    def _cdf(self, img):
+        lines = np.ascontiguousarray(img).reshape(self.N, self.n)
+        cdf = np.empty((self.N, self.n + 1), dtype=lines.dtype)
+        _on_blocks(lambda lo, hi: cdf_lines(lines[lo:hi], cdf[lo:hi]), self.N)
+        return cdf
 
-    def _half(self, cdf, raw):
-        """One arm: (differences of the CDF at the mapped edges ``raw``, the
-        CDF's slope there, where ``raw`` is inside the field of view)."""
-        n = self.n
-        me = torch.clamp(raw, self.lo, self.hi)
-        f, buf = _left_index(me, n)
-        il = f.long()
-        torch.sub(f, 0.5, out=buf)  # x_l
-        torch.sub(me, buf, out=buf)  # w
-        c_l = torch.gather(cdf, 1, il)
-        slope = torch.gather(cdf[:, 1:], 1, il).sub_(c_l)
-        buf.mul_(slope).add_(c_l)  # CDF at the mapped edges
-        D = buf[:, 1:] - buf[:, :-1]
-        # eq: inside the clamp, where its gradient is 1
-        return D, slope, raw.eq(me)
-
-    def _back(self, D, slope, mask, per):
-        N, n = D.shape[0], self.n
-        gD = torch.sgn(D).mul_(per)
-        gc = torch.zeros(N, n + 1, device=D.device, dtype=D.dtype)
-        gc[:, 1:] = gD
-        gc[:, :-1].sub_(gD)
-        return gc.mul_(slope).mul_(mask)
-
-    def _rows(self, U, cdf_a, cdf_b):
-        """(residual a - b, gradient) of a block of lines; every operation is
-        per line."""
-        N, n = U.shape[0], self.n
-        ue = self._edges_field(U)
-        Da, sa, ma = self._half(cdf_a, self.edges + ue)
-        Db, sb, mb = self._half(cdf_b, self.edges - ue)
-        res = Da.abs() - Db.abs()
-        per = res.mul(2.0).mul_(self.g0)
-        gue = self._back(Da, sa, ma, per).add_(self._back(Db, sb, mb, per))
-        g = torch.zeros(N, n, device=U.device, dtype=U.dtype)
-        extrap = n > 2
-        if extrap:
-            # adjoint of the FOV-end edges of _edges_field: they are copies of
-            # the interior edges next to them
-            gue = gue.clone()
-            gue[:, 1].add_(gue[:, 0])
-            gue[:, -2].add_(gue[:, -1])
-        h = gue[:, 1:-1] * 0.5
-        g[:, :-1] = h
-        g[:, 1:].add_(h)
-        if not extrap:
-            g[:, 0].add_(gue[:, 0])
-            g[:, -1].add_(gue[:, -1])
-        return res, g
+    def _lines(self, u):
+        return np.ascontiguousarray(u, dtype=self.cdf_a.dtype).reshape(self.N, self.n)
 
     def value_grad(self, u):
-        """(SSD as a 0-d tensor, gradient with u's shape), written out (no
-        autograd graph). ``u``: contiguous, PE last.
+        """(SSD, gradient with u's shape). ``u``: PE last."""
+        g = np.empty((self.N, self.n), dtype=self.cdf_a.dtype)
+        lines, ssd = self._lines(u), self._line_ssd
 
-        On the CPU the lines are processed in blocks on the thread pool: many
-        of the operations here
-        (gathers, strided copies) are serial in torch, and a pass over the
-        whole volume per operation is bound by memory bandwidth, where a block
-        stays in cache. The values do not depend on the blocks; the SSD is
-        summed over the whole residual."""
-        N, n = self.N, self.n
-        U = u.reshape(N, n)
-        rows = _BLOCK_LINES
-        if u.device.type != "cpu" or N <= 2 * rows or _num_threads() == 1:
-            res, g = self._rows(U, self.cdf_a, self.cdf_b)
-            return (res**2).sum() / self.den, g.reshape(self.shape)
-        pool, nt = _pool()
-        nt = min(nt, _BLOCK_WORKERS)  # more threads contend (GIL, memory)
-        res = torch.empty(N, n, dtype=u.dtype)
-        g = torch.empty(N, n, dtype=u.dtype)
-        cuts = _cuts(N, nt)
+        def job(lo, hi):
+            ssd_grad(
+                self.cdf_a[lo:hi],
+                self.cdf_b[lo:hi],
+                lines[lo:hi],
+                g[lo:hi],
+                ssd[lo:hi],
+                self.den,
+            )
 
-        def job(i):
-            for r0 in range(cuts[i], cuts[i + 1], rows):
-                sl = slice(r0, min(r0 + rows, cuts[i + 1]))
-                res[sl], g[sl] = self._rows(U[sl], self.cdf_a[sl], self.cdf_b[sl])
+        _on_blocks(job, self.N)
+        return float(ssd.sum()) / self.den, g.reshape(self.shape)
 
-        list(pool.map(job, range(nt)))
-        return (res**2).sum() / self.den, g.reshape(self.shape)
-
-    def _residual(self, u, b_pe, *, rows=slice(None)):
-        """Difference of the two corrected images on the lines ``rows``, with
-        the PE- image given; differentiable in ``u`` and ``b_pe``."""
-        n = self.n
-        ue = self._edges_field(u.reshape(-1, n))
-        ca = _pullback_cached(self.cdf_a[rows], self.edges + ue, self.lo, self.hi)
-        cb = _pullback_cached(
-            _cdf_lines(b_pe.reshape(-1, n)), self.edges - ue, self.lo, self.hi
-        )
-        return ca - cb
-
-    def value_autograd(self, u, b_pe):
-        """SSD with the PE- image given at each step (joint motion), by
-        autograd."""
-        return (self._residual(u, b_pe) ** 2).sum() / self.den
-
-    def value_grad_motion(self, u, pe, vol, world, spacing, rot, shift):
-        """SSD when the PE- image is ``vol`` moved rigidly: sampled, for the
-        point x of ``world``, at the voxel coordinates
+    def value_grad_motion(self, u, pe, vol, rot, shift, spacing, step, origin):
+        """SSD when the PE- image is ``vol`` moved rigidly: for the voxel
+        with index ``i`` of the level's grid, at the point
+        ``x = i * step + origin``, ``vol`` at the voxel coordinates
         ``(rot @ x + shift) / spacing`` (the pullback out(x) = vol(A x)).
-        ``u``: PE last; ``world``: (X, Y, Z, 3), original orientation, ``pe``
-        its PE axis. Returns (SSD, gradient in ``u``, in ``rot``, in
-        ``shift``).
+        ``u``: PE last; ``vol``: original orientation, ``pe`` its PE axis.
+        Returns (SSD, gradient in ``u``, in ``rot``, in ``shift``)."""
+        g = np.empty((self.N, self.n), dtype=self.cdf_a.dtype)
+        line_motion = np.empty((self.N, 12), dtype=np.float64)
 
-        Below the SSD every operation is per voxel or per line, so the volume
-        is differentiated in slabs on the thread pool, one slab per thread
-        (more, smaller slabs contend for the GIL). The values do not depend on the
-        slabs: the SSD and the two motion gradients are summed over the whole
-        volume."""
-        n, lead = self.n, self.shape[0]
-        per = self.N // lead  # lines per index of the leading axis
-        ax = 0 if pe != 0 else 1  # that axis in the original orientation
-        res = torch.empty(self.N, n, dtype=u.dtype, device=u.device)
-        gu = torch.empty_like(u)
-        gy = torch.empty_like(world)
-        grot = torch.empty(*world.shape, 3, dtype=world.dtype, device=world.device)
+        lines, ssd = self._lines(u), self._line_ssd
+        vol = np.ascontiguousarray(vol, dtype=self.cdf_a.dtype)
+        rot, shift, spacing, step, origin = (
+            np.ascontiguousarray(v, dtype=np.float64)
+            for v in (rot, shift, spacing, step, origin)
+        )
 
-        def job(sl):
-            m = sl.stop - sl.start
-            rows = slice(sl.start * per, sl.stop * per)
-            w = world.narrow(ax, sl.start, m)
-            j = ((w[..., None, :] * rot).sum(-1) + shift) / spacing
-            with torch.enable_grad():
-                ub = u[sl].requires_grad_(True)
-                j.requires_grad_(True)
-                b = torch.movedim(_sample_coords(vol, j), pe, -1)
-                r = self._residual(ub, b, rows=rows)
-                gu[sl], gj = torch.autograd.grad((r**2).sum() / self.den, [ub, j])
-            res[rows] = r.detach()
-            # adjoint of the affine map, up to the sums over the volume
-            g = gj / spacing
-            gy.narrow(ax, sl.start, m).copy_(g)
-            grot.narrow(ax, sl.start, m).copy_(g[..., None] * w[..., None, :])
+        def job(lo, hi):
+            ssd_grad_motion(
+                self.cdf_a[lo:hi],
+                lines[lo:hi],
+                vol,
+                rot,
+                shift,
+                spacing,
+                step,
+                origin,
+                pe,
+                lo,
+                self.shape[1],
+                g[lo:hi],
+                ssd[lo:hi],
+                line_motion[lo:hi],
+                self.den,
+            )
 
-        nt = _num_threads()
-        with torch.no_grad():
-            if u.device.type != "cpu" or nt == 1:
-                job(slice(0, lead))
-            else:
-                cuts = _cuts(lead, min(lead, nt))
-                pool, _ = _pool()
-                list(pool.map(job, map(slice, cuts[:-1], cuts[1:])))
-            ssd = (res**2).sum() / self.den
-            return ssd, gu, grot.sum_to_size(3, 3), gy.sum_to_size(3)
+        _on_blocks(job, self.N)
+        gm = line_motion.sum(axis=0)
+        ssd = float(ssd.sum()) / self.den
+        return ssd, g.reshape(self.shape), gm[3:].reshape(3, 3), gm[:3]
 
 
 # -- joint motion (Stage 0) --------------------------------------------------
 
 
-def _rigid_from_params_t(rot, trans, center, pe_axis):
-    """4x4 world transform (torch) from a rotation vector ``rot`` [3] and the
+def _rotation(w):
+    """Rotation matrix of the rotation vector ``w`` and its derivatives:
+    ``dR[k]`` is the derivative in ``w[k]``."""
+    w = np.asarray(w, dtype=np.float64)
+    th2 = float(w @ w)
+    K = np.array([[0.0, -w[2], w[1]], [w[2], 0.0, -w[0]], [-w[1], w[0], 0.0]])
+    if th2 < 1e-8:  # series of sin(t) / t and (1 - cos(t)) / t^2
+        a, b = 1 - th2 / 6, 0.5 - th2 / 24
+        da, db = -w / 3, -w / 12
+    else:
+        th = math.sqrt(th2)
+        a, b = math.sin(th) / th, (1 - math.cos(th)) / th2
+        da = w * (th * math.cos(th) - math.sin(th)) / (th2 * th)
+        db = w * (th * math.sin(th) - 2 * (1 - math.cos(th))) / (th2 * th2)
+    K2 = K @ K
+    R = np.eye(3) + a * K + b * K2
+    dR = np.empty((3, 3, 3))
+    for k in range(3):
+        E = np.zeros((3, 3))
+        i, j = (k + 1) % 3, (k + 2) % 3
+        E[j, i], E[i, j] = 1.0, -1.0
+        dR[k] = da[k] * K + a * E + db[k] * K2 + b * (E @ K + K @ E)
+    return R, dR
+
+
+def _rigid_from_params(rot, trans, center, pe_axis):
+    """4x4 world transform from a rotation vector ``rot`` [3] and the
     cross-PE translation ``trans`` [2], rotating about ``center``."""
-    w = rot
-    th2 = (w * w).sum()
-    K = torch.zeros(3, 3, dtype=rot.dtype)
-    K = K.index_put(
-        (torch.tensor([0, 0, 1, 1, 2, 2]), torch.tensor([1, 2, 0, 2, 0, 1])),
-        torch.stack([-w[2], w[1], w[2], -w[0], -w[1], w[0]]),
-    )
-    th = torch.sqrt(th2 + 1e-30)
-    a = torch.where(th2 < 1e-8, 1 - th2 / 6, torch.sin(th) / th)
-    b = torch.where(th2 < 1e-8, 0.5 - th2 / 24, (1 - torch.cos(th)) / (th2 + 1e-30))
-    R = (
-        torch.eye(3, dtype=rot.dtype)
-        + a * K
-        + b * (K[:, :, None] * K[None, :, :]).sum(1)
-    )
+    R, _ = _rotation(rot)
+    c = np.asarray(center, dtype=np.float64)
+    t = np.zeros(3)
+    t[[k for k in range(3) if k != pe_axis]] = trans
+    A = np.eye(4)
+    A[:3, :3] = R
+    A[:3, 3] = t + c - R @ c
+    return A
+
+
+def _rigid_param_grads(rot, center, pe_axis, g_rot, g_shift):
+    """Gradients in the rotation vector and the cross-PE translation of
+    ``_rigid_from_params``, from the gradients ``g_rot`` and ``g_shift`` in
+    the rotation matrix and the translation of the transform."""
+    _, dR = _rotation(rot)
+    c = np.asarray(center, dtype=np.float64)
+    # the translation of the transform is t + c - R c
+    G = g_rot - np.outer(g_shift, c)
     cross = [k for k in range(3) if k != pe_axis]
-    t = torch.zeros(3, dtype=rot.dtype).index_put((torch.tensor(cross),), trans)
-    c = torch.as_tensor(center, dtype=rot.dtype)
-    top = torch.cat([R, (t + c - (R * c).sum(1))[:, None]], dim=1)
-    return torch.cat(
-        [top, torch.tensor([[0.0, 0.0, 0.0, 1.0]], dtype=rot.dtype)], dim=0
-    )
+    return np.array([np.sum(G * dR[k]) for k in range(3)]), g_shift[cross]
 
 
-def _trilinear_t(vol_t, j):
-    """Trilinear interpolation of ``vol_t`` at voxel coordinates ``j``
-    (..., 3), zero outside: ``F.grid_sample`` from gathers, for devices
-    without the 3-D sampler. Differentiable in ``j`` and ``vol_t``."""
-    shp = j.shape[:-1]
-    j = j.reshape(-1, 3)
-    n = vol_t.shape
-    base = torch.floor(j).detach()
-    f = j - base
-    i0 = base.long()
-    flat = vol_t.reshape(-1)
-    out = None
-    for da in (0, 1):
-        for db in (0, 1):
-            for dc in (0, 1):
-                ia, ib, ic = i0[:, 0] + da, i0[:, 1] + db, i0[:, 2] + dc
-                ok = (
-                    (ia >= 0)
-                    & (ia < n[0])
-                    & (ib >= 0)
-                    & (ib < n[1])
-                    & (ic >= 0)
-                    & (ic < n[2])
-                )
-                w = (
-                    (f[:, 0] if da else 1 - f[:, 0])
-                    * (f[:, 1] if db else 1 - f[:, 1])
-                    * (f[:, 2] if dc else 1 - f[:, 2])
-                ) * ok
-                v = flat[
-                    (ia.clamp(0, n[0] - 1) * n[1] + ib.clamp(0, n[1] - 1)) * n[2]
-                    + ic.clamp(0, n[2] - 1)
-                ]
-                out = w * v if out is None else out + w * v
-    return out.reshape(shp)
+class _Adam:
+    """Adam (Kingma and Ba, 2015) on a few small parameter arrays, each with
+    its own step size. The arrays are updated in place."""
 
+    def __init__(self, params, lrs, *, beta1=0.9, beta2=0.999, eps=1e-8):
+        self.params, self.lrs = params, lrs
+        self.beta1, self.beta2, self.eps = beta1, beta2, eps
+        self.m = [np.zeros_like(p) for p in params]
+        self.v = [np.zeros_like(p) for p in params]
+        self.t = 0
 
-def _rigid_parts(A, like):
-    """Rotation and translation of the 4x4 transform ``A``, with the dtype and
-    device of ``like``. Differentiable in ``A``."""
-    # the dtype, then the device (in two steps: MPS cannot hold the float64 on
-    # the way)
-    rot = A[:3, :3].to(like.dtype).to(like.device)
-    return rot, A[:3, 3].to(like.dtype).to(like.device)
-
-
-def _sample_coords(vol_t, j):
-    """``vol_t`` interpolated at the voxel coordinates ``j`` (..., 3);
-    trilinear, zero outside. Differentiable in ``j``."""
-    if vol_t.device.type == "mps":  # no 3-D grid_sample there
-        return _trilinear_t(vol_t, j.to(vol_t.dtype))
-    n = torch.as_tensor(vol_t.shape, dtype=j.dtype, device=j.device)
-    g = (2 * j / (n - 1) - 1).flip(-1).to(vol_t.dtype)
-    return F.grid_sample(
-        vol_t[None, None],
-        g[None],
-        mode="bilinear",
-        padding_mode="zeros",
-        align_corners=True,
-    )[0, 0]
+    def step(self, grads):
+        self.t += 1
+        c1 = 1 - self.beta1**self.t
+        c2 = math.sqrt(1 - self.beta2**self.t)
+        for p, g, lr, m, v in zip(self.params, grads, self.lrs, self.m, self.v):
+            m += (1 - self.beta1) * (g - m)
+            v *= self.beta2
+            v += (1 - self.beta2) * g * g
+            p -= (lr / c1) * m / (np.sqrt(v) / c2 + self.eps)
 
 
 # -- one level, all levels ---------------------------------------------------
@@ -1529,8 +1253,8 @@ def _sample_coords(vol_t, j):
 
 def _run_level(
     field_lv,
-    lr_t,
-    rl_t,
+    lr_lv,
+    rl_lv,
     pe_axis,
     n_steps,
     sigma_cross,
@@ -1540,16 +1264,18 @@ def _run_level(
     momentum,
     patience,
     motion=None,
+    device="cpu",
 ):
     """Fluid-regularized gradient descent on the CDF-SSD of one level.
 
-    ``field_lv``: float32 field of the level, original orientation; ``lr_t``,
-    ``rl_t``: the level's images (torch, on the device the level runs on).
-    ``motion``: for a rigid motion of the PE- image estimated with the field
-    (see ``_fluid_refine``), the tuple (function returning the current
-    estimate's rotation and translation, the PE- volume they move, the world
-    coordinates of the level's voxels, the volume's voxel size, optimizer
-    that steps the estimate).
+    ``field_lv``: float32 field of the level, original orientation; ``lr_lv``,
+    ``rl_lv``: the level's images (float32). ``motion``: for a rigid motion
+    of the PE- image estimated with the field (see ``_fluid_refine``), a dict
+    with the rotation vector ``rot`` and the cross-PE translation ``trans``
+    (both updated in place), the ``center`` they rotate about, the PE- volume
+    ``vol`` they move and its voxel size ``spacing``, the voxel size ``step``
+    and first voxel center ``origin`` of the level's grid, and the optimizer
+    ``opt`` that steps the two parameters.
 
     The step direction is a heavy-ball average of the gradients,
     ``m <- momentum * m + g``, carried across the denoise steps. The level
@@ -1557,19 +1283,15 @@ def _run_level(
     ``patience`` steps, and at most ``_STAGE4_MAX_SCALE`` times the schedule's
     ``n_steps``: the number of steps is set by convergence.
 
-    On the CPU the field does not depend on the thread count. On another
-    device every step stays on the device; the smoothing is then a float32
-    convolution and the result agrees with the CPU's to rounding, amplified by
-    the iteration. Returns (field, diagnostics)."""
-    dev = lr_t.device
-    cpu = dev.type == "cpu"
+    On the CPU the field does not depend on the thread count. With
+    ``device="webgpu"`` every step of a level without motion runs on the GPU
+    and the result agrees with the CPU's to rounding, amplified by the
+    iteration. Returns (field, diagnostics)."""
     ndim = field_lv.ndim
     pe = pe_axis % ndim
-    a_pe = torch.movedim(lr_t, pe, -1)
-    b_pe = torch.movedim(rl_t, pe, -1)
-    u = torch.from_numpy(
-        np.array(np.moveaxis(field_lv, pe, -1), dtype=np.float32, order="C")
-    ).to(dev)
+    a_pe = np.ascontiguousarray(np.moveaxis(lr_lv, pe, -1), dtype=np.float32)
+    b_pe = np.ascontiguousarray(np.moveaxis(rl_lv, pe, -1), dtype=np.float32)
+    u = np.array(np.moveaxis(field_lv, pe, -1), dtype=np.float32, order="C")
     # position, PE last, of each original axis: the smoothing and the denoise
     # visit the axes in the original order (the intermediate rounding makes
     # the order part of the result)
@@ -1582,56 +1304,78 @@ def _run_level(
     delta = max(_DENOISE_TAU * _cross_pe_grad_std(np.moveaxis(field_lv, pe, -1)), 0.05)
 
     max_steps = int(n_steps * _STAGE4_MAX_SCALE)
-
-    fs = _FluidSSD(a_pe, b_pe=None if motion is not None else b_pe)
-    if motion is not None:
-        rigid, vol, world, spacing, motion_opt = motion
-
-    ssd0 = ssd_last = None
     t0 = time.time()
-    nit = 0
-    m_acc = None
-    best_ssd, since_best = float("inf"), 0
-    for step in range(max_steps):
-        if motion is None:
-            with torch.no_grad():
-                ssd, g = fs.value_grad(u)
-        else:
-            motion_opt.zero_grad()
-            rot, shift = rigid()
-            ssd, g, grot, gshift = fs.value_grad_motion(
-                u, pe, vol, world, spacing, rot.detach(), shift.detach()
-            )
-            # on to the motion parameters
-            torch.autograd.backward([rot, shift], [grot, gshift])
-            motion_opt.step()
-        ssd_last = float(ssd)
-        if step == 0:
-            ssd0 = ssd_last  # the first step's value is the start's
+    fs = _FluidSSD(a_pe, b_pe=None if motion is not None else b_pe)
 
-        with torch.no_grad():
-            m_acc = g if m_acc is None else m_acc.mul_(momentum).add_(g)
-            if cpu:
-                gs = torch.from_numpy(_gaussian_mt(m_acc.numpy(), sig, order=pos))
+    if device == "webgpu" and motion is None:
+        u, ssd0, ssd_last, nit = sucor_webgpu.run_level(
+            fs.cdf_a,
+            fs.cdf_b,
+            u,
+            sigmas=sig,
+            order=pos,
+            denoise_axes=pm_axes,
+            delta=delta,
+            max_step=max_step,
+            max_steps=max_steps,
+            momentum=momentum,
+            patience=patience,
+            tol=_STAGE4_TOL,
+            denoise_every=_DENOISE_EVERY,
+            denoise_iters=_DENOISE_ITERS,
+        )
+    else:
+        ssd0 = ssd_last = None
+        nit = 0
+        m_acc = None
+        best_ssd, since_best = float("inf"), 0
+        for step in range(max_steps):
+            if motion is None:
+                ssd_last, g = fs.value_grad(u)
             else:
-                gs = _gaussian_t(m_acc, sig, order=pos)
-            # a NumPy float32 scalar: the step scale below is float32 arithmetic
-            g_max = gs.abs().max().cpu().numpy()[()]
+                A = _rigid_from_params(
+                    motion["rot"], motion["trans"], motion["center"], pe
+                )
+                ssd_last, g, g_rot, g_shift = fs.value_grad_motion(
+                    u,
+                    pe,
+                    motion["vol"],
+                    A[:3, :3],
+                    A[:3, 3],
+                    motion["spacing"],
+                    motion["step"],
+                    motion["origin"],
+                )
+                motion["opt"].step(
+                    _rigid_param_grads(
+                        motion["rot"], motion["center"], pe, g_rot, g_shift
+                    )
+                )
+            if step == 0:
+                ssd0 = ssd_last  # the first step's value is the start's
+
+            if m_acc is None:
+                m_acc = g
+            else:
+                m_acc *= np.float32(momentum)
+                m_acc += g
+            gs = _gaussian_mt(m_acc, sig, order=pos)
+            g_max = np.abs(gs).max()
             if g_max > 1e-12:
-                gs.mul_(float(max_step / g_max))
+                gs *= np.float32(max_step) / g_max
             u -= gs
             if (step + 1) % _DENOISE_EVERY == 0:
                 u = _pm_denoise(u, pm_axes, delta, n_it=_DENOISE_ITERS)
 
-        nit = step + 1
-        if ssd_last < best_ssd * (1.0 - _STAGE4_TOL):
-            best_ssd, since_best = ssd_last, 0
-        else:
-            since_best += 1
-        if since_best >= patience:
-            break
+            nit = step + 1
+            if ssd_last < best_ssd * (1.0 - _STAGE4_TOL):
+                best_ssd, since_best = ssd_last, 0
+            else:
+                since_best += 1
+            if since_best >= patience:
+                break
 
-    out = np.ascontiguousarray(torch.movedim(u.detach(), -1, pe).cpu().numpy())
+    out = np.ascontiguousarray(np.moveaxis(u, -1, pe))
     return out, {
         "ssd0": ssd0,
         "ssd": ssd_last,
@@ -1655,8 +1399,6 @@ def _project_pe_bound(u, pe_axis, *, bound=None):
     It changes the field only around the violations and keeps every line's
     mean. Lines without a violation, in practice nearly all, are returned
     untouched. Returns (field, number of lines changed)."""
-    from scipy.optimize import isotonic_regression
-
     c = (1.0 - _FOLD_EPS) if bound is None else float(bound)
     up = np.moveaxis(u, pe_axis, -1)
     n = up.shape[-1]
@@ -1698,7 +1440,6 @@ def _project_pe_bound(u, pe_axis, *, bound=None):
     return np.moveaxis(out, -1, pe_axis), int(bad.sum())
 
 
-@_blas_single_thread
 def _fluid_refine(
     data_plus,
     data_minus,
@@ -1749,9 +1490,9 @@ def _fluid_refine(
         Head centroid in world mm. If given, a rigid motion of ``data_minus``
         about it is estimated with the field at every level (Stage 0) and
         returned as ``info["joint_A"]`` (pullback convention: the aligned
-        image is ``data_minus(A x)``).
-    device : str or torch.device, optional
-        Torch device.
+        image is ``data_minus(A x)``). These levels run on the CPU.
+    device : {'cpu', 'webgpu'}, optional
+        Where the levels without motion run.
     verbose : bool, optional
         Log each level.
 
@@ -1763,7 +1504,6 @@ def _fluid_refine(
         Per-level diagnostics (``levels``), the run time (``total_time``) and
         ``fold_lines``, the number of PE lines the projection changed.
     """
-    device = _resolve_device(device)
     shape = data_plus.shape
     pe = pe_axis % len(shape)
 
@@ -1778,11 +1518,7 @@ def _fluid_refine(
     t_start = time.time()
     joint = motion_center is not None
     if joint:
-        # the rigid grid's precision
-        gdt = torch.float32 if device.type == "mps" else torch.float64
-        th_rot = torch.zeros(3, dtype=torch.float64, requires_grad=True)
-        th_trans = torch.zeros(2, dtype=torch.float64, requires_grad=True)
-        spacing = torch.tensor([float(v) for v in voxel_size], dtype=gdt, device=device)
+        th_rot, th_trans = np.zeros(3), np.zeros(2)
 
     for lvl, params in enumerate(schedule):
         ss, fwhm, n_steps, sig_c, sig_pe, max_step = params
@@ -1792,52 +1528,34 @@ def _fluid_refine(
         rl_lv = _smooth(_block_sub(rl_sc, ss), fwhm, vox_ss)
 
         field_lv = _smooth(_block_sub(field, ss), fwhm, vox_ss) / ss
-        lr_t = torch.from_numpy(lr_lv).to(device)
-        rl_t = torch.from_numpy(rl_lv).to(device)
 
         motion = None
         if joint:
-            # World coordinates (mm) of the level's voxel centers. The PE-
-            # image is interpolated (trilinear) from the full grid, not from
-            # the level's: at zero motion a subsampled level's voxel centers
-            # lie midway between full-grid voxels, where the smoothing that
-            # interpolation adds is stationary. On the level's own grid that
-            # smoothing is zero at zero motion and grows with the shift, so
-            # the SSD has a local maximum there and a motion-free pair reports
-            # a spurious rotation.
-            sp_lv = torch.tensor(vox_ss, dtype=gdt, device=device)
-            off_lv = torch.tensor(
-                [(ss - 1) / 2.0 * v for v in voxel_size], dtype=gdt, device=device
-            )
-            idx = torch.stack(
-                torch.meshgrid(
-                    *[torch.arange(n, dtype=gdt, device=device) for n in rl_lv.shape],
-                    indexing="ij",
+            # The PE- image is interpolated (trilinear) from the full grid,
+            # not from the level's: at zero motion a subsampled level's voxel
+            # centers lie midway between full-grid voxels, where the smoothing
+            # that interpolation adds is stationary. On the level's own grid
+            # that smoothing is zero at zero motion and grows with the shift,
+            # so the SSD has a local maximum there and a motion-free pair
+            # reports a spurious rotation.
+            motion = {
+                "rot": th_rot,
+                "trans": th_trans,
+                "center": motion_center,
+                "vol": rl_lv if ss == 1 else _smooth(rl_sc, fwhm, voxel_size),
+                "spacing": voxel_size,
+                # world coordinates (mm) of the level's voxel centers
+                "step": vox_ss,
+                "origin": [(ss - 1) / 2.0 * v for v in voxel_size],
+                # Adam restarts at every level
+                "opt": _Adam(
+                    [th_rot, th_trans], [_JOINT_LR_ROT * ss, _JOINT_LR_TRANS * ss]
                 ),
-                -1,
-            )
-            world = idx * sp_lv + off_lv
-            if ss == 1:
-                vol = rl_t
-            else:
-                vol = torch.from_numpy(_smooth(rl_sc, fwhm, voxel_size)).to(device)
-
-            def rigid(*, world=world):
-                A = _rigid_from_params_t(th_rot, th_trans, motion_center, pe)
-                return _rigid_parts(A, world)
-
-            # Adam restarts at every level
-            motion_opt = torch.optim.Adam(
-                [
-                    {"params": [th_rot], "lr": _JOINT_LR_ROT * ss},
-                    {"params": [th_trans], "lr": _JOINT_LR_TRANS * ss},
-                ]
-            )
-            motion = (rigid, vol, world, spacing, motion_opt)
+            }
         field_lv, info = _run_level(
             field_lv,
-            lr_t,
-            rl_t,
+            lr_lv,
+            rl_lv,
             pe,
             n_steps,
             sig_c,
@@ -1846,6 +1564,7 @@ def _fluid_refine(
             momentum=momentum,
             patience=patience,
             motion=motion,
+            device=device,
         )
         info.update(level=lvl + 1, ss=ss, fwhm=fwhm)
         levels.append(info)
@@ -1869,10 +1588,7 @@ def _fluid_refine(
         "fold_lines": fold_lines,
     }
     if joint:
-        with torch.no_grad():
-            out["joint_A"] = _rigid_from_params_t(
-                th_rot, th_trans, motion_center, pe
-            ).numpy()
+        out["joint_A"] = _rigid_from_params(th_rot, th_trans, motion_center, pe)
     return field, out
 
 
@@ -1903,8 +1619,6 @@ def _apply_world_affine(vol, A, ref_shape, voxel_size, *, order=_ARM_RESAMPLE_OR
 
     ``order`` is the spline order; cubic overshoot below zero is clipped,
     since the transport stages need non-negative images."""
-    from scipy.ndimage import affine_transform
-
     M = _voxel_affine(A, voxel_size)
     out = affine_transform(
         np.asarray(vol, np.float32),
@@ -1925,8 +1639,6 @@ def _field_in_moving_frame(field, A, voxel_size):
     ``A^-1 y``. The field is a scalar that moves with the head, and each arm
     displaces it along its own PE axis, so it is sampled and not rotated.
     Cubic B-spline, edge values extended past the field of view."""
-    from scipy.ndimage import affine_transform
-
     Minv = np.linalg.inv(_voxel_affine(A, voxel_size))
     return affine_transform(
         np.asarray(field, np.float64),
@@ -2018,8 +1730,8 @@ def _estimate_arm_alignment(
         Phase-encoding axis.
     tol_mm, tol_deg : float, optional
         Motion below both is not removed.
-    device : str or torch.device, optional
-        Torch device.
+    device : {'cpu', 'webgpu'}, optional
+        Where the refinement runs.
     verbose : bool, optional
         Log each level.
 
@@ -2083,8 +1795,6 @@ def _block_mean(vol, ds):
 def _smooth_log_ratio(ca, cb, voxel_size, fwhm_mm):
     """Head-masked, normalized-convolution smoothing of log(ca / cb), tapered
     to 0 outside the head."""
-    from scipy.ndimage import binary_erosion
-
     m = binary_erosion(_head_mask(0.5 * (ca + cb)), iterations=3)
     sig = [_fwhm_to_sigma(fwhm_mm) / float(v) for v in voxel_size]
     lr = np.where(m, np.log(np.maximum(ca, 1e-6) / np.maximum(cb, 1e-6)), 0.0)
@@ -2127,8 +1837,8 @@ def _estimate_arm_gain(
         Block-averaging factor of the correction.
     tau : float, optional
         As in :func:`sucor`, for that inner correction.
-    device : str or torch.device, optional
-        Torch device.
+    device : {'cpu', 'webgpu'}, optional
+        Where the refinement runs.
 
     Returns
     -------
@@ -2137,8 +1847,6 @@ def _estimate_arm_gain(
     diag : dict
         ``rms_log_gain``: its root mean square inside the head.
     """
-    from scipy.ndimage import zoom
-
     pe = pe_axis % data_plus.ndim
     ds = max(1, int(downsample))
     a_ds, b_ds = _block_mean(data_plus, ds), _block_mean(data_minus, ds)
@@ -2150,7 +1858,7 @@ def _estimate_arm_gain(
         vox_ds,
         tau=tau,
         refine=True,
-        device=_resolve_device(device),
+        device=device,
         verbose=False,
     )
     ca = _apply_field_to_data(a_ds, field, pe, +1)
@@ -2232,8 +1940,6 @@ def _num_workers(n_voxels_3d, num_threads):
     """Thread count for the 4-D pullback: at most ``num_threads`` (default: the
     usable CPUs, capped at 8) and few enough that the float64 working sets
     (about 32 bytes per voxel each) fit in available memory."""
-    from dipy.utils.parallel import _available_ram
-
     n = _resolve_num_threads(num_threads)
     if num_threads is None:
         n = min(8, n)
@@ -2261,8 +1967,6 @@ def _apply_field_to_data(
     interpolation weights are computed once; volumes run in parallel threads
     (NumPy releases the GIL in the pullback). ``jacobian_modulation=False``
     leaves out the Jacobian factor (``_inverse_mapped_width``)."""
-    from concurrent.futures import ThreadPoolExecutor
-
     get_weights, pullback = _INTERPOLATORS[interpolation]
     n = field_pe_last.shape[-1]
     u_edges = _edges_from_field(field_pe_last.reshape(-1, n))
@@ -2468,8 +2172,6 @@ def _estimate_field(a_est, b_est, pe, voxel_size, *, tau, refine, device, verbos
         field0,
         valid_field,
         tau=tau,
-        # float64 work: on the CPU where the device has none (MPS)
-        device=torch.device("cpu") if device.type == "mps" else device,
         verbose=verbose,
     )
     if verbose:
@@ -2492,7 +2194,7 @@ def _estimate_field(a_est, b_est, pe, voxel_size, *, tau, refine, device, verbos
     return field, info
 
 
-@_threaded  # the CPU parts run on any device
+@_threaded
 def sucor(
     data_plus,
     data_minus,
@@ -2561,11 +2263,12 @@ def sucor(
         Interpolation of the cumulative sum along PE in the correction:
         linear, or a monotone cubic that is sharper. Both conserve the sum
         along each line and give non-negative output.
-    device : {'cpu', 'cuda', 'mps', 'auto'}, optional
-        Torch device. Stages 0 and 4 run on the device; Stage 3 needs float64
-        and stays on the CPU with MPS; Stages 2 and 5 run on the CPU. On the
-        CPU the field does not depend on the thread count; on a GPU it agrees
-        with the CPU's to rounding, amplified by the iteration.
+    device : {'cpu', 'webgpu', 'auto'}, optional
+        Where the refinement (Stage 4) runs: on the CPU, or on a GPU through
+        WebGPU, which needs the ``wgpu`` package. 'auto' takes the GPU where
+        one is found. The other stages always run on the CPU. On the CPU the
+        field does not depend on the thread count; on a GPU it agrees with
+        the CPU's to rounding, amplified by the iteration.
     num_threads : int, optional
         CPU threads. Default: all usable CPUs. Negative values count back
         from the number of CPUs.
@@ -2598,26 +2301,10 @@ def sucor(
 
     Notes
     -----
-    Requires PyTorch. To correct data other than the pair itself, such as a
-    BOLD series acquired with one PE polarity, apply the returned field with
+    To correct data other than the pair itself, such as a BOLD series
+    acquired with one PE polarity, apply the returned field with
     :func:`apply_field`, after :func:`rescale_field` if the total readout
     times differ.
-
-    SuCor runs its CPU threads in its own pool and keeps PyTorch's threading
-    off during a call, so it is safe next to DIPY's OpenMP functions. Your own
-    code in the same process is not covered. On macOS, PyTorch and DIPY each
-    load their own copy of the OpenMP runtime, and only the copy loaded first
-    can run more than one thread:
-
-    - if DIPY is imported first (``import dipy.align.sucor`` does this),
-      multi-threaded PyTorch code crashes: call ``torch.set_num_threads(1)``
-      before it, or import ``torch`` before DIPY;
-    - if ``torch`` is imported first, DIPY's OpenMP functions (those with a
-      ``num_threads`` argument, such as ``nlmeans``) hang with more than one
-      thread: pass ``num_threads=1`` to them.
-
-    This does not apply where both use one shared runtime. On Linux,
-    multi-threaded PyTorch code ran next to DIPY without this problem.
 
     References
     ----------
