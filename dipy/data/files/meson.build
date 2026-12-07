@@ -57,6 +57,7 @@ data_files = [
     'small_101D.bval',
     'small_101D.bvec',
     'small_101D.nii.gz',
+    'references.bib',
     'sphere_grad.txt',
     't1_coronal_slice.npy',
     'tdesign45.txt',

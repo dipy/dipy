@@ -1,7 +1,7 @@
 ci:
   autoupdate_schedule: monthly
 
-exclude: ".svg|.css|^dipy/data/files"
+exclude: '.svg|.css|^dipy/data/files/(?!references\.bib$)'
 
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
