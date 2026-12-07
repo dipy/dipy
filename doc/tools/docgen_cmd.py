@@ -141,6 +141,13 @@ if __name__ == "__main__":
         workflow_desc.update(d_wkflw)
 
     cmd_list = []
+    bibliography = importlib.import_module("dipy.utils.bibliography")
+    references = importlib.import_module("dipy.workflows.references")
+    default_epilog = (
+        importlib.import_module("dipy.workflows.base")
+        .IntrospectiveArgumentParser()
+        .epilog.replace("References: \n", "")
+    )
     for fname, wflw_value in workflows_dict.items():
         flow_module_name, flow_name = wflw_value
 
@@ -179,9 +186,18 @@ if __name__ == "__main__":
                     comment = '\n  '.join([text.rstrip() for text in p[2]])
                     fp.write(f"  {comment}\n\n")
 
-            if parser.epilog:
-                fp.write(format_title("References"))
-                fp.write(parser.epilog.replace("References: \n", ""))
+            fp.write(format_title("References"))
+            fp.write(".. footbibliography::\n\n")
+            flow = workflow_desc[flow_name]["module"]
+            keys = references.workflow_citation_keys(
+                flow,
+                pinned=references.pinned_arguments(
+                    cli_module.cli_extra_args.get(fname)
+                ),
+            ) - bibliography.cited_keys(inspect.getdoc(flow.run))
+            for citation in bibliography.format_references(keys):
+                fp.write(f"{citation}\n\n")
+            fp.write(default_epilog)
         cmd_list.append(out_fname)
         print("Done")
 

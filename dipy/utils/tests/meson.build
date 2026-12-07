@@ -20,6 +20,7 @@ python_sources = [
   '__init__.py',
   'test_arrfuncs.py',
   'test_assets.py',
+  'test_bibliography.py',
   'test_compatibility.py',
   'test_convert.py',
   'test_deprecator.py',

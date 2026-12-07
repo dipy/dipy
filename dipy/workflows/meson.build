@@ -14,6 +14,7 @@ python_sources = [
     'nn.py',
     'qc.py',
     'reconst.py',
+    'references.py',
     'report.py',
     'segment.py',
     'stage_isolation.py',
