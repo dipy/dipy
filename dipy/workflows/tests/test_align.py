@@ -1287,3 +1287,32 @@ def test_sucor_readout_scale():
     npt.assert_raises(ValueError, _readout_scale, 0.05, None)
     npt.assert_raises(ValueError, _readout_scale, None, 0.05)
     npt.assert_raises(ValueError, _readout_scale, 0.0, 0.05)
+
+
+def test_sucor_flow_observability_and_uncertainty(tmp_path):
+    (fplus, fminus), _, _ = _sucor_pair(tmp_path, nvol=1)
+    flow = SuCorFlow()
+    flow._force_overwrite = True
+    flow.run(
+        str(fplus),
+        str(fminus),
+        pe_axis=0,
+        skip_refine=True,
+        skip_align_arms=True,
+        skip_harmonize_gain=True,
+        uncertainty_samples=2,
+        pileup_threshold=0.80,
+        out_dir=tmp_path / "unc",
+    )
+    out = flow.last_generated_outputs
+    for key in ("out_compression", "out_pileup_mask", "out_misfit", "out_field_sd"):
+        arr = load_nifti_data(out[key])
+        npt.assert_equal(arr.shape, load_nifti_data(fplus).shape[:3])
+    npt.assert_raises(
+        ValueError,
+        SuCorFlow().run,
+        str(fplus),
+        str(fminus),
+        pe_axis=0,
+        uncertainty_samples=1,
+    )

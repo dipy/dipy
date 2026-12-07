@@ -545,3 +545,55 @@ def test_gain_stage_runs_by_default_and_can_be_switched_off():
     _, _, f_off, off = _sucor(plus, minus, harmonize_gain=False, return_info=True)
     assert "arm_gain" in on and "arm_gain" not in off
     assert not np.array_equal(f_on, f_off)
+
+
+# ---------------------------------------------------------------------------
+# Observability and uncertainty
+# ---------------------------------------------------------------------------
+
+
+def test_field_compression_one_sided_no_dilution():
+    f = np.zeros((10, 6, 6), dtype=np.float64)
+    f[5:, :, :] = 0.95
+    comp = sc.field_compression(f, pe_axis=0)
+    assert comp.shape == f.shape and comp.dtype == np.float32
+    assert np.isclose(comp[4, 3, 3], 0.95, atol=1e-5)
+    assert np.isclose(comp[5, 3, 3], 0.95, atol=1e-5)
+    assert comp[0, 3, 3] == 0.0
+    comp1 = sc.field_compression(np.moveaxis(f, 0, 1), pe_axis=1)
+    assert np.allclose(comp1, np.moveaxis(comp, 0, 1))
+
+
+def test_estimate_uncertainty_observability_and_sampling():
+    plus, minus, _, _ = _make_pair()
+    rng = np.random.default_rng(3)
+    plus_n = np.clip(plus + rng.normal(0.0, 2.0, plus.shape), 0.0, None)
+    minus_n = np.clip(minus + rng.normal(0.0, 2.0, minus.shape), 0.0, None)
+    kw = {
+        "pe_axis": 0,
+        "refine": False,
+        "align_arms": False,
+        "harmonize_gain": False,
+    }
+    obs = sc.estimate_uncertainty(plus_n, minus_n, [2.0, 2.0, 2.0], **kw)
+    assert obs["compression"].shape == plus.shape
+    assert obs["pileup_mask"].dtype == bool
+    assert obs["misfit"].shape == plus.shape
+    assert obs["field_sd"] is None
+
+    r1 = sc.estimate_uncertainty(
+        plus_n, minus_n, [2.0, 2.0, 2.0], n_samples=2, seed=11, **kw
+    )
+    r2 = sc.estimate_uncertainty(
+        plus_n, minus_n, [2.0, 2.0, 2.0], n_samples=2, seed=11, **kw
+    )
+    assert r1["field_sd"].shape == plus.shape
+    assert r1["field_sd"].dtype == np.float32
+    assert r1["noise_sigma"] > 0.0
+    assert float(r1["field_sd"].max()) > 0.0
+    assert_array_equal(r1["field_sd"], r2["field_sd"])
+
+    pytest.raises(ValueError, sc.estimate_uncertainty, plus, minus, [2, 2, 2], n_samples=1)
+    pytest.raises(
+        ValueError, sc.estimate_uncertainty, plus, minus, [2, 2, 2], pileup_threshold=0.0
+    )
