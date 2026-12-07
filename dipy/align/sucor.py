@@ -59,7 +59,10 @@ from dipy.align.sucor_kernels import (
 )
 from dipy.utils.logging import logger
 from dipy.utils.multiproc import determine_num_processes, get_usable_cpu_affinity
+from dipy.utils.optpkg import optional_package
 from dipy.utils.parallel import _available_ram
+
+threadpoolctl, have_threadpoolctl, _ = optional_package("threadpoolctl")
 
 __all__ = ["sucor", "apply_field", "rescale_field", "field_jacobian", "minus_to_plus"]
 
@@ -135,11 +138,9 @@ def _blas_single_thread(fn):
 
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
-        try:
-            from threadpoolctl import threadpool_limits
-        except ImportError:
+        if not have_threadpoolctl:
             return fn(*args, **kwargs)
-        with threadpool_limits(limits=1, user_api="blas"):
+        with threadpoolctl.threadpool_limits(limits=1, user_api="blas"):
             return fn(*args, **kwargs)
 
     return wrapper

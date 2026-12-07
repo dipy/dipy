@@ -188,6 +188,7 @@ optional = [
     "boto3",
     "numexpr",
     "polyxios>=0.2.0",
+    "threadpoolctl",
 ]
 
 [project.urls]

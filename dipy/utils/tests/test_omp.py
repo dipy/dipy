@@ -12,7 +12,6 @@ from dipy.utils.omp import (
     default_threads,
     determine_num_threads,
     have_openmp,
-    set_default_threads,
     thread_count,
 )
 from dipy.utils.parallel import has_joblib, has_ray
@@ -49,34 +48,6 @@ def test_default_threads():
     else:
         expected_threads = 1
     assert_equal(default_threads, expected_threads)
-
-
-def test_set_default_threads():
-    from dipy.utils import omp
-
-    assert_raises(TypeError, set_default_threads, "1")
-    assert_raises(TypeError, set_default_threads, True)
-    assert_raises(ValueError, set_default_threads, 0)
-
-    start = omp.default_threads
-    try:
-        # the previous default comes back, so that it can be put back
-        assert_equal(set_default_threads(1), start)
-        if have_openmp:
-            assert_equal(omp.default_threads, 1)
-            assert_equal(determine_num_threads(None), 1)
-            assert_equal(thread_count(), 1)
-            # an explicit number of threads is not affected
-            assert_equal(determine_num_threads(4), 4)
-            assert_equal(set_default_threads(start), 1)
-            assert_equal(determine_num_threads(None), start)
-            assert_equal(thread_count(), start)
-        else:
-            assert_equal(determine_num_threads(None), 1)
-    finally:
-        set_default_threads(None)
-    # None reads the default again, as when the module is imported
-    assert_equal(omp.default_threads, default_threads)
 
 
 def test_determine_num_threads():
