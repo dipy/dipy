@@ -5,13 +5,7 @@ import os
 cimport safe_openmp as openmp
 have_openmp = <int> openmp.have_openmp
 
-__all__ = [
-    "have_openmp",
-    "default_threads",
-    "cpu_count",
-    "thread_count",
-    "set_default_threads",
-]
+__all__ = ["have_openmp", "default_threads", "cpu_count", "thread_count"]
 
 
 def cpu_count():
@@ -48,48 +42,6 @@ def _get_default_threads():
 
 
 default_threads = _get_default_threads()
-
-
-def set_default_threads(num_threads):
-    """Set the number of threads used when ``num_threads`` is None.
-
-    The default is read from the OMP_NUM_THREADS environment variable when
-    this module is imported, so changing the variable later has no effect.
-    This matters to a process that starts worker processes by forking: the
-    workers inherit a default that was read in the parent. A worker that
-    should use one thread calls ``set_default_threads(1)`` when it starts.
-
-    The change applies to this process only and lasts until the next call.
-    ``set_default_threads(None)`` goes back to the default of a newly
-    imported module.
-
-    Parameters
-    ----------
-    num_threads : int or None
-        New default number of threads, 1 or more. None reads it again from
-        OMP_NUM_THREADS, or from the number of CPUs when that is not set.
-
-    Returns
-    -------
-    int
-        The default it replaced.
-    """
-    global default_threads
-
-    if num_threads is not None:
-        if isinstance(num_threads, bool) or not isinstance(num_threads, int):
-            raise TypeError("num_threads must be an int or None")
-        if num_threads < 1:
-            raise ValueError("num_threads must be 1 or more")
-
-    previous = default_threads
-    if not have_openmp:
-        return previous
-    default_threads = (
-        _get_default_threads() if num_threads is None else num_threads
-    )
-    restore_default_num_threads()
-    return previous
 
 
 def determine_num_threads(num_threads):

@@ -22,11 +22,22 @@ The susceptibility field comes from :func:`dipy.align.sucor.sucor`.
 acquisition, and :func:`eddy_correct_series` one series given its field.
 """
 
+from concurrent.futures import ProcessPoolExecutor
 import contextlib
+import ctypes
+import ctypes.util
+import mmap
+import multiprocessing as mp
+from multiprocessing import resource_tracker, shared_memory
 import os
 import sys
+import time
 
 import numpy as np
+from scipy.linalg import polar
+from scipy.ndimage import gaussian_filter, zoom
+from scipy.optimize import minimize
+from scipy.spatial.transform import Rotation
 from tqdm import tqdm
 
 import dipy.align.sucor as _S
@@ -37,6 +48,9 @@ from dipy.align.sucor_kernels import (
     rigid_eddy_normal_equations,
 )
 from dipy.utils.logging import logger
+from dipy.utils.optpkg import optional_package
+
+threadpoolctl, have_threadpoolctl, _ = optional_package("threadpoolctl")
 
 __all__ = [
     "eddy_correct_pair",
@@ -94,8 +108,6 @@ def _fit_gp_hyperparams(S_sub, theta, bvals, is_dir):
     The kernel is the same for every voxel, so the likelihood of a sample of voxels
     depends only on K and on the matrix G = S_sub @ S_sub.T / n_vox. The signal variance
     has a closed form. Returns a dict of the fitted values."""
-    from scipy.optimize import minimize
-
     N = S_sub.shape[0]
     nv = S_sub.shape[1]
     G = (S_sub @ S_sub.T) / nv  # (N, N) empirical covariance
@@ -202,8 +214,6 @@ def _decompose_affine(aff, pe_axis):
     The 3x3 part is factored as R @ S, with R a rotation and S a symmetric stretch
     (polar decomposition). The rigid part keeps R and the translation; the eddy number
     is S[pe, pe] - 1."""
-    from scipy.linalg import polar
-
     A = np.asarray(aff, dtype=np.float64)
     R, S = polar(A[:3, :3])  # lin = R @ S
     if np.linalg.det(R) < 0:  # guard against reflection
@@ -216,18 +226,14 @@ def _decompose_affine(aff, pe_axis):
     return rigid, eddy_lin
 
 
-_ACCELERATE = "/System/Library/Frameworks/Accelerate.framework/Accelerate"
-
-
 def _accelerate_blas_setter():
     """Apple Accelerate's BLASSetThreading (macOS 15+), or None elsewhere."""
     if sys.platform != "darwin":
         return None
+    library = ctypes.util.find_library("Accelerate")
     try:
-        import ctypes
-
-        fn = ctypes.CDLL(_ACCELERATE).BLASSetThreading
-    except (OSError, AttributeError):
+        fn = ctypes.CDLL(library).BLASSetThreading
+    except (OSError, AttributeError, TypeError):
         return None
     fn.argtypes, fn.restype = [ctypes.c_int], ctypes.c_int
     return fn
@@ -241,8 +247,6 @@ def worker_process_context():
     library run through Grand Central Dispatch; once the parent has made one, the same
     call crashes in a forked child. Forked workers are safe only if they can switch
     Accelerate to one thread (``worker_blas_single_thread``), which needs macOS 15."""
-    import multiprocessing as mp
-
     try:
         fork = mp.get_context("fork")
     except ValueError:
@@ -269,12 +273,6 @@ def worker_blas_single_thread():
     setter = _accelerate_blas_setter()
     if setter is not None:
         setter(1)  # BLAS_THREADING_SINGLE_THREADED
-    # DIPY read its default thread count from OMP_NUM_THREADS when dipy.utils.omp
-    # was imported, which in a forked worker was in the parent: set it here too,
-    # or the registration of every volume runs on all the cores
-    from dipy.utils.omp import set_default_threads
-
-    set_default_threads(1)
 
 
 def _edges_from_centers(field_centers, n):
@@ -523,32 +521,39 @@ _ATTACHED = []
 
 
 class _SharedBlocks:
-    """Named shared-memory blocks holding arrays that the parent and its worker
-    processes read and write (``multiprocessing.shared_memory``).
+    """Shared memory holding arrays that the parent and its worker processes
+    read and write.
 
-    Forked workers inherit the arrays. Spawned workers, which is what Windows
-    and older macOS use, attach to the blocks by name (``attach``)."""
+    Forked workers inherit the arrays, so the memory is anonymous
+    (``named=False``): it needs no file in ``/dev/shm``, which in a container
+    is often too small for a series. Spawned workers, which is what Windows
+    and older macOS use, attach by name to ``multiprocessing.shared_memory``
+    blocks (``named=True``, then :func:`_attach_blocks`)."""
 
-    def __init__(self):
+    def __init__(self, *, named):
+        self._named = named
         self._blocks = {}
 
     def new(self, key, shape, dtype):
         """A zero-filled array of ``shape`` and ``dtype`` in a new block."""
-        from multiprocessing import shared_memory
-
         dtype = np.dtype(dtype)
-        nbytes = int(np.prod(shape)) * dtype.itemsize
-        shm = shared_memory.SharedMemory(create=True, size=max(nbytes, 1))
-        self._blocks[key] = (shm, tuple(shape), dtype.str)
-        arr = np.ndarray(shape, dtype=dtype, buffer=shm.buf)
+        nbytes = max(int(np.prod(shape)) * dtype.itemsize, 1)
+        if self._named:
+            block = shared_memory.SharedMemory(create=True, size=nbytes)
+            buffer = block.buf
+        else:
+            block = buffer = mmap.mmap(-1, nbytes)  # shared and anonymous
+        self._blocks[key] = (block, tuple(shape), dtype.str)
+        arr = np.ndarray(shape, dtype=dtype, buffer=buffer)
         arr.fill(0)
         return arr
 
     def spec(self):
-        """What a worker needs to attach: ``{key: (name, shape, dtype)}``."""
+        """What a spawned worker needs to attach: ``{key: (name, shape,
+        dtype)}``. Only named blocks have one."""
         return {
-            key: (shm.name, shape, dtype)
-            for key, (shm, shape, dtype) in self._blocks.items()
+            key: (block.name, shape, dtype)
+            for key, (block, shape, dtype) in self._blocks.items()
         }
 
     def __bool__(self):
@@ -556,33 +561,30 @@ class _SharedBlocks:
 
     def release(self):
         """Free the blocks. Arrays that still point into one keep it mapped
-        until they are gone, but its name is removed now."""
-        for shm, _, _ in self._blocks.values():
+        until they are gone, but a named block loses its name now."""
+        for block, _, _ in self._blocks.values():
             with contextlib.suppress(BufferError):
-                shm.close()
-            with contextlib.suppress(FileNotFoundError):
-                shm.unlink()
+                block.close()
+            if self._named:
+                with contextlib.suppress(FileNotFoundError):
+                    block.unlink()
         self._blocks = {}
 
-    @staticmethod
-    def attach(spec):
-        """The arrays of ``spec`` (``_SharedBlocks.spec``), in a worker."""
-        from multiprocessing import shared_memory
 
-        arrays = {}
-        for key, (name, shape, dtype) in spec.items():
-            try:
-                # the parent owns the block: do not track it here (Python 3.13)
-                shm = shared_memory.SharedMemory(name=name, track=False)
-            except TypeError:
-                from multiprocessing import resource_tracker
-
-                shm = shared_memory.SharedMemory(name=name)
-                with contextlib.suppress(Exception):
-                    resource_tracker.unregister(shm._name, "shared_memory")
-            _ATTACHED.append(shm)
-            arrays[key] = np.ndarray(shape, dtype=np.dtype(dtype), buffer=shm.buf)
-        return arrays
+def _attach_blocks(spec):
+    """The arrays of ``spec`` (``_SharedBlocks.spec``), in a spawned worker."""
+    arrays = {}
+    for key, (name, shape, dtype) in spec.items():
+        try:
+            # the parent owns the block: do not track it here (Python 3.13)
+            block = shared_memory.SharedMemory(name=name, track=False)
+        except TypeError:
+            block = shared_memory.SharedMemory(name=name)
+            with contextlib.suppress(Exception):
+                resource_tracker.unregister(block._name, "shared_memory")
+        _ATTACHED.append(block)
+        arrays[key] = np.ndarray(shape, dtype=np.dtype(dtype), buffer=block.buf)
+    return arrays
 
 
 def _set_context(ctx):
@@ -596,15 +598,13 @@ def _volume_worker_init(ctx, spec):
     volume each), then the context. ``spec``: the shared arrays a spawned worker
     attaches to; None in a forked worker, which has inherited them in ``_POOL``."""
     worker_blas_single_thread()
-    with contextlib.suppress(Exception):
-        import threadpoolctl
-
-        _VOL_CTX["_tpl"] = threadpoolctl.threadpool_limits(1)
+    if have_threadpoolctl:
+        _VOL_CTX["_tpl"] = threadpoolctl.threadpool_limits(limits=1)
     _set_context(ctx)
     if spec is not None:
         _POOL.clear()
         _POOL.update(sc0_d=None)
-        _POOL.update(_SharedBlocks.attach(spec))
+        _POOL.update(_attach_blocks(spec))
 
 
 def _context_fields(c):
@@ -644,8 +644,6 @@ _RIGID_DS = 2  # rigid motion is estimated on volumes downsampled by this factor
 
 def _downsample(vol):
     """``vol`` on a grid ``_RIGID_DS`` times coarser (linear interpolation)."""
-    from scipy.ndimage import zoom
-
     return zoom(vol, 1.0 / _RIGID_DS, order=1)
 
 
@@ -655,8 +653,6 @@ _RIGID_LEVELS = ((1.5, 2), (0.0, 1))
 
 def _rigid_about(rotvec, shift, center):
     """World affine of a rotation about ``center`` followed by a translation."""
-    from scipy.spatial.transform import Rotation
-
     A = np.eye(4)
     A[:3, :3] = Rotation.from_rotvec(rotvec).as_matrix()
     A[:3, 3] = center - A[:3, :3] @ center + shift
@@ -676,8 +672,6 @@ def _register_rigid(moving, static, affine, pe_axis, *, max_iter=20, tol=1e-3):
     is above 5% of its maximum, and stops when a step moves no point of a 60 mm
     sphere by more than about ``tol`` mm.
     """
-    from scipy.ndimage import gaussian_filter
-
     moving = np.ascontiguousarray(moving, dtype=np.float64)
     static = np.ascontiguousarray(static, dtype=np.float64)
     affine = np.ascontiguousarray(affine, dtype=np.float64)
@@ -840,9 +834,6 @@ def eddy_correct_series(
     --------
     eddy_correct_pair, dipy.align.sucor.sucor
     """
-    from concurrent.futures import ProcessPoolExecutor
-    import time
-
     n_workers, b0_thresh = num_processes, b0_threshold
     series = np.asarray(series)  # volumes go to float64 one at a time
     X, Y, Z, N = series.shape
@@ -880,7 +871,7 @@ def eddy_correct_series(
     d_shape = tuple(
         int(round(s * (1.0 / _RIGID_DS))) for s in (X, Y, Z)
     )  # scipy zoom's
-    blocks = _SharedBlocks()
+    blocks = _SharedBlocks(named=not use_fork)
     sc0_d = None
     spec = None
     timing = info["timing"] = {"init": 0.0, "gp": [], "volumes": []}
