@@ -150,6 +150,14 @@ def test_resolve_stage_parameters():
         {},
     )
 
+    # a lone [io] reference keeps the type of the value
+    resolved = resolve_stage_parameters(
+        {"lb": "${io.lb}", "vox": "${io.vox}", "name": "lb_${io.lb}"},
+        {},
+        {"lb": 15, "vox": [2.0, 2.0, 2.0]},
+    )
+    npt.assert_equal(resolved, {"lb": 15, "vox": [2.0, 2.0, 2.0], "name": "lb_15"})
+
 
 def test_validate_pipeline_config():
     is_valid, errors = validate_pipeline_config(_denoise_mask_config()["pipeline"])
@@ -417,6 +425,16 @@ def test_validate_io_refs():
         npt.assert_equal(
             _validate_io_refs(config=config, io_config=io_config),
             ([], [("io.t1w", os.path.join(tmp, "t1.nii.gz"))]),
+        )
+
+        # numbers and lists given to stage parameters are no paths
+        del io_config["t1w"]
+        config["pipeline"].append(
+            {"name": "m", "cli": "x", "lb": "${io.lb}", "vox": "${io.vox}"}
+        )
+        io_config.update(lb=15, vox=[2.0, 2.0, 2.0])
+        npt.assert_equal(
+            _validate_io_refs(config=config, io_config=io_config), ([], [])
         )
 
 

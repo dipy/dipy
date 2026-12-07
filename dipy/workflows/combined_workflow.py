@@ -765,6 +765,9 @@ def resolve_stage_parameters(
     def resolve_value(value):
         """Recursively resolve variables."""
         if isinstance(value, str):
+            whole = re.fullmatch(r"\$\{io\.([^}]+)\}", value)
+            if whole:  # a lone [io] reference keeps the type of the value
+                return io_config.get(whole.group(1), "")
             matches = re.findall(r"\$\{([^}]+)\}", value)
             for match in matches:
                 parts = match.split(".")
@@ -2914,8 +2917,10 @@ def _validate_io_refs(*, config, io_config):
     """Check that every ``${io.x}`` reference of a pipeline resolves to a file.
 
     Keys listed in ``_NON_PATH_IO_KEYS`` hold scalar metadata rather than
-    paths and are never checked against the filesystem. An empty entry used
-    only by optional stages is not an error: those stages are skipped.
+    paths and are never checked against the filesystem, nor are values that
+    are not strings, such as numbers given to stage parameters. An empty
+    entry used only by optional stages is not an error: those stages are
+    skipped.
 
     Parameters
     ----------
@@ -2950,7 +2955,10 @@ def _validate_io_refs(*, config, io_config):
     invalid = []
 
     for ref, io_key in sorted(required_refs | optional_refs):
-        path = str(io_config.get(io_key, "") or "")
+        value = io_config.get(io_key, "")
+        if value is not None and not isinstance(value, (str, os.PathLike)):
+            continue  # a number or a list, e.g. a parameter value, is no path
+        path = str(value or "")
         if not path.strip():
             if (ref, io_key) in required_refs:
                 missing.append((ref, io_key))
