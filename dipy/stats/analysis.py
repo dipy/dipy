@@ -295,6 +295,12 @@ def _group_effect_variance(log_gamma, n, s, g, n_obs, beta, rvr):
     random-intercept variance the cross terms are not negligible, so the
     simpler ``scale * inv(X' V^-1 X)`` would understate the variance.
 
+    When the joint Hessian is not positive definite, which happens when the
+    variance ratio is on the zero boundary, it is not an information matrix.
+    The fixed-effect block alone is used then, which gives
+    ``scale * inv(X' X)``. ``statsmodels`` keeps the joint Hessian there and
+    can return p-values many orders of magnitude too small.
+
     Parameters
     ----------
     log_gamma : ndarray, shape (n_segments,)
@@ -344,7 +350,13 @@ def _group_effect_variance(log_gamma, n, s, g, n_obs, beta, rvr):
         + np.trace(inv_xvx @ d2xvx, axis1=1, axis2=2)
         - np.trace(first @ first, axis1=1, axis2=2)
     )
-    return 2 * np.linalg.inv(h)[:, 1, 1]
+    var_joint = 2 * np.linalg.inv(h)[:, 1, 1]
+    var_fixed = 2 * np.linalg.inv(h[:, :2, :2])[:, 1, 1]
+    # On the zero-variance boundary the deviance can be concave along the
+    # variance ratio. Inverting that Hessian shrinks the variance of the group
+    # effect by orders of magnitude instead of inflating it.
+    positive = np.all(np.linalg.eigvalsh(h) > 0, axis=1)
+    return np.where(positive, var_joint, var_fixed)
 
 
 def lmm_group_pvalues(values, group, subject, segment, *, n_segments):
@@ -385,8 +397,14 @@ def lmm_group_pvalues(values, group, subject, segment, *, n_segments):
     Raises
     ------
     ValueError
-        If a segment has fewer than 10 points or fewer than two subjects in
-        one of the two groups, or if the group of a subject is not constant.
+        If no point is valid, if a segment has fewer than 10 valid points or
+        fewer than two subjects in one of the two groups, or if the group of
+        a subject is not constant.
+
+    Notes
+    -----
+    Points with a NaN or infinite value or group are dropped before fitting,
+    as the formula interface of ``statsmodels`` does.
 
     References
     ----------
@@ -396,28 +414,49 @@ def lmm_group_pvalues(values, group, subject, segment, *, n_segments):
     values = np.asarray(values, dtype=float)
     group = np.asarray(group, dtype=float)
     segment = np.asarray(segment)
-    _, subject = np.unique(np.asarray(subject), return_inverse=True)
-    n_subjects = subject.max() + 1 if subject.size else 0
+    subject = np.asarray(subject)
 
-    keep = (segment >= 0) & (segment < n_segments)
-    values, group, subject = values[keep], group[keep], subject[keep]
-    key = segment[keep].astype(np.intp) * n_subjects + subject
+    keep = (
+        np.isfinite(values)
+        & np.isfinite(group)
+        & (segment >= 0)
+        & (segment < n_segments)
+    )
+    if not keep.any():
+        raise ValueError(
+            "No valid point: all values are NaN or all segment indices are "
+            f"outside [0, {n_segments})"
+        )
+    values, group, segment = values[keep], group[keep], segment[keep]
+    _, subject = np.unique(subject[keep], return_inverse=True)
+    n_subjects = subject.max() + 1
+    key = segment.astype(np.intp) * n_subjects + subject
     size = n_segments * n_subjects
 
     n = np.bincount(key, minlength=size).reshape(n_segments, n_subjects)
     n_obs = n.sum(axis=1)
-    if np.any(n_obs < 10):
-        raise ValueError("Dataset for Linear Mixed Model is too small")
+    small = np.flatnonzero(n_obs < 10)
+    if small.size:
+        raise ValueError(
+            "Dataset for Linear Mixed Model is too small: fewer than 10 valid "
+            f"points in segment(s) {small.tolist()}"
+        )
 
     n_per_subject = np.bincount(subject, minlength=n_subjects)
     g = np.bincount(subject, weights=group, minlength=n_subjects) / n_per_subject
     if not np.allclose(g[subject], group):
         raise ValueError("The group of each subject must be constant")
     levels = np.unique(g)
+    if len(levels) != 2:
+        raise ValueError(f"Expected two groups, found {len(levels)}")
     present = (n > 0).astype(int)
-    if len(levels) != 2 or any(np.any(present @ (g == lvl) < 2) for lvl in levels):
+    per_group = np.stack([present @ (g == lvl) for lvl in levels], axis=1)
+    lacking = np.flatnonzero(np.any(per_group < 2, axis=1))
+    if lacking.size:
         raise ValueError(
-            "Each segment needs at least two subjects in each of the two groups"
+            "Each segment needs at least two subjects with valid points in each "
+            "of the two groups, which is not the case of segment(s) "
+            f"{lacking.tolist()}"
         )
 
     n = n.astype(float)

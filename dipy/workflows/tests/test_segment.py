@@ -175,7 +175,12 @@ def test_labels_bundles_flow_shared_tractogram(tmp_path):
     tractogram_path = tmp_path / "whole.trk"
     save_tractogram(sft, tractogram_path, bbox_valid_check=False)
 
-    labels = {"A_labels.npy": np.arange(0, 40), "B_labels.npy": np.array([], int)}
+    # B overlaps A, so a tractogram modified while saving A would make B fail.
+    labels = {
+        "A_labels.npy": np.arange(0, 40),
+        "B_labels.npy": np.arange(10, 50),
+        "C_labels.npy": np.array([], int),
+    }
     for fname, idx in labels.items():
         np.save(tmp_path / fname, idx)
 

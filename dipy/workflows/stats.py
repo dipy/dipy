@@ -14,7 +14,7 @@ from dipy.io.image import load_nifti, save_nifti
 from dipy.io.peaks import load_pam
 from dipy.io.streamline import load_tractogram
 from dipy.reconst.dti import TensorModel
-from dipy.segment.bundles import ba_analysis, cluster_bundle
+from dipy.segment.bundles import bundle_shape_similarity_matrix
 from dipy.segment.mask import bounding_box, segment_from_cfa
 from dipy.stats.analysis import (
     anatomical_measures,
@@ -23,7 +23,7 @@ from dipy.stats.analysis import (
     lmm_group_pvalues,
     peak_values,
 )
-from dipy.tracking.streamline import Streamlines, transform_streamlines
+from dipy.tracking.streamline import transform_streamlines
 from dipy.utils.deprecator import warning_for_keywords
 from dipy.utils.logging import logger
 from dipy.utils.optpkg import optional_package
@@ -569,10 +569,13 @@ class BundleAnalysisTractometryFlow(Workflow):
                 org_file, reference="same", bbox_valid_check=False
             ).streamlines
 
+            bname = Path(mb_file).stem
             if len(orig_bundles) <= 5:
                 continue
+            if len(mbundles) == 0 or len(bundles) == 0:
+                logger.warning(f"Skipping bundle {bname}: empty model or bundle")
+                continue
 
-            bname = Path(mb_file).stem
             assignment = assignment_map(bundles, mbundles, no_disks)
             for fname, metric, affine in metrics:
                 logger.info(f"Applying metric {fname} on bundle {bname}")
@@ -789,36 +792,21 @@ class BundleShapeAnalysis(Workflow):
                     if dpath.is_dir():
                         all_subjects.append(dpath)
 
-        N = len(all_subjects)
-
-        bundles = [p.name for p in (Path(all_subjects[0]) / "rec_bundles").iterdir()]
-        for bun in bundles:
-            # bundle shape similarity matrix
-            ba_matrix = np.zeros((N, N))
-            logger.info(bun)
-            # Cluster each subject bundle once: the similarity of every pair
-            # only depends on these centroids and is symmetric.
-            centroids = []
+        def load_bundles(bun):
             for sub in all_subjects:
                 logger.info(sub)
-                bundle = load_tractogram(
+                yield load_tractogram(
                     Path(sub) / "rec_bundles" / bun,
                     reference="same",
                     bbox_valid_check=False,
                 ).streamlines
-                centroids.append(
-                    Streamlines(cluster_bundle(bundle, clust_thr=clust_thr, rng=rng))
-                    if len(bundle)
-                    else None
-                )
 
-            for i in range(N):
-                for j in range(i, N):
-                    if centroids[i] is None or centroids[j] is None:
-                        continue
-                    ba_matrix[i, j] = ba_matrix[j, i] = ba_analysis(
-                        centroids[i], centroids[j], threshold=threshold
-                    )
+        bundles = [p.name for p in (Path(all_subjects[0]) / "rec_bundles").iterdir()]
+        for bun in bundles:
+            logger.info(bun)
+            ba_matrix = bundle_shape_similarity_matrix(
+                load_bundles(bun), rng, clust_thr=clust_thr, threshold=threshold
+            )
             logger.info("saving BA score matrix")
             np.save(Path(out_dir) / (bun[:-4] + ".npy"), ba_matrix)
 

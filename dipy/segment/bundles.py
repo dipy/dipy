@@ -177,18 +177,66 @@ def bundle_shape_similarity(
     if len(bundle1) == 0 or len(bundle2) == 0:
         return 0
 
-    bundle1_centroids = cluster_bundle(bundle1, clust_thr=clust_thr, rng=rng)
-    bundle2_centroids = cluster_bundle(bundle2, clust_thr=clust_thr, rng=rng)
-    bundle1_centroids = Streamlines(bundle1_centroids)
-    bundle2_centroids = Streamlines(bundle2_centroids)
-
-    ba_value = ba_analysis(
-        recognized_bundle=bundle1_centroids,
-        expert_bundle=bundle2_centroids,
-        threshold=threshold,
+    ba_matrix = bundle_shape_similarity_matrix(
+        (bundle1, bundle2), rng, clust_thr=clust_thr, threshold=threshold
     )
+    return ba_matrix[0, 1]
 
-    return ba_value
+
+def bundle_shape_similarity_matrix(bundles, rng, *, clust_thr=(5, 3, 1.5), threshold=6):
+    """Calculate the bundle shape similarity of every pair of bundles.
+
+    Each bundle is clustered once, and the similarity of every pair is the
+    bundle adjacency (BA) of their centroids, as in
+    :func:`bundle_shape_similarity`.
+
+    See :footcite:p:`Garyfallidis2012a`, :footcite:p:`Chandio2020a` for further
+    details about the method.
+
+    Parameters
+    ----------
+    bundles : iterable of Streamlines
+        White matter tracts, e.g. the same tract of several subjects. It can
+        be a generator: only the centroids of each bundle are kept in memory.
+    rng : np.random.Generator
+        Random number generator.
+    clust_thr : array-like, optional
+        list of clustering thresholds used in quickbundlesX
+    threshold : float, optional
+        Threshold used for in computing bundle adjacency. Threshold controls
+        how much strictness user wants while calculating shape similarity
+        between two bundles. Smaller threshold means bundles should be strictly
+        similar to get higher shape similarity score.
+
+    Returns
+    -------
+    ba_matrix : ndarray, shape (n_bundles, n_bundles)
+        Symmetric matrix of the bundle similarity scores. The rows and columns
+        of empty bundles are 0.
+
+    References
+    ----------
+    .. footbibliography::
+    """
+    centroids = [
+        Streamlines(cluster_bundle(bundle, clust_thr=clust_thr, rng=rng))
+        if len(bundle)
+        else None
+        for bundle in bundles
+    ]
+
+    n_bundles = len(centroids)
+    ba_matrix = np.zeros((n_bundles, n_bundles))
+    for i in range(n_bundles):
+        for j in range(i, n_bundles):
+            if centroids[i] is None or centroids[j] is None:
+                continue
+            ba_matrix[i, j] = ba_matrix[j, i] = ba_analysis(
+                recognized_bundle=centroids[i],
+                expert_bundle=centroids[j],
+                threshold=threshold,
+            )
+    return ba_matrix
 
 
 class RecoBundles:

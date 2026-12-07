@@ -5,7 +5,12 @@ from numpy.testing import assert_almost_equal, assert_equal, assert_raises
 
 from dipy.data import get_fnames
 from dipy.io.streamline import load_tractogram
-from dipy.segment.bundles import RecoBundles, bundle_adjacency
+from dipy.segment.bundles import (
+    RecoBundles,
+    bundle_adjacency,
+    bundle_shape_similarity,
+    bundle_shape_similarity_matrix,
+)
 from dipy.segment.clustering import qbx_and_merge
 from dipy.testing.decorators import set_random_number_generator
 from dipy.tracking.distances import bundles_distances_mam, bundles_distances_mdf
@@ -335,3 +340,29 @@ def test_rb_length_filter():
     assert_equal(rb.filtered_indices, expected)
     assert_equal(rb.nb_streamlines, len(expected))
     assert_equal(rb.streamlines.get_data(), f[expected].get_data())
+
+
+def test_bundle_shape_similarity_matrix():
+    fornix = load_tractogram(
+        get_fnames(name="fornix"), "same", bbox_valid_check=False
+    ).streamlines
+    f = Streamlines(fornix)
+    shifted = f.copy()
+    shifted._data += np.array([8.0, 0, 0])
+    bundles = [f, shifted, Streamlines()]
+
+    matrix = bundle_shape_similarity_matrix(
+        iter(bundles), np.random.default_rng(0), threshold=6
+    )
+    assert_equal(matrix.shape, (3, 3))
+    assert_equal(matrix, matrix.T)
+    assert_almost_equal(np.diag(matrix)[:2], 1)
+    assert_equal(matrix[2], 0)
+    assert 0 < matrix[0, 1] < 1
+
+    # Same clustering for both bundles as bundle_shape_similarity
+    assert_almost_equal(
+        matrix[0, 1],
+        bundle_shape_similarity(f, shifted, np.random.default_rng(0), threshold=6),
+    )
+    assert_equal(bundle_shape_similarity(f, Streamlines(), np.random.default_rng(0)), 0)

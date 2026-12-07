@@ -1,7 +1,6 @@
 import numpy as np
 import numpy.testing as npt
 import pytest
-from scipy.ndimage import map_coordinates
 from scipy.spatial.distance import mahalanobis
 
 from dipy.stats.analysis import (
@@ -253,11 +252,53 @@ def test_gaussian_weights_matches_mahalanobis():
     npt.assert_allclose(w, (1 / expected) / np.sum(1 / expected, 0), rtol=1e-10)
 
 
-def test_buan_profile_matches_per_disk_loop():
+def test_buan_profile_hand_computed():
+    # Points on voxel centers, so the interpolated values are exact. The NaN
+    # voxel is at the origin: linear interpolation at another point would
+    # read it with a zero weight and still return NaN.
+    points = np.array(
+        [[1, 1, 1], [1, 2, 1], [0, 0, 0], [2, 1, 1], [2, 2, 1], [2, 3, 1], [3, 3, 3]],
+        dtype=float,
+    )
+    metric = np.zeros((5, 5, 5))
+    for (i, j, k), value in zip(
+        points.astype(int), [1.0, 2.0, np.nan, 4.0, 5.0, 6.0, 100.0]
+    ):
+        metric[i, j, k] = value
+    bundle = Streamlines([points])
+    dist = np.array([1.0, 2.0, 0.5, 1.0, 1.0, 2.0, 1.0])
+    # The last point is assigned to a secondary model cluster (index >= 2).
+    indx = np.array([0, 0, 0, 1, 1, 1, 2])
+
+    profile = buan_profile(
+        bundle,
+        bundle,
+        bundle,
+        metric,
+        np.eye(4),
+        no_disks=2,
+        assignment=(dist, indx),
+    )
+    # Inverse-distance weighted means, without the NaN and out-of-range points
+    expected = [(1 / 1 + 2 / 2) / (1 / 1 + 1 / 2), (4 + 5 + 6 / 2) / (1 + 1 + 1 / 2)]
+    npt.assert_allclose(profile, expected, rtol=1e-6)
+
+    # With a third disk, the last point is used.
+    profile = buan_profile(
+        bundle,
+        bundle,
+        bundle,
+        metric,
+        np.eye(4),
+        no_disks=3,
+        assignment=(dist, indx),
+    )
+    npt.assert_allclose(profile, expected + [100.0], rtol=1e-6)
+
+
+def test_buan_profile_assignment_reuse():
     rng = np.random.default_rng(42)
     data = rng.random((40, 40, 40))
-    data[:12] = np.nan
-
     n_pts = 30
     x = np.linspace(5, 34, n_pts)
     base = np.vstack([x, np.full(n_pts, 20.0), np.full(n_pts, 20.0)]).T
@@ -267,34 +308,17 @@ def test_buan_profile_matches_per_disk_loop():
     model_bundle = Streamlines([base + np.array([0, i, 0]) for i in range(10)])
     affine = np.eye(4)
 
-    for no_disks in (5, 10, 40):
-        dist, indx = assignment_map(bundle, model_bundle, no_disks)
-        values = map_coordinates(data, bundle.get_data().T, order=1)
-        weights = 1 / (dist + 1e-8)
-        expected = np.full(no_disks, np.nan)
-        for i in range(no_disks):
-            mask = (indx == i) & ~np.isnan(values)
-            if np.any(mask):
-                expected[i] = np.sum(weights[mask] * values[mask]) / np.sum(
-                    weights[mask]
-                )
-
-        profile = buan_profile(
-            model_bundle, bundle, bundle, data, affine, no_disks=no_disks
-        )
-        npt.assert_allclose(profile, expected, rtol=1e-10)
-        assert np.isnan(profile).any()
-
-        reused = buan_profile(
-            model_bundle,
-            bundle,
-            bundle,
-            data,
-            affine,
-            no_disks=no_disks,
-            assignment=(dist, indx),
-        )
-        npt.assert_array_equal(reused, profile)
+    profile = buan_profile(model_bundle, bundle, bundle, data, affine, no_disks=10)
+    reused = buan_profile(
+        model_bundle,
+        bundle,
+        bundle,
+        data,
+        affine,
+        no_disks=10,
+        assignment=assignment_map(bundle, model_bundle, 10),
+    )
+    npt.assert_array_equal(reused, profile)
 
 
 def test_compute_robust_centroid():
@@ -643,45 +667,100 @@ def _lmm_data(rng, *, n_subjects=12, n_segments=6, effect=0.0, subject_sd=0.03):
     return [np.concatenate(col) for col in zip(*rows)]
 
 
-def test_lmm_group_pvalues():
+@pytest.mark.parametrize(
+    "effect, subject_sd, significant",
+    [(0.2, 0.03, True), (0.0, 0.03, False), (0.0, 0.0, False), (0.0, 1.0, False)],
+)
+def test_lmm_group_pvalues(effect, subject_sd, significant):
     rng = np.random.default_rng(3)
-    values, group, subject, segment = _lmm_data(rng, effect=0.2)
-    p = lmm_group_pvalues(values, group, subject, segment, n_segments=6)
+    data = _lmm_data(rng, effect=effect, subject_sd=subject_sd)
+    p = lmm_group_pvalues(*data, n_segments=6)
     npt.assert_equal(p.shape, (6,))
-    assert np.all(p < 1e-3)
-
-    values, group, subject, segment = _lmm_data(rng, effect=0.0)
-    p = lmm_group_pvalues(values, group, subject, segment, n_segments=6)
     assert np.all((p > 0) & (p <= 1))
+    if significant:
+        assert np.all(p < 1e-3)
 
-    # Out-of-range segments are ignored, string subject labels are accepted.
+
+def test_lmm_group_pvalues_ignores_out_of_range_and_string_labels():
+    values, group, subject, segment = _lmm_data(np.random.default_rng(3))
+    p = lmm_group_pvalues(values, group, subject, segment, n_segments=6)
     p_str = lmm_group_pvalues(
         np.append(values, 5.0),
         np.append(group, 0),
         np.append(subject.astype(str), "0"),
-        np.append(segment, 6),
+        np.append(segment, [6]),
         n_segments=6,
     )
-    npt.assert_allclose(p_str, p)
+    # String labels sort differently, which only changes the summation order.
+    npt.assert_allclose(p_str, p, rtol=1e-6)
 
-    # No or large between-subject variance, a subject missing from a segment.
-    for subject_sd in (0.0, 1.0):
-        data = _lmm_data(rng, subject_sd=subject_sd)
-        p = lmm_group_pvalues(*data, n_segments=6)
-        assert np.all((p > 0) & (p <= 1))
+
+def test_lmm_group_pvalues_drops_nan_points():
+    values, group, subject, segment = _lmm_data(np.random.default_rng(3))
+    p = lmm_group_pvalues(values, group, subject, segment, n_segments=6)
+
+    # NaN points are dropped, as statsmodels does, instead of making the
+    # whole segment NaN.
+    n_extra = 7
+    p_nan = lmm_group_pvalues(
+        np.append(values, np.full(n_extra, np.nan)),
+        np.append(group, np.zeros(n_extra)),
+        np.append(subject, np.zeros(n_extra, dtype=int)),
+        np.append(segment, np.arange(n_extra) % 6),
+        n_segments=6,
+    )
+    npt.assert_allclose(p_nan, p)
+
+    # A subject whose points are all NaN is removed from the model.
+    nan_values = values.copy()
+    nan_values[subject == 0] = np.nan
+    keep = subject != 0
+    npt.assert_allclose(
+        lmm_group_pvalues(nan_values, group, subject, segment, n_segments=6),
+        lmm_group_pvalues(
+            values[keep], group[keep], subject[keep], segment[keep], n_segments=6
+        ),
+    )
+
+
+def test_lmm_group_pvalues_subject_missing_from_segment():
+    values, group, subject, segment = _lmm_data(np.random.default_rng(3))
     keep = ~((subject == 0) & (segment == 0))
     p = lmm_group_pvalues(
         values[keep], group[keep], subject[keep], segment[keep], n_segments=6
     )
     assert np.all((p > 0) & (p <= 1))
 
-    with pytest.raises(ValueError, match="too small"):
+
+def test_lmm_group_pvalues_no_valid_point():
+    values, group, subject, segment = _lmm_data(np.random.default_rng(3))
+    with pytest.raises(ValueError, match="No valid point"):
+        lmm_group_pvalues(
+            np.full_like(values, np.nan), group, subject, segment, n_segments=6
+        )
+    with pytest.raises(ValueError, match="No valid point"):
+        lmm_group_pvalues(values, group, subject, segment + 6, n_segments=6)
+
+
+def test_lmm_group_pvalues_too_small():
+    values, group, subject, segment = _lmm_data(np.random.default_rng(3))
+    with pytest.raises(ValueError, match=r"too small.*\[6\]"):
         lmm_group_pvalues(values, group, subject, segment, n_segments=7)
+
+
+def test_lmm_group_pvalues_too_few_subjects():
+    values, group, subject, segment = _lmm_data(np.random.default_rng(3))
+    keep = subject >= 5
     with pytest.raises(ValueError, match="two subjects"):
-        keep = subject >= 5
         lmm_group_pvalues(
             values[keep], group[keep], subject[keep], segment[keep], n_segments=6
         )
+    with pytest.raises(ValueError, match="Expected two groups"):
+        lmm_group_pvalues(values, np.zeros_like(group), subject, segment, n_segments=6)
+
+
+def test_lmm_group_pvalues_non_constant_group():
+    values, group, subject, segment = _lmm_data(np.random.default_rng(3))
     bad_group = group.copy()
     bad_group[0] = 1 - bad_group[0]
     with pytest.raises(ValueError, match="constant"):
@@ -704,4 +783,26 @@ def test_lmm_group_pvalues_reference():
     rng = np.random.default_rng(7)
     values, group, subject, segment = _lmm_data(rng, effect=0.05)
     p = lmm_group_pvalues(values, group, subject, segment, n_segments=6)
+    npt.assert_allclose(p, expected, rtol=1e-5)
+
+
+def test_lmm_group_pvalues_reference_no_subject_variance():
+    # Data without between-subject variance, so the variance ratio is on or
+    # near the zero boundary. Segments 0, 1, 2, 3 and 5: statsmodels MixedLM
+    # ("fa ~ group", groups=subject, REML), best log-likelihood among the
+    # default fit, Nelder-Mead (xtol=1e-12, ftol=1e-14) and BFGS started from
+    # it. Segment 4: there, the joint Hessian of statsmodels is not positive
+    # definite and gives p = 8.7e-41. The reference is the Wald p-value of
+    # statsmodels OLS ("fa ~ group"), with the normal distribution.
+    expected = [
+        2.2928453596e-03,
+        5.3188543329e-04,
+        2.3122433652e-03,
+        6.7685605027e-03,
+        1.2858557267e-05,
+        1.1083124674e-02,
+    ]
+    rng = np.random.default_rng(7)
+    data = _lmm_data(rng, effect=0.05, subject_sd=0.0)
+    p = lmm_group_pvalues(*data, n_segments=6)
     npt.assert_allclose(p, expected, rtol=1e-5)

@@ -68,7 +68,7 @@ def test_stats(tmp_path):
 
 @pytest.mark.skipif(
     not have_pandas or not have_tables or not have_matplotlib,
-    reason="Requires Pandas, StatsModels and PyTables",
+    reason="Requires Pandas, PyTables and matplotlib",
 )
 @set_random_number_generator()
 def test_buan_bundle_profiles(tmp_path, rng=None):
@@ -122,7 +122,7 @@ def test_buan_bundle_profiles(tmp_path, rng=None):
 
 @pytest.mark.skipif(
     not have_pandas or not have_tables or not have_matplotlib,
-    reason="Requires Pandas, StatsModels, PyTables, and matplotlib",
+    reason="Requires Pandas, PyTables and matplotlib",
 )
 @set_random_number_generator()
 def test_bundle_analysis_tractometry_flow(tmp_path, rng=None):
@@ -195,7 +195,7 @@ def test_bundle_analysis_tractometry_flow(tmp_path, rng=None):
 
 @pytest.mark.skipif(
     not have_pandas or not have_tables or not have_matplotlib,
-    reason="Requires Pandas, StatsModels, PyTables, and matplotlib",
+    reason="Requires Pandas, PyTables and matplotlib",
 )
 def test_linear_mixed_models_flow(tmp_path):
     out_dir = tmp_path / "output"
@@ -323,7 +323,7 @@ def test_bundle_analysis_tractometry_flow_single_subject(tmp_path, rng=None):
 
 @pytest.mark.skipif(
     not have_pandas or not have_tables or not have_matplotlib,
-    reason="Requires Pandas, StatsModels, PyTables, and matplotlib",
+    reason="Requires Pandas, PyTables and matplotlib",
 )
 @set_random_number_generator()
 def test_bundle_shape_analysis_flow(tmp_path, rng=None):
