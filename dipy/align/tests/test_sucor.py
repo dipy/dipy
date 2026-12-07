@@ -325,6 +325,23 @@ def test_results_do_not_depend_on_the_thread_count():
         assert_array_equal(x, y)
 
 
+def test_regularization_does_not_depend_on_the_thread_count():
+    """Stage 3 on a grid where SciPy's threaded FFT changes its last digits
+    with the number of workers."""
+    rng = np.random.default_rng(1)
+    shape = (40, 36, 48)
+    x, y, z = np.meshgrid(*[np.linspace(-1, 1, n) for n in shape], indexing="ij")
+    field0 = 3.0 * np.exp(-(x**2 + y**2) / 0.3) * np.cos(2 * z)
+    field0 += rng.normal(0, 0.4, shape)
+    valid = np.ones(shape, dtype=bool)
+    valid[:6, :5] = False
+    out = []
+    for nt in (1, 4):
+        with sc._threads(nt):
+            out.append(sc._charbonnier_regularize(field0, valid))
+    assert_array_equal(out[0], out[1])
+
+
 def test_thread_count_is_restored():
     plus, minus, _, _ = _make_pair()
     _, _, field = _sucor(plus, minus, num_threads=4)
