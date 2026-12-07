@@ -21,8 +21,13 @@ import urllib.parse
 from dipy.desktop.constants import SKYLINE_FORMATS
 from dipy.desktop.links import skyline_argument, skyline_url
 from dipy.utils.logging import logger
-from dipy.workflows.cli import cli_flows
+from dipy.workflows.cli import cli_extra_args, cli_flows
 from dipy.workflows.qc import STATUS_LEVELS
+from dipy.workflows.references import (
+    format_references,
+    pinned_arguments,
+    workflow_citation_keys,
+)
 
 HTML_TEMPLATE = """<!DOCTYPE html>
 <html lang="en">
@@ -1554,22 +1559,33 @@ def generate_methods_section(*, records, pipeline_name):
         HTML fragment.
     """
     descriptions = []
+    keys = set()
     for record in records:
         cli_name = record.get("cli")
         if cli_name not in cli_flows:
             continue
         module_name, class_name = cli_flows[cli_name]
         try:
-            doc = getattr(importlib.import_module(module_name), class_name).__doc__
-            first_line = doc.strip().split("\n")[0] if doc else cli_name
+            flow = getattr(importlib.import_module(module_name), class_name)
+            first_line = (
+                flow.__doc__.strip().split("\n")[0] if flow.__doc__ else cli_name
+            )
         except Exception:
             first_line = cli_name
+        else:
+            keys |= workflow_citation_keys(
+                flow, pinned=pinned_arguments(cli_extra_args.get(cli_name))
+            )
         descriptions.append(
             f"<li><strong>{html.escape(record['name'])}</strong>: "
             f"{html.escape(first_line)} ({html.escape(cli_name)})</li>"
         )
 
     steps = "<ol>" + "\n".join(descriptions) + "</ol>" if descriptions else ""
+    references = "\n".join(
+        f'<div class="citation">{html.escape(citation)}</div>'
+        for citation in format_references(keys)
+    )
     return f"""
     <section id="methods">
         <h1>Methods</h1>
@@ -1587,6 +1603,7 @@ van der Walt S, Descoteaux M, Nimmo-Smith I, and Dipy Contributors (2014).
 DIPY, a library for the analysis of diffusion MRI data.
 Frontiers in Neuroinformatics, vol.8, no.8.
 https://doi.org/10.3389/fninf.2014.00008</div>
+            {references}
         </div>
     </section>
     """

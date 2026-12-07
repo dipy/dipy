@@ -14,10 +14,15 @@ from dipy.workflows.base import (
     get_args_default,
     none_or_dtype,
 )
-from dipy.workflows.cli import cli_flows
+from dipy.workflows.cli import cli_extra_args, cli_flows
 from dipy.workflows.docstring_parser import NumpyDocString
 from dipy.workflows.flow_runner import run_flow
-from dipy.workflows.reconst import ReconstQBallBaseFlow, ReconstRUMBAFlow
+from dipy.workflows.reconst import (
+    ReconstDtiFlow,
+    ReconstQBallBaseFlow,
+    ReconstRUMBAFlow,
+)
+from dipy.workflows.references import pinned_arguments
 from dipy.workflows.tests.workflow_tests_utils import (
     DummyCombinedWorkflow,
     DummyFlow,
@@ -27,6 +32,26 @@ from dipy.workflows.tests.workflow_tests_utils import (
     DummyWorkflowOptionalStr,
 )
 from dipy.workflows.workflow import Workflow
+
+
+class MultiLineReferenceFlow(Workflow):
+    def run(self, in_file):
+        """Flow with hand-written references over several lines.
+
+        Parameters
+        ----------
+        in_file : string
+            fake input
+
+        References
+        ----------
+        First author, a title that
+        wraps onto a second line.
+
+        Second author, another title.
+
+        .. footbibliography::
+        """
 
 
 def test_none_or_dtype():
@@ -178,6 +203,38 @@ def test_iap_epilog_and_description():
     assert "Workflow used to test combined" in parser.description
 
 
+def test_iap_epilog_keeps_hand_written_references_apart():
+    parser = IntrospectiveArgumentParser()
+    parser.add_workflow(MultiLineReferenceFlow())
+    assert (
+        "First author, a title that\nwraps onto a second line.\n\n"
+        "Second author, another title."
+    ) in parser.epilog
+    assert "footbibliography" not in parser.epilog
+
+
+def test_iap_epilog_lists_library_references():
+    parser = IntrospectiveArgumentParser()
+    parser.add_workflow(ReconstDtiFlow())
+    assert "Batchelor" in parser.epilog
+    assert "Arsigny" in parser.epilog
+    assert "footbibliography" not in parser.epilog
+    assert parser.epilog.rstrip().endswith("Frontiers in Neuroinformatics, 1-18, 2014.")
+
+
+def test_iap_epilog_follows_the_pinned_arguments():
+    epilogs = {}
+    for cli_name in ("dipy_fit_csa", "dipy_fit_opdt"):
+        parser = IntrospectiveArgumentParser()
+        parser.add_workflow(
+            ReconstQBallBaseFlow(),
+            pinned=pinned_arguments(cli_extra_args[cli_name]),
+        )
+        epilogs[cli_name] = parser.epilog
+    assert "Tristan-Vega" not in epilogs["dipy_fit_csa"]
+    assert "Tristan-Vega" in epilogs["dipy_fit_opdt"]
+
+
 def test_flow_runner():
     old_argv = sys.argv
     sys.argv = [sys.argv[0]]
@@ -234,7 +291,6 @@ def test_add_default_args_to_docstring():
     # --- Test 1: Adds default values correctly ---
     def func1(a, b=10, c="hello"):
         """Sample function."""
-        pass
 
     npds1 = {"Parameters": [("a", "int", []), ("b", "int", []), ("c", "str", [])]}
     add_default_args_to_docstring(npds1, func1)
@@ -244,7 +300,6 @@ def test_add_default_args_to_docstring():
     # --- Test 2: Ignores non-default parameters ---
     def func2(x, y):
         """Function without defaults."""
-        pass
 
     npds2 = {"Parameters": [("x", "int", []), ("y", "int", [])]}
 
@@ -256,7 +311,6 @@ def test_add_default_args_to_docstring():
     # --- Test 3: Handles 'out_dir' special case ---
     def func3(out_dir="."):
         """Handles out_dir default properly."""
-        pass
 
     npds3 = {"Parameters": [("out_dir", "str", [])]}
 
@@ -267,7 +321,6 @@ def test_add_default_args_to_docstring():
     # --- Test 4: Handles empty docstring parameters ---
     def func4(a=42):
         """Function with an empty parameter list in docstring."""
-        pass
 
     npds4 = {"Parameters": []}  # No parameters in docstring
 
@@ -278,7 +331,6 @@ def test_add_default_args_to_docstring():
     # --- Test 5: Missing parameter in docstring ---
     def func5(a=42, b="test"):
         """Function with some missing parameters in docstring."""
-        pass
 
     npds5 = {
         "Parameters": [
@@ -304,7 +356,6 @@ def test_add_default_args_to_docstring():
             Another parameter with
             multiple lines of description.
         """
-        pass
 
     npds6 = {
         "Parameters": [

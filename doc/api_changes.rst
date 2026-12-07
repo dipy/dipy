@@ -115,6 +115,13 @@ DIPY 1.13.0 changes
   extension-less name, so an existing output was overwritten without
   ``--force``.
 
+- ``IntrospectiveArgumentParser.add_workflow`` gained the keyword-only parameter
+  ``pinned=None``, the argument values a command line fixes, such as ``method`` for
+  ``dipy_fit_opdt``. The ``-h`` epilog of every ``dipy_*`` command now lists the
+  references cited by the library code the workflow uses, in place of the raw
+  ``.. footbibliography::`` directive; ``pinned`` leaves out the references of the
+  branches those values rule out. Existing calls keep working unchanged.
+
 - ``dipy_lmm`` (``LinearMixedModelsFlow``) no longer uses ``statsmodels``. The
   model ``metric ~ group + (1 | subject)`` is now fitted by
   ``dipy.stats.analysis.lmm_group_pvalues``, a REML solver that converges further
