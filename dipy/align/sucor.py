@@ -760,6 +760,65 @@ def _const_weight_symbol(shape, lams, w_axis_means, w_diag_means):
     return K
 
 
+_FFT_SLAB = 8  # planes per piece of the threaded FFTs
+
+
+def _on_fixed_blocks(job, n, size):
+    """Run ``job(start, stop)`` over consecutive blocks of ``size`` that cover
+    ``range(n)``, on the thread pool. Unlike ``_on_blocks`` the blocks are the
+    same for any thread count."""
+    starts = range(0, n, size)
+    pool, nt = _pool()
+    if nt == 1 or n <= size:
+        for start in starts:
+            job(start, min(start + size, n))
+        return
+    list(pool.map(lambda start: job(start, min(start + size, n)), starts))
+
+
+def _rfftn(x):
+    """``scipy.fft.rfftn`` of a real array of 2 or more dimensions, on SuCor's
+    threads.
+
+    SciPy's own threads (``workers``) change the last digits of the result
+    with their number, because the lines a thread gets decide which of them
+    are transformed together in one SIMD vector. Here the array is cut into
+    slabs of a fixed size, each transformed by one thread, so the result is
+    the same for any thread count."""
+    half = np.empty(x.shape[:-1] + (x.shape[-1] // 2 + 1,), dtype=np.complex128)
+    inner = tuple(range(1, x.ndim))
+
+    def rows(a, b):
+        half[a:b] = sfft.rfftn(x[a:b], axes=inner, workers=1)
+
+    _on_fixed_blocks(rows, x.shape[0], _FFT_SLAB)
+    out = np.empty_like(half)
+
+    def first_axis(a, b):
+        out[:, a:b] = sfft.fft(half[:, a:b], axis=0, workers=1)
+
+    _on_fixed_blocks(first_axis, x.shape[1], _FFT_SLAB)
+    return out
+
+
+def _irfftn(X, shape):
+    """Inverse of ``_rfftn``: a real array of ``shape``."""
+    half = np.empty_like(X)
+    inner = tuple(range(1, len(shape)))
+
+    def first_axis(a, b):
+        half[:, a:b] = sfft.ifft(X[:, a:b], axis=0, workers=1)
+
+    _on_fixed_blocks(first_axis, X.shape[1], _FFT_SLAB)
+    out = np.empty(shape, dtype=np.float64)
+
+    def rows(a, b):
+        out[a:b] = sfft.irfftn(half[a:b], s=shape[1:], axes=inner, workers=1)
+
+    _on_fixed_blocks(rows, shape[0], _FFT_SLAB)
+    return out
+
+
 def _rfft_half(K):
     """The rfft half of a real, even Fourier symbol."""
     return np.ascontiguousarray(K[..., : K.shape[-1] // 2 + 1])
@@ -771,8 +830,7 @@ def _morozov_lambda_l2(field0, valid, sigma_pe_target, pe_ratio):
     gradient noise of the solution matches ``sigma_pe_target``."""
     shape = field0.shape
     ndim = len(shape)
-    nw = _num_threads()
-    f_hat = sfft.rfftn(field0 * valid, workers=nw)
+    f_hat = _rfftn(field0 * valid)
 
     def solve(lam_perp):
         K = _const_weight_symbol(
@@ -781,9 +839,7 @@ def _morozov_lambda_l2(field0, valid, sigma_pe_target, pe_ratio):
             [1.0] * ndim,
             [(1.0, 1.0)] * (ndim * (ndim - 1) // 2),
         )
-        return sfft.irfftn(
-            f_hat / np.maximum(_rfft_half(K), 1e-12), s=shape, workers=nw
-        )
+        return _irfftn(f_hat / np.maximum(_rfft_half(K), 1e-12), shape)
 
     lo, hi = 1e-3, 1e4
     best_lam = 1.0
@@ -954,7 +1010,6 @@ def _charbonnier_regularize(
             _fft_precond,
             inv_sym=_rfft_half(1.0 / np.maximum(symbol, 1e-8)),
             shape=shape,
-            workers=_num_threads(),
         )
 
         u_new = _pcg(matvec, precond, rhs, u.reshape(-1), cg_tol, cg_maxiter).reshape(
@@ -973,14 +1028,9 @@ def _charbonnier_regularize(
     return u
 
 
-def _fft_precond(r, *, inv_sym, shape, workers):
+def _fft_precond(r, *, inv_sym, shape):
     """The constant-weight Fourier preconditioner applied to the vector ``r``."""
-    out = sfft.irfftn(
-        sfft.rfftn(r.reshape(shape), workers=workers) * inv_sym,
-        s=shape,
-        workers=workers,
-    )
-    return out.reshape(-1)
+    return _irfftn(_rfftn(r.reshape(shape)) * inv_sym, shape).reshape(-1)
 
 
 # ============================================================================
