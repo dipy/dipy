@@ -1,3 +1,4 @@
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -286,20 +287,44 @@ def _random_intercept_reml(log_gamma, n, s, q, g, n_obs):
     return criterion, beta, rvr
 
 
+def _reml_criterion(log_gamma, n, s, q, g, n_obs):
+    """Negative profiled REML log-likelihood only.
+
+    Parameters
+    ----------
+    log_gamma : ndarray, shape (n_segments,)
+        Log of the ratio between the random-intercept variance and the
+        residual variance.
+    n, s, q : ndarray, shape (n_segments, n_subjects)
+        Number of observations, sum and sum of squares of the response for
+        each subject in each segment.
+    g : ndarray, shape (n_subjects,)
+        Group indicator of each subject.
+    n_obs : ndarray, shape (n_segments,)
+        Number of observations in each segment.
+
+    Returns
+    -------
+    criterion : ndarray, shape (n_segments,)
+        First output of :func:`_random_intercept_reml`.
+
+    """
+    return _random_intercept_reml(log_gamma, n, s, q, g, n_obs)[0]
+
+
 def _group_effect_variance(log_gamma, n, s, g, n_obs, beta, rvr):
     """Variance of the group effect from the observed REML information.
 
     The covariance of the fixed effects is the inverse of the joint Hessian
     of the REML log-likelihood with respect to the fixed effects and the
-    variance ratio, as computed by ``statsmodels`` ``MixedLM``. Near a zero
-    random-intercept variance the cross terms are not negligible, so the
-    simpler ``scale * inv(X' V^-1 X)`` would understate the variance.
+    variance ratio. Near a zero random-intercept variance the cross terms are
+    not negligible, so the simpler ``scale * inv(X' V^-1 X)`` would understate
+    the variance.
 
     When the joint Hessian is not positive definite, which happens when the
     variance ratio is on the zero boundary, it is not an information matrix.
     The fixed-effect block alone is used then, which gives
-    ``scale * inv(X' X)``. ``statsmodels`` keeps the joint Hessian there and
-    can return p-values many orders of magnitude too small.
+    ``scale * inv(X' X)``.
 
     Parameters
     ----------
@@ -325,15 +350,13 @@ def _group_effect_variance(log_gamma, n, s, g, n_obs, beta, rvr):
     gamma = np.exp(log_gamma)[:, None]
     d = 1 + n * gamma
     x = np.stack([np.ones_like(g), g], axis=1)
+    xx = x[:, :, None] * x[:, None, :]
     e = s - n * (beta[:, :1] + beta[:, 1:] * g)
     n_res = (n_obs - 2)[:, None]
 
-    def xwx(weights):
-        return np.einsum("ds,si,sj->dij", weights, x, x)
-
-    xvx = xwx(n / d)
-    dxvx = xwx(-(n**2) / d**2)
-    d2xvx = xwx(2 * n**3 / d**3)
+    xvx = np.tensordot(n / d, xx, axes=1)
+    dxvx = np.tensordot(-(n**2) / d**2, xx, axes=1)
+    d2xvx = np.tensordot(2 * n**3 / d**3, xx, axes=1)
     inv_xvx = np.linalg.inv(xvx)
     first = inv_xvx @ dxvx
 
@@ -359,14 +382,71 @@ def _group_effect_variance(log_gamma, n, s, g, n_obs, beta, rvr):
     return np.where(positive, var_joint, var_fixed)
 
 
-def lmm_group_pvalues(values, group, subject, segment, *, n_segments):
+def _reml_group_pvalues(n, s, q, g, n_obs):
+    """Fit the REML random-intercept model and test the group effect.
+
+    The REML criterion is evaluated on a coarse grid of log variance ratios
+    first, so that the golden-section refinement starts inside the bracket of
+    the global minimum instead of assuming a unimodal criterion. A zero
+    random-intercept variance is kept when it is at least as good as the
+    refined optimum.
+
+    Parameters
+    ----------
+    n, s, q : ndarray, shape (n_segments, n_subjects)
+        Number of observations, sum and sum of squares of the response for
+        each subject in each segment. Each segment must have a positive
+        residual variance.
+    g : ndarray, shape (n_subjects,)
+        Group indicator of each subject.
+    n_obs : ndarray, shape (n_segments,)
+        Number of observations in each segment.
+
+    Returns
+    -------
+    pvalues : ndarray, shape (n_segments,)
+        Two-sided Wald p-value of the group effect in each segment.
+
+    """
+    n_segments = len(n)
+    criterion = partial(_reml_criterion, n=n, s=s, q=q, g=g, n_obs=n_obs)
+
+    grid = np.arange(-25.0, 12.5, 0.5)
+    grid_values = np.stack([criterion(np.full(n_segments, t)) for t in grid])
+    best = np.argmin(grid_values, axis=0)
+    lo = grid[np.maximum(best - 1, 0)]
+    hi = grid[np.minimum(best + 1, len(grid) - 1)]
+
+    inv_phi = (np.sqrt(5) - 1) / 2
+    x1 = hi - inv_phi * (hi - lo)
+    x2 = lo + inv_phi * (hi - lo)
+    f1, f2 = criterion(x1), criterion(x2)
+    for _ in range(60):
+        left = f1 < f2
+        hi = np.where(left, x2, hi)
+        lo = np.where(left, lo, x1)
+        x2_new = np.where(left, x1, lo + inv_phi * (hi - lo))
+        x1_new = np.where(left, hi - inv_phi * (hi - lo), x2)
+        f_new = criterion(np.where(left, x1_new, x2_new))
+        f1, f2 = np.where(left, f_new, f2), np.where(left, f1, f_new)
+        x1, x2 = x1_new, x2_new
+    log_gamma = (lo + hi) / 2
+
+    at_zero = criterion(np.full(n_segments, -np.inf))
+    log_gamma = np.where(at_zero <= criterion(log_gamma), -np.inf, log_gamma)
+
+    _, beta, rvr = _random_intercept_reml(log_gamma, n, s, q, g, n_obs)
+    var_beta = _group_effect_variance(log_gamma, n, s, g, n_obs, beta, rvr)
+    return erfc(np.abs(beta[:, 1]) / np.sqrt(2 * var_beta))
+
+
+def lmm_group_pvalues(values, group, subject, segment, *, n_segments=None):
     """Group-effect p-values of a random-intercept linear mixed model.
 
     Fits ``values ~ group + (1 | subject)`` by restricted maximum likelihood
     (REML) independently within each along-tract segment and returns the Wald
     p-value of the group effect, as used by BUAN :footcite:p:`Chandio2020a`.
-    The model and the standard error of the group effect are the ones of
-    ``statsmodels.formula.api.mixedlm(...).fit()``.
+    The model is the one of ``statsmodels.formula.api.mixedlm(...).fit()``.
 
     The group indicator is constant within a subject, so the REML criterion
     only depends on the per-subject count, sum and sum of squares of the
@@ -386,13 +466,16 @@ def lmm_group_pvalues(values, group, subject, segment, *, n_segments):
     segment : array_like of int, shape (n_points,)
         Zero-based segment (disk) index of each point. Points with an index
         outside ``[0, n_segments)`` are ignored.
-    n_segments : int
-        Number of segments.
+    n_segments : int, optional
+        Number of segments. When not given, it is the largest segment index
+        plus one.
 
     Returns
     -------
     pvalues : ndarray, shape (n_segments,)
-        Two-sided Wald p-value of the group effect in each segment.
+        Two-sided Wald p-value of the group effect in each segment. It is NaN
+        in segments where the response has no residual variance, e.g. when
+        it is constant.
 
     Raises
     ------
@@ -415,6 +498,8 @@ def lmm_group_pvalues(values, group, subject, segment, *, n_segments):
     group = np.asarray(group, dtype=float)
     segment = np.asarray(segment)
     subject = np.asarray(subject)
+    if n_segments is None:
+        n_segments = int(segment.max()) + 1 if segment.size else 0
 
     keep = (
         np.isfinite(values)
@@ -463,39 +548,17 @@ def lmm_group_pvalues(values, group, subject, segment, *, n_segments):
     s = np.bincount(key, weights=values, minlength=size).reshape(n.shape)
     q = np.bincount(key, weights=values * values, minlength=size).reshape(n.shape)
 
-    def criterion(log_gamma):
-        return _random_intercept_reml(log_gamma, n, s, q, g, n_obs)[0]
-
-    # The REML criterion is evaluated on a coarse grid of log variance ratios
-    # first so that the golden-section refinement starts inside the bracket
-    # of the global minimum instead of assuming a unimodal criterion.
-    grid = np.arange(-25.0, 12.5, 0.5)
-    grid_values = np.stack([criterion(np.full(n_segments, t)) for t in grid])
-    best = np.argmin(grid_values, axis=0)
-    lo = grid[np.maximum(best - 1, 0)]
-    hi = grid[np.minimum(best + 1, len(grid) - 1)]
-
-    inv_phi = (np.sqrt(5) - 1) / 2
-    x1 = hi - inv_phi * (hi - lo)
-    x2 = lo + inv_phi * (hi - lo)
-    f1, f2 = criterion(x1), criterion(x2)
-    for _ in range(60):
-        left = f1 < f2
-        hi = np.where(left, x2, hi)
-        lo = np.where(left, lo, x1)
-        x2_new = np.where(left, x1, lo + inv_phi * (hi - lo))
-        x1_new = np.where(left, hi - inv_phi * (hi - lo), x2)
-        f_new = criterion(np.where(left, x1_new, x2_new))
-        f1, f2 = np.where(left, f_new, f2), np.where(left, f1, f_new)
-        x1, x2 = x1_new, x2_new
-    log_gamma = (lo + hi) / 2
-
-    at_zero = criterion(np.full(n_segments, -np.inf))
-    log_gamma = np.where(at_zero <= criterion(log_gamma), -np.inf, log_gamma)
-
-    _, beta, rvr = _random_intercept_reml(log_gamma, n, s, q, g, n_obs)
-    var_beta = _group_effect_variance(log_gamma, n, s, g, n_obs, beta, rvr)
-    return erfc(np.abs(beta[:, 1]) / np.sqrt(2 * var_beta))
+    # Without residual variance (e.g. a constant segment) the REML criterion
+    # is unbounded and the group effect cannot be tested.
+    with np.errstate(divide="ignore", invalid="ignore"):
+        _, _, rss = _random_intercept_reml(
+            np.full(n_segments, -np.inf), n, s, q, g, n_obs
+        )
+    fit = rss > 1e-12 * q.sum(axis=1)
+    pvalues = np.full(n_segments, np.nan)
+    if fit.any():
+        pvalues[fit] = _reml_group_pvalues(n[fit], s[fit], q[fit], g, n_obs[fit])
+    return pvalues
 
 
 def _as_streamlines(bundle):

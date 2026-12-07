@@ -737,6 +737,32 @@ class LinearMixedModelsFlow(Workflow):
             self.save_lmm_plot(save_file, file_name, bundle_name, x, y)
 
 
+def _iter_subject_bundles(subjects, bundle_name):
+    """Load the same recognized bundle of each subject, one at a time.
+
+    Parameters
+    ----------
+    subjects : list of str or Path
+        Subject folders, each with a ``rec_bundles`` sub-folder.
+    bundle_name : str
+        File name of the bundle in the ``rec_bundles`` folders.
+
+    Yields
+    ------
+    streamlines : Streamlines
+        Streamlines of the bundle of each subject, in the order of
+        ``subjects``.
+
+    """
+    for sub in subjects:
+        logger.info(sub)
+        yield load_tractogram(
+            Path(sub) / "rec_bundles" / bundle_name,
+            reference="same",
+            bbox_valid_check=False,
+        ).streamlines
+
+
 class BundleShapeAnalysis(Workflow):
     @classmethod
     def get_short_name(cls):
@@ -792,20 +818,14 @@ class BundleShapeAnalysis(Workflow):
                     if dpath.is_dir():
                         all_subjects.append(dpath)
 
-        def load_bundles(bun):
-            for sub in all_subjects:
-                logger.info(sub)
-                yield load_tractogram(
-                    Path(sub) / "rec_bundles" / bun,
-                    reference="same",
-                    bbox_valid_check=False,
-                ).streamlines
-
         bundles = [p.name for p in (Path(all_subjects[0]) / "rec_bundles").iterdir()]
         for bun in bundles:
             logger.info(bun)
             ba_matrix = bundle_shape_similarity_matrix(
-                load_bundles(bun), rng, clust_thr=clust_thr, threshold=threshold
+                _iter_subject_bundles(all_subjects, bun),
+                rng,
+                clust_thr=clust_thr,
+                threshold=threshold,
             )
             logger.info("saving BA score matrix")
             np.save(Path(out_dir) / (bun[:-4] + ".npy"), ba_matrix)

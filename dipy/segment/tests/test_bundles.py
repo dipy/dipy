@@ -10,6 +10,7 @@ from dipy.segment.bundles import (
     bundle_adjacency,
     bundle_shape_similarity,
     bundle_shape_similarity_matrix,
+    check_range,
 )
 from dipy.segment.clustering import qbx_and_merge
 from dipy.testing.decorators import set_random_number_generator
@@ -366,3 +367,14 @@ def test_bundle_shape_similarity_matrix():
         bundle_shape_similarity(f, shifted, np.random.default_rng(0), threshold=6),
     )
     assert_equal(bundle_shape_similarity(f, Streamlines(), np.random.default_rng(0)), 0)
+
+
+def test_check_range():
+    streamline = np.array([[0, 0, 0], [3, 0, 0], [3, 4, 0]], dtype=float)
+    assert check_range(streamline, gt=6, lt=8) is True
+    assert check_range(streamline, gt=7, lt=8) is False
+    assert check_range(streamline, gt=6, lt=7) is False
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+        assert check_range(streamline, 6, 8) is True
+    assert any(issubclass(x.category, UserWarning) for x in w)

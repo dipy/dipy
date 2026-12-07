@@ -23,12 +23,25 @@ from dipy.utils.deprecator import warning_for_keywords
 from dipy.utils.logging import logger
 
 
-def check_range(streamline, gt, lt):
-    length_s = length(streamline)
-    if (length_s > gt) & (length_s < lt):
-        return True
-    else:
-        return False
+@warning_for_keywords()
+def check_range(streamline, *, gt, lt):
+    """Check whether the length of a streamline is strictly within a range.
+
+    Parameters
+    ----------
+    streamline : ndarray, shape (n_points, 3)
+        Streamline.
+    gt : float
+        The length must be strictly greater than this value.
+    lt : float
+        The length must be strictly less than this value.
+
+    Returns
+    -------
+    in_range : bool
+        True if ``gt < length(streamline) < lt``.
+    """
+    return bool(gt < length(streamline) < lt)
 
 
 def bundle_adjacency(dtracks0, dtracks1, threshold):

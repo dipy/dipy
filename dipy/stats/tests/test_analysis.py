@@ -767,6 +767,36 @@ def test_lmm_group_pvalues_non_constant_group():
         lmm_group_pvalues(values, bad_group, subject, segment, n_segments=6)
 
 
+@pytest.mark.parametrize(
+    "constant",
+    [
+        lambda group: 0.0,
+        lambda group: np.float32(0.1),
+        lambda group: 0.3 + 0.1 * group,
+    ],
+    ids=["zero", "float32", "per_group"],
+)
+def test_lmm_group_pvalues_constant_segment(constant):
+    values, group, subject, segment = _lmm_data(np.random.default_rng(3))
+    p = lmm_group_pvalues(values, group, subject, segment, n_segments=6)
+
+    # A segment without residual variance gets NaN, the others are unchanged.
+    flat = segment == 2
+    values = values.copy()
+    values[flat] = (constant(group) + np.zeros_like(values))[flat]
+    p_flat = lmm_group_pvalues(values, group, subject, segment, n_segments=6)
+    assert np.isnan(p_flat[2])
+    others = np.arange(6) != 2
+    npt.assert_allclose(p_flat[others], p[others])
+
+
+def test_lmm_group_pvalues_default_n_segments():
+    data = _lmm_data(np.random.default_rng(3))
+    npt.assert_array_equal(
+        lmm_group_pvalues(*data), lmm_group_pvalues(*data, n_segments=6)
+    )
+
+
 def test_lmm_group_pvalues_reference():
     # Reference p-values from statsmodels MixedLM ("fa ~ group",
     # groups=subject, REML) refined with Nelder-Mead then BFGS until the REML
