@@ -6,7 +6,7 @@
 """Multithreaded local PCA denoising kernel used by ``genpca``."""
 
 from cython.parallel cimport prange, threadid
-from libc.math cimport NAN, sqrt
+from libc.math cimport sqrt
 from libc.stdint cimport uintptr_t
 from libc.stdlib cimport free, malloc
 
@@ -208,7 +208,10 @@ cdef inline double _nonneg(double x) noexcept nogil:
 
 cdef double _classify(floating *eigvals, int m, int n,
                       int *ncomps) noexcept nogil:
-    """Noise variance from ascending eigenvalues, see ``pca_classifier``."""
+    """Noise variance from ascending eigenvalues, see ``pca_classifier``.
+
+    Needs ``m >= 1`` and ``n >= 2``.
+    """
     cdef int start = m - (n - 1) if m > n - 1 else 0
     cdef floating *L = eigvals + start
     cdef int mt = m - start
@@ -219,15 +222,14 @@ cdef double _classify(floating *eigvals, int m, int n,
     for c in range(mt):
         s += _nonneg(L[c])
     c = mt - 1
-    while c >= 0:
+    while c > 0:
         r = _nonneg(L[c]) - l0 - 4.0 * sqrt((c + 1.0) / n) * s / (c + 1.0)
         if not r > 0:
-            ncomps[0] = c + 1
-            return s / (c + 1.0)
+            break
         s = _nonneg(s - _nonneg(L[c]))
         c -= 1
-    ncomps[0] = 0
-    return NAN
+    ncomps[0] = c + 1
+    return s / (c + 1.0)
 
 
 def pca_classifier(L, nvoxels):
@@ -241,7 +243,7 @@ def pca_classifier(L, nvoxels):
     L : array (n,)
         Array containing the PCA eigenvalues in ascending order.
     nvoxels : int
-        Number of voxels used to compute L.
+        Number of voxels used to compute L. Must be at least 2.
 
     Returns
     -------
@@ -249,6 +251,11 @@ def pca_classifier(L, nvoxels):
         Estimation of the noise variance.
     ncomps : int
         Number of eigenvalues related to noise.
+
+    Raises
+    ------
+    ValueError
+        If ``L`` is empty or ``nvoxels`` is below 2.
 
     Notes
     -----
@@ -265,6 +272,8 @@ def pca_classifier(L, nvoxels):
     cdef double var
     if eig.shape[0] == 0:
         raise ValueError("At least one eigenvalue is required.")
+    if nvoxels < 2:
+        raise ValueError(f"nvoxels must be at least 2, got {nvoxels}.")
     var = _classify(&eig[0], <int>eig.shape[0], <int>nvoxels, &ncomps)
     return var, ncomps
 

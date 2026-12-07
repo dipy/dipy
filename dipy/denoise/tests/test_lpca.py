@@ -407,6 +407,9 @@ def test_pca_classifier(rng=None):
     std_error = abs(std - std_gt) / std_gt * 100
     assert_(std_error < 5)
 
+    assert_raises(ValueError, _pca_classifier, L, 1)
+    assert_raises(ValueError, _pca_classifier, L[:0], 125)
+
 
 @set_random_number_generator()
 def test_mppca_in_phantom(rng=None):

@@ -138,15 +138,15 @@ def compute_suggested_patch_radius(arr, patch_size):
 def _local_pca_loop(
     arr,
     *,
-    mask,
     patch_radius_arr,
-    patch_size,
-    sigma,
-    var,
-    tau_factor,
-    is_svd,
-    calc_dtype,
-    return_sigma,
+    mask=None,
+    patch_size=None,
+    sigma=None,
+    var=None,
+    tau_factor=None,
+    is_svd=False,
+    calc_dtype=None,
+    return_sigma=False,
 ):
     """Accumulate local PCA patch estimates one voxel at a time.
 
@@ -156,23 +156,25 @@ def _local_pca_loop(
     ----------
     arr : 4D array
         Data to be denoised.
-    mask : 3D boolean array
-        Patch centers to process.
     patch_radius_arr : ndarray (3,)
         Patch radius along each spatial axis.
-    patch_size : ndarray (3,)
-        Patch size along each spatial axis.
-    sigma : float or 3D array or None
+    mask : 3D boolean array, optional
+        Patch centers to process. If None, every patch center is processed.
+    patch_size : ndarray (3,), optional
+        Patch size along each spatial axis. If None, it is derived from
+        ``patch_radius_arr``.
+    sigma : float or 3D array, optional
         Noise standard deviation. If None, it is estimated per patch.
-    var : 3D array or None
-        Noise variance matching ``sigma``.
-    tau_factor : float
-        Eigenvalue threshold factor.
-    is_svd : bool
+    var : 3D array, optional
+        Noise variance matching ``sigma``. Required when ``sigma`` is given.
+    tau_factor : float, optional
+        Eigenvalue threshold factor. If None, it is
+        ``1 + sqrt(dim / num_samples)``.
+    is_svd : bool, optional
         Use an SVD instead of an eigenvalue decomposition.
-    calc_dtype : dtype
-        Computation dtype.
-    return_sigma : bool
+    calc_dtype : dtype, optional
+        Computation dtype. If None, the dtype of ``arr`` is used.
+    return_sigma : bool, optional
         Accumulate the estimated noise variance.
 
     Returns
@@ -186,8 +188,16 @@ def _local_pca_loop(
     thetavar : 3D array or None
         Sum of the patch weights used for ``var``, if requested.
     """
+    if patch_size is None:
+        patch_size = compute_patch_size(patch_radius_arr)
+    if mask is None:
+        mask = np.ones(arr.shape[:3], dtype=bool)
+    if calc_dtype is None:
+        calc_dtype = arr.dtype
     num_samples = compute_num_samples(patch_size)
     dim = arr.shape[-1]
+    if tau_factor is None:
+        tau_factor = 1 + np.sqrt(dim / num_samples)
     theta = np.zeros(arr.shape, dtype=calc_dtype)
     thetax = np.zeros(arr.shape, dtype=calc_dtype)
     thetavar = None
