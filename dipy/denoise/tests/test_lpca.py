@@ -662,3 +662,20 @@ def test_genpca_mask_matches_whole_volume(rng=None):
         # Any non-zero value is inside, as for a boolean mask.
         den = mppca(arr, mask=0.4 * mask, patch_radius=2, pca_method=pca_method)
         assert_array_almost_equal(den[mask], full[mask], decimal=8)
+
+
+@set_random_number_generator(1357)
+def test_genpca_mask_shape(rng=None):
+    arr = _low_rank_volume(rng, shape=(8, 8, 6), dim=20)
+    for bad in (np.ones((8, 8), dtype=bool), np.ones((8, 8, 5), dtype=bool)):
+        assert_raises(ValueError, genpca, arr, mask=bad, patch_radius=1)
+
+
+@set_random_number_generator(9753)
+def test_genpca_zero_sigma_keeps_input(rng=None):
+    # With a zero threshold every component is kept, including the dim - n
+    # null eigenvalues of the Gram path (27 samples < 40 dimensions).
+    for dim in (40, 20):
+        arr = _low_rank_volume(rng, shape=(7, 6, 5), dim=dim)
+        den = genpca(arr, sigma=0.0, patch_radius=1, suppress_warning=True)
+        assert_array_almost_equal(den, arr.clip(min=0), decimal=8)
