@@ -131,7 +131,7 @@ class _Level:
         self.n_voxels = self.n_lines * n
         self.buffers = []
 
-    def buffer(self, data=None, *, nbytes=None, usage="STORAGE | COPY_SRC | COPY_DST"):
+    def buffer(self, *, data=None, nbytes=None, usage="STORAGE | COPY_SRC | COPY_DST"):
         if data is None:
             buf = self.device.create_buffer(size=max(int(nbytes), 4), usage=usage)
         else:
@@ -157,7 +157,7 @@ class _Level:
         p["row"] = row
         for name, value in values.items():
             p[name] = value
-        return self.buffer(p, usage="UNIFORM | COPY_DST"), grid
+        return self.buffer(data=p, usage="UNIFORM | COPY_DST"), grid
 
     def bind(self, name, resources):
         """(pipeline, bind group, dispatch size) of the pass ``name`` with the
@@ -263,9 +263,11 @@ def run_level(
     den = 4.0 * nv
     try:
         buf = {
-            "cdf": lv.buffer(np.stack([cdf_a, cdf_b]).astype(np.float32, copy=False)),
-            "u": lv.buffer(np.ascontiguousarray(u, dtype=np.float32)),
-            "mom": lv.buffer(np.zeros(nv, dtype=np.float32)),
+            "cdf": lv.buffer(
+                data=np.stack([cdf_a, cdf_b]).astype(np.float32, copy=False)
+            ),
+            "u": lv.buffer(data=np.ascontiguousarray(u, dtype=np.float32)),
+            "mom": lv.buffer(data=np.zeros(nv, dtype=np.float32)),
             "stats": lv.buffer(nbytes=8 * nl),
         }
         for name in ("res", "ga", "gb", "t1", "t2"):
@@ -280,7 +282,7 @@ def run_level(
         axes = [ax for ax in order if float(sigmas[ax]) > 1e-15]
         taps = [_gaussian_taps(float(sigmas[ax])) for ax in axes]
         if axes:
-            buf["taps"] = lv.buffer(np.concatenate(taps))
+            buf["taps"] = lv.buffer(data=np.concatenate(taps))
         smooth, tap0 = "mom", 0
         for ax, w in zip(axes, taps):
             dst = "t2" if smooth == "t1" else "t1"

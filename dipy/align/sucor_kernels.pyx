@@ -60,7 +60,7 @@ cdef inline void _arm(const real* cdf, const real* ue, real sign, Py_ssize_t n,
     for edges on the grid, which is everywhere the displacement is zero.)"""
     cdef Py_ssize_t e, il
     cdef real raw, me, f, w, cl, slope
-    cdef real lo = -0.5, hi = n - 0.5, top = n - 1
+    cdef real lo = -0.5, hi = n - 0.5, top = <real> (n - 1)
     for e in range(n + 1):
         raw = (e - <real> 0.5) + sign * ue[e]
         me = raw
@@ -411,9 +411,9 @@ cdef inline double _sample_extended(const double* v, Py_ssize_t X, Py_ssize_t Y,
     ``scipy.ndimage.map_coordinates(order=1, mode="nearest")``."""
     cdef Py_ssize_t i0, i1, j0, j1, k0, k1
     cdef double x0, x1, y0, y1, z0, z1, acc
-    x = 0 if x < 0 else (X - 1 if x > X - 1 else x)
-    y = 0 if y < 0 else (Y - 1 if y > Y - 1 else y)
-    z = 0 if z < 0 else (Z - 1 if z > Z - 1 else z)
+    x = 0 if x < 0 else (<double> (X - 1) if x > X - 1 else x)
+    y = 0 if y < 0 else (<double> (Y - 1) if y > Y - 1 else y)
+    z = 0 if z < 0 else (<double> (Z - 1) if z > Z - 1 else z)
     i0 = <Py_ssize_t> floor(x)
     j0 = <Py_ssize_t> floor(y)
     k0 = <Py_ssize_t> floor(z)
@@ -489,9 +489,9 @@ def joint_resample(double[:, :, ::1] raw, double[:, :, ::1] field,
                         f = _sample_extended(pf, X, Y, Z, x[0], x[1], x[2])
                         g = _sample_extended(pg, X, Y, Z, x[0], x[1], x[2])
                     else:
-                        x[0] = i
-                        x[1] = j
-                        x[2] = k
+                        x[0] = <double> i
+                        x[1] = <double> j
+                        x[2] = <double> k
                         f = field[i, j, k]
                         g = field_grad[i, j, k]
                     x[pe_axis] += f
@@ -542,7 +542,7 @@ def pullback_field(double[:, ::1] cdf, double[:, ::1] u, Py_ssize_t[::1] rows,
                 if kf - 0.5 > me:
                     kf -= 1
                 if kf > n - 1:
-                    kf = n - 1
+                    kf = <double> (n - 1)
                 k = <Py_ssize_t> kf
                 c = (cdf[i, k + 1] - cdf[i, k]) * (me - (kf - 0.5)) + cdf[i, k]
                 if e > 0:
