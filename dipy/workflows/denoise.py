@@ -15,8 +15,8 @@ from dipy.io.gradients import read_bvals_bvecs
 from dipy.io.image import load_nifti, save_nifti
 from dipy.segment.threshold import otsu
 from dipy.utils.logging import logger
-from dipy.workflows.multi_io import _resolve_matching_files
-from dipy.workflows.utils import _load_mask
+from dipy.workflows.multi_io import resolve_matching_files
+from dipy.workflows.utils import load_mask
 from dipy.workflows.workflow import Workflow
 
 DENOISING_METHODS = ("auto", "patch2self", "mppca", "nlmeans")
@@ -231,12 +231,10 @@ class DenoiseFlow(Workflow):
 
         io_it = self.get_io_iterator()
         n_inputs = len(io_it.inputs[0]) if io_it else 0
-        bvalues_files = _resolve_matching_files(
+        bvalues_files = resolve_matching_files(
             bvalues_files, n_inputs=n_inputs, label="b-values"
         )
-        mask_files = _resolve_matching_files(
-            mask_files, n_inputs=n_inputs, label="mask"
-        )
+        mask_files = resolve_matching_files(mask_files, n_inputs=n_inputs, label="mask")
 
         for idx, (fpath, odenoised) in enumerate(io_it):
             if self._skip:
@@ -258,7 +256,7 @@ class DenoiseFlow(Workflow):
                     )
                     sys.exit(1)
                 b0s_mask = bvals <= b0_threshold
-            mask = _load_mask(mask_files, idx, data)
+            mask = load_mask(mask_files, idx=idx, data=data)
 
             chosen = method
             if method == "auto":
@@ -601,13 +599,13 @@ class LPCAFlow(Workflow):
         io_it = self.get_io_iterator()
         if isinstance(patch_radius, list) and len(patch_radius) == 1:
             patch_radius = int(patch_radius[0])
-        mask_files = _resolve_matching_files(
+        mask_files = resolve_matching_files(
             mask_files, n_inputs=len(io_it.inputs[0]) if io_it else 0, label="mask"
         )
         for idx, (dwi, bval, bvec, odenoised) in enumerate(io_it):
             logger.info("Denoising %s", dwi)
             data, affine, image = load_nifti(dwi, return_img=True)
-            mask = _load_mask(mask_files, idx, data)
+            mask = load_mask(mask_files, idx=idx, data=data)
 
             sigma_used = sigma
             if not sigma:
@@ -696,13 +694,13 @@ class MPPCAFlow(Workflow):
         if isinstance(patch_radius, list) and len(patch_radius) == 1:
             patch_radius = int(patch_radius[0])
 
-        mask_files = _resolve_matching_files(
+        mask_files = resolve_matching_files(
             mask_files, n_inputs=len(io_it.inputs[0]) if io_it else 0, label="mask"
         )
         for idx, (dwi, odenoised, osigma) in enumerate(io_it):
             logger.info("Denoising %s", dwi)
             data, affine, image = load_nifti(dwi, return_img=True)
-            mask = _load_mask(mask_files, idx, data)
+            mask = load_mask(mask_files, idx=idx, data=data)
 
             denoised_data, sigma = mppca(
                 data,

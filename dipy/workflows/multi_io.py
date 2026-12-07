@@ -41,7 +41,7 @@ def _resolve_path_or_pattern(path):
         )
 
 
-def _resolve_matching_files(files, *, n_inputs, label):
+def resolve_matching_files(files, *, n_inputs, label):
     """Resolve optional per-input files and check there is one per input.
 
     Parameters

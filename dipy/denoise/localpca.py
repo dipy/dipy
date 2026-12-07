@@ -366,6 +366,11 @@ def genpca(
         centers = mask
     else:
         mask = np.asarray(mask, dtype=bool)
+        if mask.shape != arr.shape[:3]:
+            raise ValueError(
+                f"mask has shape {mask.shape}, expected the spatial shape "
+                f"{arr.shape[:3]} of the data."
+            )
         # Patches centred outside the mask still cover voxels inside it.
         centers = maximum_filter(mask, size=tuple(patch_size), mode="constant")
 

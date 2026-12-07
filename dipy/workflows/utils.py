@@ -30,7 +30,7 @@ def handle_vol_idx(vol_idx):
     return vol_idx
 
 
-def _load_mask(mask_files, idx, data):
+def load_mask(mask_files, *, idx, data):
     """Load the mask of one input volume.
 
     Parameters
