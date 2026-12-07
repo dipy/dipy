@@ -178,6 +178,10 @@ def test_mode_evals(rng=None):
     npt.assert_array_almost_equal(mode(evals=evals), expected)
     npt.assert_array_almost_equal(mode(q_form), expected)
     npt.assert_array_almost_equal(mode(q_form=q_form[0]), expected[0])
+    for axis in (0, 1):
+        npt.assert_array_almost_equal(
+            mode(evals=np.moveaxis(evals, -1, axis), axis=axis), expected
+        )
 
     special = np.array(
         [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [2.0, 1.0, 1.0], [1.0, 2.0, 2.0]]
@@ -205,12 +209,15 @@ def test_mode_evals(rng=None):
 
 
 @set_random_number_generator()
-def test_mode_isotropic(rng=None):
+def test_mode_isotropic_rounding(rng=None):
     for dtype in (np.float32, np.float64):
         for scale in (7e-4, 3e-3, 0.1, 1.0, 1e3):
             iso = np.full(3, scale, dtype=dtype)
             assert mode(evals=iso) == 0
             assert mode(np.diag(iso)) == 0
+
+        iso = np.full((3, 5), 3e-3, dtype=dtype)
+        assert np.all(mode(evals=iso, axis=0) == 0)
 
         evecs = np.linalg.qr(rng.standard_normal((100, 3, 3)))[0]
         lam = rng.uniform(1e-4, 1e-2, 100)
