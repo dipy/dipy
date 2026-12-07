@@ -37,7 +37,10 @@ series) and both series are corrected::
 The PE axis is the axis of the voxel array along which the PE gradient was
 applied: ``PhaseEncodingDirection`` ``i``, ``j`` or ``k`` in the BIDS sidecar
 is axis 0, 1 or 2. ``--pe_direction`` takes that BIDS value directly (``j-``
-for example) in place of ``--pe_axis``. The two inputs only need to be
+for example) in place of ``--pe_axis``. Without either option, the axis is
+read from the JSON sidecars next to the two inputs and, if they do not give
+it, from the phase dimension in the NIfTI headers. The command stops with an
+error if the axis is in none of these. The two inputs only need to be
 opposite; swapping them flips the sign of the field.
 
 The second input can also be a single b0 volume acquired with the opposite
@@ -51,8 +54,9 @@ With two full series, ``--eddy`` also corrects the eddy-current distortion and
 the motion of every volume. Give the b-values and b-vectors of each series::
 
     dipy_correct_sucor dwi_AP.nii.gz dwi_PA.nii.gz --pe_axis 1 --eddy \
-        --bvalues_plus AP.bval --bvectors_plus AP.bvec \
-        --bvalues_minus PA.bval --bvectors_minus PA.bvec --out_dir sucor_output
+        --bvalues_files_plus AP.bval --bvectors_files_plus AP.bvec \
+        --bvalues_files_minus PA.bval --bvectors_files_minus PA.bvec \
+        --out_dir sucor_output
 
 The susceptibility field is estimated from the mean b0 of each series. Then
 every volume is predicted from all the others by a Gaussian process over the

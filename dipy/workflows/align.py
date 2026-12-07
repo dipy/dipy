@@ -11,6 +11,8 @@ from dipy.align.metrics import CCMetric, EMMetric, MIMetric, SSDMetric
 from dipy.align.reslice import isotropic_voxel_size, reslice
 from dipy.align.streamlinear import slr_with_qbx
 from dipy.align.streamwarp import bundlewarp
+from dipy.align.sucor import apply_field, field_jacobian, rescale_field, sucor
+from dipy.align.sucor_eddy import eddy_correct_pair, mean_b0_pair
 from dipy.core.gradients import (
     gradient_table,
     mask_non_weighted_bvals,
@@ -1241,6 +1243,81 @@ def _readout_time(nifti_path):
         return None
 
 
+def _sidecar_pe_axis(nifti_path):
+    """Phase-encoding axis in the BIDS JSON sidecar of ``nifti_path``, or None
+    if there is no sidecar or it does not give one."""
+    path = Path(nifti_path).resolve()
+    _, metadata = read_sidecar(root=path.parent, path=path)
+    # dcm2niix writes PhaseEncodingAxis when it cannot tell the polarity
+    for key in ("PhaseEncodingDirection", "PhaseEncodingAxis"):
+        if metadata.get(key):
+            return phase_encoding_axis(direction=metadata[key])
+    return None
+
+
+def _header_pe_axis(nifti_path):
+    """Phase-encoding axis in the header of ``nifti_path`` (the phase
+    dimension of the NIfTI ``dim_info`` field), or None if it is not set."""
+    get_dim_info = getattr(nib.load(nifti_path).header, "get_dim_info", None)
+    return None if get_dim_info is None else get_dim_info()[1]
+
+
+def _phase_encoding_axis(pe_axis, pe_direction, nifti_paths):
+    """Phase-encoding axis of the images ``nifti_paths``, and where it is from.
+
+    In order: ``pe_direction``, ``pe_axis``, the JSON sidecars of the images,
+    their NIfTI headers. The polarity does not matter, because SuCor takes one
+    acquisition of each.
+
+    Parameters
+    ----------
+    pe_axis : int or None
+        Axis given by the user.
+    pe_direction : str or None
+        BIDS ``PhaseEncodingDirection`` given by the user.
+    nifti_paths : sequence of str or Path
+        The images of one opposite-PE pair.
+
+    Returns
+    -------
+    axis : int
+        0, 1 or 2.
+    source : str
+        What gave the axis, for the log.
+
+    Raises
+    ------
+    ValueError
+        If the axis is not given and cannot be read, or if the images
+        disagree about it.
+    """
+    if pe_direction:
+        return phase_encoding_axis(direction=pe_direction), "pe_direction"
+    if pe_axis is not None:
+        if pe_axis not in (0, 1, 2):
+            raise ValueError(f"pe_axis must be 0, 1 or 2, not {pe_axis!r}")
+        return int(pe_axis), "pe_axis"
+    names = " and ".join(str(p) for p in nifti_paths)
+    for source, read in (
+        ("JSON sidecar", _sidecar_pe_axis),
+        ("NIfTI header", _header_pe_axis),
+    ):
+        found = [(p, read(p)) for p in nifti_paths]
+        found = [(p, axis) for p, axis in found if axis is not None]
+        if len({axis for _, axis in found}) > 1:
+            raise ValueError(
+                f"The {source}s of {names} give different phase-encoding axes "
+                f"({', '.join(str(axis) for _, axis in found)}); an opposite-PE "
+                "pair shares its axis. Give pe_axis or pe_direction."
+            )
+        if found:
+            return int(found[0][1]), f"the {source} of {found[0][0]}"
+    raise ValueError(
+        f"The phase-encoding axis is in neither the JSON sidecars nor the NIfTI "
+        f"headers of {names}. Give pe_axis or pe_direction."
+    )
+
+
 def _readout_scale(t_estimate, t_apply):
     """Factor between a SuCor field and the same field for data with another
     EPI total readout time.
@@ -1279,7 +1356,7 @@ class SuCorFlow(Workflow):
         bold_file=None,
         bold_pe_direction="plus",
         bold_jacobian=False,
-        pe_axis=0,
+        pe_axis=None,
         pe_direction=None,
         b0_ref=0,
         estimate_readout=None,
@@ -1291,10 +1368,10 @@ class SuCorFlow(Workflow):
         skip_harmonize_gain=False,
         eddy=False,
         eddy_iters=2,
-        bvalues_plus=None,
-        bvectors_plus=None,
-        bvalues_minus=None,
-        bvectors_minus=None,
+        bvalues_files_plus=None,
+        bvectors_files_plus=None,
+        bvalues_files_minus=None,
+        bvectors_files_minus=None,
         device="cpu",
         num_threads=None,
         out_dir="",
@@ -1341,7 +1418,11 @@ class SuCorFlow(Workflow):
             spin-echo BOLD series. By default the factor is left out, because
             gradient-echo signal is not conserved under the distortion.
         pe_axis : int, optional
-            Phase-encoding axis of the voxel array (0, 1 or 2).
+            Phase-encoding axis of the voxel array (0, 1 or 2). If neither
+            ``pe_axis`` nor ``pe_direction`` is given, the axis is read from
+            the BIDS JSON sidecars of the pair (``PhaseEncodingDirection``)
+            and, without them, from the NIfTI headers (the phase dimension of
+            ``dim_info``). It is an error if none of these gives it.
         pe_direction : string, optional
             Phase-encoding direction as BIDS writes it in
             ``PhaseEncodingDirection``: 'i', 'j' or 'k', with or without a
@@ -1387,13 +1468,13 @@ class SuCorFlow(Workflow):
         eddy_iters : int, optional
             With ``eddy``: number of rounds in which every volume is predicted
             from the others and corrected against its prediction.
-        bvalues_plus : string or Path, optional
+        bvalues_files_plus : string or Path, optional
             With ``eddy``: b-values file of ``input_files_plus``.
-        bvectors_plus : string or Path, optional
+        bvectors_files_plus : string or Path, optional
             With ``eddy``: b-vectors file of ``input_files_plus``.
-        bvalues_minus : string or Path, optional
+        bvalues_files_minus : string or Path, optional
             With ``eddy``: b-values file of ``input_files_minus``.
-        bvectors_minus : string or Path, optional
+        bvectors_files_minus : string or Path, optional
             With ``eddy``: b-vectors file of ``input_files_minus``.
         device : string, optional
             Where the field refinement runs: 'cpu', 'webgpu' (a GPU, with
@@ -1425,29 +1506,34 @@ class SuCorFlow(Workflow):
         out_bvecs_minus : string, optional
             With ``eddy``: name of the rotated b-vectors of the PE- series.
         """
-        from dipy.align.sucor import apply_field, field_jacobian, rescale_field, sucor
-
         if bold_pe_direction not in ("plus", "minus"):
             raise ValueError(
                 f"bold_pe_direction must be 'plus' or 'minus', not "
                 f"{bold_pe_direction!r}"
             )
-        if pe_direction:
-            # the polarity does not matter: SuCor takes one acquisition of each
-            pe_axis = phase_encoding_axis(direction=pe_direction)
-        gradient_files = (bvalues_plus, bvectors_plus, bvalues_minus, bvectors_minus)
+        requested_pe_axis = pe_axis
+        gradient_files = (
+            bvalues_files_plus,
+            bvectors_files_plus,
+            bvalues_files_minus,
+            bvectors_files_minus,
+        )
         if eddy:
             if bold_file:
                 raise ValueError("eddy corrects diffusion series; drop bold_file.")
             if not all(gradient_files):
                 raise ValueError(
-                    "eddy needs bvalues_plus, bvectors_plus, bvalues_minus and "
-                    "bvectors_minus."
+                    "eddy needs bvalues_files_plus, bvectors_files_plus, "
+                    "bvalues_files_minus and bvectors_files_minus."
                 )
             if eddy_iters < 1:
                 raise ValueError("eddy_iters must be 1 or more.")
         io_it = self.get_io_iterator()
         for fplus, fminus, oplus, ominus, obold, ofield, ojac, *eddy_out in io_it:
+            pe_axis, source = _phase_encoding_axis(
+                requested_pe_axis, pe_direction, (fplus, fminus)
+            )
+            logger.info(f"Phase-encoding axis {pe_axis}, from {source}")
             logger.info(f"Loading {fplus} and {fminus}")
             data_plus, affine_plus = load_nifti(fplus)
             data_minus, affine_minus = load_nifti(fminus)
@@ -1580,9 +1666,6 @@ class SuCorFlow(Workflow):
         sucor_kwargs : dict
             Other arguments of :func:`dipy.align.sucor.sucor`.
         """
-        from dipy.align.sucor import field_jacobian, sucor
-        from dipy.align.sucor_eddy import eddy_correct_pair, mean_b0_pair
-
         if data_plus.ndim != 4 or data_minus.ndim != 4:
             raise ValueError("eddy needs two 4-D diffusion series.")
         (
