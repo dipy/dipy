@@ -64,7 +64,15 @@ from dipy.utils.parallel import _available_ram
 
 threadpoolctl, have_threadpoolctl, _ = optional_package("threadpoolctl")
 
-__all__ = ["sucor", "apply_field", "rescale_field", "field_jacobian", "minus_to_plus"]
+__all__ = [
+    "sucor",
+    "apply_field",
+    "rescale_field",
+    "field_jacobian",
+    "field_compression",
+    "estimate_uncertainty",
+    "minus_to_plus",
+]
 
 # ============================================================================
 # Constants
@@ -2184,6 +2192,228 @@ def field_jacobian(field, *, pe_axis=0):
     """
     pe = pe_axis % 3
     return np.moveaxis(_jacobian_pe_last(_pe_last(field, pe)), -1, pe)
+
+
+def field_compression(field, *, pe_axis=0):
+    """One-sided maximum PE gradient magnitude ``max(|u[i+1]-u[i]|, |u[i]-u[i-1]|)``.
+
+    Unlike a 2-voxel central difference, the one-sided maximum matches the
+    diffeomorphic slope constraint enforced along PE lines (``|du/dPE| <= 0.99``)
+    without diluting 1-voxel pile-up transitions. Values approaching 1 mark
+    non-invertible signal pile-up where distinct anatomical locations collapse
+    into the same voxel.
+
+    Parameters
+    ----------
+    field : ndarray, shape (X, Y, Z)
+        Displacement along PE, in voxels (as returned by :func:`sucor`).
+    pe_axis : int, optional
+        Phase-encoding axis of the voxel array.
+
+    Returns
+    -------
+    compression : ndarray, shape (X, Y, Z), dtype float32
+        One-sided maximum ``|du/dx_PE|`` at each voxel.
+
+    See Also
+    --------
+    field_jacobian, estimate_uncertainty, sucor
+    """
+    pe = pe_axis % 3
+    f = _pe_last(field, pe)
+    if f.shape[-1] < 2:
+        return np.zeros(np.asarray(field).shape, dtype=np.float32)
+    diff = np.abs(np.diff(f, axis=-1))
+    comp = np.zeros_like(f)
+    comp[..., :-1] = np.maximum(comp[..., :-1], diff)
+    comp[..., 1:] = np.maximum(comp[..., 1:], diff)
+    return np.moveaxis(comp, -1, pe).astype(np.float32)
+
+
+def _noise_sigma_second_diff(img, mask):
+    """Estimate additive Gaussian noise from slice-axis second differences via MAD."""
+    if img.shape[2] < 3:
+        return 0.0
+    d = img[:, :, :-2] - 2.0 * img[:, :, 1:-1] + img[:, :, 2:]
+    v = d[mask[:, :, 1:-1]]
+    if v.size < 16:
+        return 0.0
+    return float(np.median(np.abs(v - np.median(v))) / (0.67448975 * np.sqrt(6.0)))
+
+
+def estimate_uncertainty(
+    data_plus,
+    data_minus,
+    voxel_size,
+    *,
+    field=None,
+    corr_plus=None,
+    corr_minus=None,
+    info=None,
+    pe_axis=0,
+    b0_ref=0,
+    n_samples=0,
+    noise_sigma=None,
+    pileup_threshold=0.85,
+    seed=0,
+    tau=1.5,
+    refine=True,
+    align_arms=True,
+    harmonize_gain=True,
+    field_scale=1.0,
+    interpolation="linear",
+    device="cpu",
+    num_threads=None,
+    verbose=False,
+):
+    """Per-voxel observability maps and optional noise-perturbation uncertainty.
+
+    Computes physical observability maps from the displacement field and
+    corrected opposite-PE pair, and optionally estimates per-voxel field
+    standard deviation by re-running :func:`sucor` on ``n_samples`` seeded
+    Gaussian noise perturbations of the 3-D reference pair.
+
+    Parameters
+    ----------
+    data_plus, data_minus : ndarray, shape (X, Y, Z) or (X, Y, Z, N)
+        Opposite-PE volumes or 4-D series.
+    voxel_size : sequence of 3 floats
+        Voxel dimensions (mm).
+    field : ndarray, shape (X, Y, Z), optional
+        Pre-computed displacement field from :func:`sucor`. If None,
+        :func:`sucor` is run once on the reference pair.
+    corr_plus, corr_minus : ndarray, optional
+        Pre-computed corrected PE+ and PE- images (3-D or 4-D). If omitted,
+        ``field`` is applied to the 3-D reference pair.
+    info : dict, optional
+        Diagnostics dictionary returned by ``sucor(..., return_info=True)``;
+        used to align ``corr_minus`` onto the PE+ grid when Stage 0 moved the
+        PE- arm.
+    pe_axis : int, optional
+        Phase-encoding axis of the voxel array (0, 1 or 2).
+    b0_ref : int, optional
+        Volume index used when 4-D inputs are passed.
+    n_samples : int, optional
+        Number of noise-perturbed solves (0 to skip sampling, or >= 2).
+    noise_sigma : float, optional
+        Additive Gaussian noise standard deviation for perturbations. When
+        None, estimated from slice-axis second differences inside the head.
+    pileup_threshold : float, optional
+        Threshold in ``(0, 1]`` applied to ``compression`` to form
+        ``pileup_mask`` (default 0.85).
+    seed : int, optional
+        Random seed for noise perturbations.
+    tau, refine, align_arms, harmonize_gain, field_scale, interpolation, device, num_threads, verbose
+        Forwarded to :func:`sucor`.
+
+    Returns
+    -------
+    result : dict
+        Dictionary with keys ``compression`` (float32), ``pileup_mask`` (bool),
+        ``misfit`` (float32), ``field_sd`` (float32 or None), ``noise_sigma``
+        (float or None), and ``pileup_threshold`` (float).
+    """
+    if n_samples < 0 or n_samples == 1:
+        raise ValueError("n_samples must be 0 or at least 2")
+    if not (0.0 < float(pileup_threshold) <= 1.0):
+        raise ValueError("pileup_threshold must lie in (0, 1]")
+
+    a = np.asarray(
+        data_plus[..., b0_ref] if np.ndim(data_plus) == 4 else data_plus,
+        dtype=np.float64,
+    )
+    b = np.asarray(
+        data_minus[..., b0_ref] if np.ndim(data_minus) == 4 else data_minus,
+        dtype=np.float64,
+    )
+    pe = pe_axis % 3
+    vox = [float(v) for v in voxel_size]
+
+    sucor_kw = {
+        "pe_axis": pe,
+        "tau": tau,
+        "refine": refine,
+        "align_arms": align_arms,
+        "harmonize_gain": harmonize_gain,
+        "field_scale": field_scale,
+        "interpolation": interpolation,
+        "device": device,
+        "num_threads": num_threads,
+        "verbose": verbose,
+    }
+
+    run_info = dict(info) if info is not None else {}
+    if field is None:
+        c_p, c_m, field, run_info = sucor(a, b, vox, return_info=True, **sucor_kw)
+        if run_info.get("minus_affine") is not None:
+            c_m = minus_to_plus(c_m, run_info, vox)
+    else:
+        field = np.asarray(field, dtype=np.float64)
+        if corr_plus is not None and corr_minus is not None:
+            c_p = np.asarray(
+                corr_plus[..., b0_ref] if np.ndim(corr_plus) == 4 else corr_plus,
+                dtype=np.float64,
+            )
+            c_m = np.asarray(
+                corr_minus[..., b0_ref] if np.ndim(corr_minus) == 4 else corr_minus,
+                dtype=np.float64,
+            )
+            if run_info.get("minus_affine") is not None:
+                c_m = minus_to_plus(c_m, run_info, vox)
+        else:
+            b_al = b
+            if run_info.get("minus_affine") is not None:
+                b_al = _apply_world_affine(
+                    b,
+                    np.asarray(run_info["minus_affine"], dtype=np.float64),
+                    a.shape,
+                    vox,
+                )
+            f_est = field / float(field_scale) if field_scale != 1.0 else field
+            f_last = _pe_last(f_est, pe)
+            apply_kw = {"interpolation": interpolation, "num_threads": num_threads}
+            c_p = _apply_field_to_data(a, f_last, pe, +1, **apply_kw)
+            c_m = _apply_field_to_data(b_al, f_last, pe, -1, **apply_kw)
+
+    compression = field_compression(field, pe_axis=pe)
+    pileup_mask = compression >= float(pileup_threshold)
+    mean_c = 0.5 * (c_p + c_m)
+    misfit = (
+        gaussian_filter(np.abs(c_p - c_m), 1.0)
+        / np.maximum(gaussian_filter(mean_c, 3.0), 1e-6)
+    ).astype(np.float32)
+
+    field_sd = None
+    sig = None
+    if n_samples >= 2:
+        head = (
+            (a > 0.08 * a.max()) | (b > 0.08 * b.max())
+            if (a.max() > 0 or b.max() > 0)
+            else np.ones_like(a, bool)
+        )
+        if noise_sigma is None:
+            sig = 0.5 * (
+                _noise_sigma_second_diff(a, head) + _noise_sigma_second_diff(b, head)
+            )
+        else:
+            sig = float(noise_sigma)
+        rng = np.random.default_rng(seed)
+        fields = []
+        for _ in range(int(n_samples)):
+            ap_n = a + rng.normal(0.0, sig, a.shape)
+            bp_n = b + rng.normal(0.0, sig, b.shape)
+            _, _, f_k = sucor(ap_n, bp_n, vox, **{**sucor_kw, "verbose": False})
+            fields.append(np.asarray(f_k, dtype=np.float32))
+        field_sd = np.std(np.stack(fields, axis=0), axis=0, ddof=1).astype(np.float32)
+
+    return {
+        "compression": compression,
+        "pileup_mask": pileup_mask,
+        "misfit": misfit,
+        "field_sd": field_sd,
+        "noise_sigma": sig,
+        "pileup_threshold": float(pileup_threshold),
+    }
 
 
 # ============================================================================

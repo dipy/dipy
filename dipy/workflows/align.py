@@ -11,7 +11,13 @@ from dipy.align.metrics import CCMetric, EMMetric, MIMetric, SSDMetric
 from dipy.align.reslice import isotropic_voxel_size, reslice
 from dipy.align.streamlinear import slr_with_qbx
 from dipy.align.streamwarp import bundlewarp
-from dipy.align.sucor import apply_field, field_jacobian, rescale_field, sucor
+from dipy.align.sucor import (
+    apply_field,
+    estimate_uncertainty,
+    field_jacobian,
+    rescale_field,
+    sucor,
+)
 from dipy.align.sucor_eddy import eddy_correct_pair, mean_b0_pair
 from dipy.core.gradients import (
     gradient_table,
@@ -1374,6 +1380,10 @@ class SuCorFlow(Workflow):
         bvectors_files_minus=None,
         device="cpu",
         num_threads=None,
+        observability=False,
+        uncertainty_samples=0,
+        pileup_threshold=0.85,
+        uncertainty_seed=0,
         out_dir="",
         out_plus="sucor_plus.nii.gz",
         out_minus="sucor_minus.nii.gz",
@@ -1384,6 +1394,10 @@ class SuCorFlow(Workflow):
         out_eddy_minus="sucor_eddy_minus.nii.gz",
         out_bvecs_plus="sucor_eddy_plus.bvec",
         out_bvecs_minus="sucor_eddy_minus.bvec",
+        out_compression="sucor_compression.nii.gz",
+        out_pileup_mask="sucor_pileup_mask.nii.gz",
+        out_misfit="sucor_misfit.nii.gz",
+        out_field_sd="sucor_field_sd.nii.gz",
     ):
         """Susceptibility distortion correction of opposite phase-encoding EPI.
 
@@ -1482,6 +1496,18 @@ class SuCorFlow(Workflow):
         num_threads : int, optional
             Number of CPU threads. Default: all usable CPUs. With ``eddy`` it
             is also the number of worker processes, one volume each.
+        observability : bool, optional
+            If True, also write per-voxel physical observability maps
+            (``out_compression``, ``out_pileup_mask``, ``out_misfit``).
+        uncertainty_samples : int, optional
+            Number of noise-perturbed solves (0 to skip, or >= 2) to estimate
+            per-voxel field standard deviation (``out_field_sd``) alongside
+            the observability maps.
+        pileup_threshold : float, optional
+            Threshold in ``(0, 1]`` on one-sided max ``|du/dx_PE|`` for
+            ``out_pileup_mask`` (default 0.85).
+        uncertainty_seed : int, optional
+            Random seed for noise perturbations when ``uncertainty_samples >= 2``.
         out_dir : string or Path, optional
             Output directory.
         out_plus : string, optional
@@ -1505,12 +1531,28 @@ class SuCorFlow(Workflow):
             the motion of each volume.
         out_bvecs_minus : string, optional
             With ``eddy``: name of the rotated b-vectors of the PE- series.
+        out_compression : string, optional
+            With ``observability`` or ``uncertainty_samples >= 2``: name of the
+            one-sided maximum PE compression map.
+        out_pileup_mask : string, optional
+            With ``observability`` or ``uncertainty_samples >= 2``: name of the
+            binary pile-up mask where compression >= ``pileup_threshold``.
+        out_misfit : string, optional
+            With ``observability`` or ``uncertainty_samples >= 2``: name of the
+            smoothed relative residual between corrected opposite-PE b0 images.
+        out_field_sd : string, optional
+            With ``uncertainty_samples >= 2``: name of the per-voxel field
+            standard deviation map (voxels).
         """
         if bold_pe_direction not in ("plus", "minus"):
             raise ValueError(
                 f"bold_pe_direction must be 'plus' or 'minus', not "
                 f"{bold_pe_direction!r}"
             )
+        if uncertainty_samples < 0 or uncertainty_samples == 1:
+            raise ValueError("uncertainty_samples must be 0 or at least 2.")
+        if not (0.0 < float(pileup_threshold) <= 1.0):
+            raise ValueError("pileup_threshold must lie in (0, 1].")
         requested_pe_axis = pe_axis
         gradient_files = (
             bvalues_files_plus,
@@ -1529,7 +1571,25 @@ class SuCorFlow(Workflow):
             if eddy_iters < 1:
                 raise ValueError("eddy_iters must be 1 or more.")
         io_it = self.get_io_iterator()
-        for fplus, fminus, oplus, ominus, obold, ofield, ojac, *eddy_out in io_it:
+        for (
+            fplus,
+            fminus,
+            oplus,
+            ominus,
+            obold,
+            ofield,
+            ojac,
+            oeddy_plus,
+            oeddy_minus,
+            obvec_plus,
+            obvec_minus,
+            ocomp,
+            opileup,
+            omisfit,
+            ofield_sd,
+        ) in io_it:
+            eddy_out = (oeddy_plus, oeddy_minus, obvec_plus, obvec_minus)
+            unc_out = (ocomp, opileup, omisfit, ofield_sd)
             pe_axis, source = _phase_encoding_axis(
                 requested_pe_axis, pe_direction, (fplus, fminus)
             )
@@ -1561,6 +1621,14 @@ class SuCorFlow(Workflow):
                     f"{t_app:.6f} s, field x {scale:.5f}"
                 )
 
+            unc_kwargs = {
+                "observability": observability,
+                "uncertainty_samples": uncertainty_samples,
+                "pileup_threshold": pileup_threshold,
+                "uncertainty_seed": uncertainty_seed,
+                "unc_out": unc_out,
+            }
+
             if eddy:
                 self._run_eddy(
                     data_plus,
@@ -1580,13 +1648,15 @@ class SuCorFlow(Workflow):
                         "device": device,
                         "field_scale": scale,
                     },
+                    **unc_kwargs,
                 )
                 continue
 
-            c_plus, c_minus, field = sucor(
+            vox_plus = nib.affines.voxel_sizes(affine_plus)
+            c_plus, c_minus, field, info = sucor(
                 data_plus,
                 data_minus,
-                nib.affines.voxel_sizes(affine_plus),
+                vox_plus,
                 pe_axis=pe_axis,
                 b0_ref=b0_ref,
                 tau=tau,
@@ -1599,6 +1669,7 @@ class SuCorFlow(Workflow):
                 interpolation=interpolation,
                 device=device,
                 num_threads=num_threads,
+                return_info=True,
                 verbose=True,
             )
             if bold_file:
@@ -1624,6 +1695,87 @@ class SuCorFlow(Workflow):
             save_nifti(ofield, field.astype(np.float32), affine_plus)
             save_nifti(ojac, jacobian.astype(np.float32), affine_plus)
             logger.info(f"Field and Jacobian saved as {ofield} and {ojac}")
+            self._save_uncertainty(
+                data_plus,
+                data_minus,
+                vox_plus,
+                affine_plus,
+                field,
+                None if bold_file else c_plus,
+                None if bold_file else c_minus,
+                info,
+                pe_axis=pe_axis,
+                b0_ref=b0_ref,
+                tau=tau,
+                refine=not skip_refine,
+                align_arms=not skip_align_arms,
+                harmonize_gain=not skip_harmonize_gain,
+                field_scale=scale,
+                interpolation=interpolation,
+                device=device,
+                num_threads=num_threads,
+                **unc_kwargs,
+            )
+
+    def _save_uncertainty(
+        self,
+        data_plus,
+        data_minus,
+        voxel_size,
+        affine,
+        field,
+        corr_plus,
+        corr_minus,
+        info,
+        *,
+        pe_axis,
+        b0_ref=0,
+        observability,
+        uncertainty_samples,
+        pileup_threshold,
+        uncertainty_seed,
+        unc_out,
+        tau,
+        refine,
+        align_arms,
+        harmonize_gain,
+        field_scale,
+        interpolation,
+        device,
+        num_threads,
+    ):
+        if not (observability or uncertainty_samples >= 2):
+            return
+        ocomp, opileup, omisfit, ofield_sd = unc_out
+        unc = estimate_uncertainty(
+            data_plus,
+            data_minus,
+            voxel_size,
+            field=field,
+            corr_plus=corr_plus,
+            corr_minus=corr_minus,
+            info=info,
+            pe_axis=pe_axis,
+            b0_ref=b0_ref,
+            n_samples=uncertainty_samples,
+            pileup_threshold=pileup_threshold,
+            seed=uncertainty_seed,
+            tau=tau,
+            refine=refine,
+            align_arms=align_arms,
+            harmonize_gain=harmonize_gain,
+            field_scale=field_scale,
+            interpolation=interpolation,
+            device=device,
+            num_threads=num_threads,
+        )
+        save_nifti(ocomp, unc["compression"].astype(np.float32), affine)
+        save_nifti(opileup, unc["pileup_mask"].astype(np.uint8), affine)
+        save_nifti(omisfit, unc["misfit"].astype(np.float32), affine)
+        logger.info(f"Observability maps saved as {ocomp}, {opileup}, {omisfit}")
+        if unc["field_sd"] is not None:
+            save_nifti(ofield_sd, unc["field_sd"].astype(np.float32), affine)
+            logger.info(f"Field uncertainty s.d. saved as {ofield_sd}")
 
     def _run_eddy(
         self,
@@ -1637,6 +1789,11 @@ class SuCorFlow(Workflow):
         eddy_iters,
         num_threads,
         sucor_kwargs,
+        observability=False,
+        uncertainty_samples=0,
+        pileup_threshold=0.85,
+        uncertainty_seed=0,
+        unc_out=None,
     ):
         """Susceptibility, eddy-current and motion correction of two series.
 
@@ -1701,6 +1858,25 @@ class SuCorFlow(Workflow):
         )
         logger.info(f"Corrected mean b0 images saved as {oplus} and {ominus}")
         logger.info(f"Field and Jacobian saved as {ofield} and {ojac}")
+        if unc_out is not None:
+            self._save_uncertainty(
+                b0_plus,
+                b0_minus,
+                voxel_size,
+                affine,
+                field,
+                c_plus,
+                c_minus,
+                info,
+                pe_axis=pe_axis,
+                observability=observability,
+                uncertainty_samples=uncertainty_samples,
+                pileup_threshold=pileup_threshold,
+                uncertainty_seed=uncertainty_seed,
+                unc_out=unc_out,
+                num_threads=num_threads,
+                **sucor_kwargs,
+            )
 
         logger.info(f"Eddy-current and motion correction, {eddy_iters} rounds")
         eddy_plus, eddy_minus, rot_plus, rot_minus = eddy_correct_pair(
