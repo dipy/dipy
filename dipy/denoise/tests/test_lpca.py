@@ -624,7 +624,9 @@ def test_genpca_restores_blas_threads(rng=None):
     blas = threadpool_controller().select(user_api="blas").lib_controllers
     before = [lib.num_threads for lib in blas]
     mppca(arr, patch_radius=1, num_threads=2, suppress_warning=True)
-    assert_raises(ValueError, mppca, arr, patch_radius=1, num_threads=0)
+    assert_raises(
+        ValueError, mppca, arr, patch_radius=1, num_threads=0, suppress_warning=True
+    )
     after = [lib.num_threads for lib in blas]
     assert_equal(after, before)
 
@@ -657,3 +659,6 @@ def test_genpca_mask_matches_whole_volume(rng=None):
         assert_array_almost_equal(sigma[mask], full_sigma[mask], decimal=8)
         assert_equal(den[~mask], 0)
         assert_equal(sigma[~mask], 0)
+        # Any non-zero value is inside, as for a boolean mask.
+        den = mppca(arr, mask=0.4 * mask, patch_radius=2, pca_method=pca_method)
+        assert_array_almost_equal(den[mask], full[mask], decimal=8)

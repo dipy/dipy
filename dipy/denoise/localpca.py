@@ -6,7 +6,10 @@ from scipy.linalg import eigh
 from scipy.linalg.lapack import dgesvd as real_svd, zgesvd as complex_svd
 from scipy.ndimage import maximum_filter
 
-from dipy.denoise._localpca import local_pca_denoise, pca_classifier
+from dipy.denoise._localpca import (
+    local_pca_denoise,
+    pca_classifier as _pca_classifier,
+)
 from dipy.denoise.pca_noise_estimate import pca_noise_estimate
 from dipy.utils.deprecator import warning_for_keywords
 from dipy.utils.parallel import threadpool_controller
@@ -36,29 +39,6 @@ def dimensionality_problem_message(arr, num_samples, spr):
         f"{num_samples}. This might have a performance impact. Increase p"
         f"atch_radius to {spr} to avoid this."
     )
-
-
-def _pca_classifier(L, nvoxels):
-    """Classifies which PCA eigenvalues are related to noise and estimates the
-    noise variance
-
-    See :func:`dipy.denoise._localpca.pca_classifier`.
-
-    Parameters
-    ----------
-    L : array (n,)
-        Array containing the PCA eigenvalues in ascending order.
-    nvoxels : int
-        Number of voxels used to compute L
-
-    Returns
-    -------
-    var : float
-        Estimation of the noise variance
-    ncomps : int
-        Number of eigenvalues related to noise
-    """
-    return pca_classifier(L, nvoxels)
 
 
 def create_patch_radius_arr(arr, pr):
@@ -313,10 +293,7 @@ def genpca(
     mask : 3D boolean array, optional
         A mask with voxels that are true inside the brain and false outside of
         it. The function denoises within the true part and returns zeros
-        outside of those voxels. Every patch overlapping the mask is
-        processed, so the voxels inside the mask get the same values as when
-        denoising the whole volume, while the background far from the mask is
-        skipped.
+        outside of those voxels.
     patch_radius : int or 1D array, optional
         The radius of the local patch to be taken around each voxel (in
         voxels). E.g. patch_radius=2 gives 5x5x5 patches.
@@ -344,12 +321,8 @@ def genpca(
     suppress_warning : bool, optional
         If true, suppress warning caused by patch_size < arr.shape[-1].
     num_threads : int, optional
-        Number of threads used by the ``'eig'`` method on real-valued data.
-        If None, all available threads are used, unless the
-        ``OMP_NUM_THREADS`` environment variable is set. If < 0, the maximal
-        number of threads minus $|num_threads + 1|$ is used (enter -1 to use
-        as many threads as possible). 0 raises an error. Complex-valued data
-        and the ``'svd'`` method are processed on a single thread.
+        Number of OpenMP threads for the 'eig' method on real-valued data. If
+        None, uses all available CPU threads.
 
     Returns
     -------
@@ -363,10 +336,6 @@ def genpca(
     ----------
     .. footbibliography::
     """
-    if mask is None:
-        # If mask is not specified, use the whole volume
-        mask = np.ones_like(arr, dtype=bool)[..., 0]
-
     if out_dtype is None:
         out_dtype = arr.dtype
 
@@ -391,6 +360,14 @@ def genpca(
 
     patch_radius_arr = create_patch_radius_arr(arr, patch_radius)
     patch_size = compute_patch_size(patch_radius_arr)
+
+    if mask is None:
+        mask = np.ones(arr.shape[:3], dtype=bool)
+        centers = mask
+    else:
+        mask = np.asarray(mask, dtype=bool)
+        # Patches centred outside the mask still cover voxels inside it.
+        centers = maximum_filter(mask, size=tuple(patch_size), mode="constant")
 
     ash = arr.shape[0:3]
     if np.any((ash != np.ones(3)) * (ash < patch_size)):
@@ -425,13 +402,6 @@ def genpca(
     dim = arr.shape[-1]
     if tau_factor is None:
         tau_factor = 1 + np.sqrt(dim / num_samples)
-
-    centers = (
-        maximum_filter(
-            np.asarray(mask, dtype=np.uint8), size=tuple(patch_size), mode="constant"
-        )
-        > 0
-    )
 
     if not is_svd and not np.issubdtype(calc_dtype, np.complexfloating):
         # Each OpenMP worker calls BLAS; a multithreaded BLAS (OpenBLAS) would
@@ -471,13 +441,13 @@ def genpca(
     if not np.issubdtype(calc_dtype, np.complexfloating):
         denoised_arr.clip(min=0, out=denoised_arr)
 
-    denoised_arr[mask == 0] = 0
+    denoised_arr[~mask] = 0
 
     if return_sigma is True:
         if sigma is None:
             with np.errstate(invalid="ignore"):
                 var = var / thetavar
-            var[mask == 0] = 0
+            var[~mask] = 0
             return denoised_arr.astype(out_dtype), np.sqrt(var)
         else:
             return denoised_arr.astype(out_dtype), sigma
@@ -518,10 +488,7 @@ def localpca(
     mask : 3D boolean array, optional
         A mask with voxels that are true inside the brain and false outside of
         it. The function denoises within the true part and returns zeros
-        outside of those voxels. Every patch overlapping the mask is
-        processed, so the voxels inside the mask get the same values as when
-        denoising the whole volume, while the background far from the mask is
-        skipped.
+        outside of those voxels.
     patch_radius : int or 1D array, optional
         The radius of the local patch to be taken around each voxel (in
         voxels). E.g. patch_radius=2 gives 5x5x5 patches.
@@ -563,12 +530,8 @@ def localpca(
     suppress_warning : bool, optional
         If true, suppress warning caused by patch_size < arr.shape[-1].
     num_threads : int, optional
-        Number of threads used by the ``'eig'`` method on real-valued data.
-        If None, all available threads are used, unless the
-        ``OMP_NUM_THREADS`` environment variable is set. If < 0, the maximal
-        number of threads minus $|num_threads + 1|$ is used (enter -1 to use
-        as many threads as possible). 0 raises an error. Complex-valued data
-        and the ``'svd'`` method are processed on a single thread.
+        Number of OpenMP threads for the 'eig' method on real-valued data. If
+        None, uses all available CPU threads.
 
     Returns
     -------
@@ -636,10 +599,7 @@ def mppca(
     mask : 3D boolean array, optional
         A mask with voxels that are true inside the brain and false outside of
         it. The function denoises within the true part and returns zeros
-        outside of those voxels. Every patch overlapping the mask is
-        processed, so the voxels inside the mask get the same values as when
-        denoising the whole volume, while the background far from the mask is
-        skipped.
+        outside of those voxels.
     patch_radius : int or 1D array, optional
         The radius of the local patch to be taken around each voxel (in
         voxels). E.g. patch_radius=2 gives 5x5x5 patches.
@@ -657,12 +617,8 @@ def mppca(
     suppress_warning : bool, optional
         If true, suppress warning caused by patch_size < arr.shape[-1].
     num_threads : int, optional
-        Number of threads used by the ``'eig'`` method on real-valued data.
-        If None, all available threads are used, unless the
-        ``OMP_NUM_THREADS`` environment variable is set. If < 0, the maximal
-        number of threads minus $|num_threads + 1|$ is used (enter -1 to use
-        as many threads as possible). 0 raises an error. Complex-valued data
-        and the ``'svd'`` method are processed on a single thread.
+        Number of OpenMP threads for the 'eig' method on real-valued data. If
+        None, uses all available CPU threads.
 
     Returns
     -------
