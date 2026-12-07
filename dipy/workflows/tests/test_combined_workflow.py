@@ -686,7 +686,8 @@ def test_execute_pipeline_uses_user_mask():
         paths = _phantom(tmp)
         out_dir = os.path.join(tmp, "out")
         os.makedirs(out_dir)
-        user_mask = _write_mask(os.path.join(tmp, "user_mask.nii.gz"), fraction=0.5)
+        user_mask = os.path.join(tmp, "user_mask.nii.gz")
+        save_nifti(user_mask, np.ones((24, 24, 16), np.uint8), np.diag([2.5] * 3 + [1]))
 
         info = execute_semantic_pipeline(
             config=_denoise_mask_config(),
@@ -697,6 +698,22 @@ def test_execute_pipeline_uses_user_mask():
         npt.assert_equal(mask_stage["skipped"], "user_mask")
         npt.assert_equal(mask_stage["outputs"]["out_mask"], user_mask)
         npt.assert_equal(os.path.exists(os.path.join(out_dir, "mask.nii.gz")), False)
+
+        # a mask on another grid, e.g. made from a T1 at 1.25 mm, is an error
+        # raised before any stage runs, rather than resampled or a failure
+        # further on
+        t1_mask = os.path.join(tmp, "t1_mask.nii.gz")
+        save_nifti(t1_mask, np.ones((48, 48, 32), np.uint8), np.diag([1.25] * 3 + [1]))
+        t1_out = os.path.join(tmp, "t1_out")
+        os.makedirs(t1_out)
+        with pytest.raises(PipelineError, match="is not on the grid of the input"):
+            execute_semantic_pipeline(
+                config=_denoise_mask_config(),
+                io_config={"dwi": paths["dwi"], "mask": t1_mask, "out_dir": t1_out},
+            )
+        npt.assert_equal(
+            os.path.exists(os.path.join(t1_out, "dwi_nlmeans.nii.gz")), False
+        )
 
 
 def test_execute_pipeline_reslices_user_mask_after_reslice():
@@ -742,7 +759,7 @@ def test_execute_pipeline_reslices_user_mask_after_reslice():
         dwi, dwi_affine = load_nifti(outputs["reslice"]["out_resliced"])
         npt.assert_equal(
             outputs["resliced"]["out_mask"],
-            os.path.join(out_dir, "user_mask_reslice.nii.gz"),
+            os.path.join(out_dir, "user_mask_resliced.nii.gz"),
         )
         npt.assert_equal(mask.shape, dwi.shape[:3])
         npt.assert_array_almost_equal(mask_affine, dwi_affine)

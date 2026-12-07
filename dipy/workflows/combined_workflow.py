@@ -43,6 +43,7 @@ import webbrowser
 
 import numpy as np
 
+from dipy.align.imaffine import AffineMap
 from dipy.data import fetch_30_bundle_atlas_hcp842
 from dipy.desktop.constants import MAX_FILES
 from dipy.desktop.environment import missing_viz_requirements, open_in_skyline
@@ -61,12 +62,11 @@ from dipy.io.bids import (
     validate_dataset,
     write_dataset_description,
 )
-from dipy.io.image import load_nifti, load_nifti_data
+from dipy.io.image import load_nifti, load_nifti_data, save_nifti
 from dipy.io.utils import split_filename_extension
 from dipy.utils.logging import file_handler, logger
 from dipy.utils.optpkg import optional_package
 from dipy.workflows import interactive, report, templates
-from dipy.workflows.align import ResliceFlow
 from dipy.workflows.cli import cli_flows
 from dipy.workflows.multi_io import _resolve_path_or_pattern, connect_output_paths
 from dipy.workflows.qc import qc_result, run_stage_qc
@@ -1831,67 +1831,104 @@ def _downstream_stages(*, stage_name, dependencies):
     return found
 
 
-def _upstream_stages(*, stage_name, dependencies):
-    """Stages a stage depends on, directly or through other stages.
-
-    Parameters
-    ----------
-    stage_name : str
-        Name of the stage.
-    dependencies : dict
-        Mapping of stage name to the set of stages it depends on.
-
-    Returns
-    -------
-    set of str
-        Names of the stages it depends on.
-    """
-    found = set()
-    queue = deque([stage_name])
-    while queue:
-        for name in dependencies.get(queue.popleft(), ()):
-            if name not in found:
-                found.add(name)
-                queue.append(name)
-    return found
+def _same_grid(shape_a, affine_a, shape_b, affine_b):
+    """Whether two images share their spatial shape and affine."""
+    return tuple(shape_a[:3]) == tuple(shape_b[:3]) and np.allclose(
+        affine_a, affine_b, atol=1e-3
+    )
 
 
-def _reslice_user_mask(*, mask_file, reslice_stage, io_config):
-    """Reslice a user-provided mask to the voxel size of a reslice stage.
+def _check_user_mask_grid(*, mask_file, io_config):
+    """Check that a user-provided mask is on the grid of the input DWI.
 
-    The mask is resampled with nearest-neighbour interpolation and the
-    ``new_vox_size`` the stage runs with, so that starting from the same
-    native grid it lands on the grid of the resliced data.
+    A mask on another grid, e.g. made from a T1, is not resampled: that would
+    hide a misalignment. It is rejected before any stage runs.
 
     Parameters
     ----------
     mask_file : str
-        Path to the mask, on the native grid of the data.
-    reslice_stage : dict
-        Configuration of the ``dipy_reslice`` stage.
+        Path to the user-provided mask.
+    io_config : dict
+        IO configuration, whose ``dwi`` entry is the input DWI.
+
+    Raises
+    ------
+    PipelineError
+        If the shape or affine of the mask differ from those of the DWI.
+    """
+    dwi_file = io_config.get("dwi")
+    if not isinstance(dwi_file, (str, os.PathLike)) or not os.path.isfile(dwi_file):
+        return
+    _, dwi_affine, dwi_img = load_nifti(dwi_file, return_img=True, as_ndarray=False)
+    _, mask_affine, mask_img = load_nifti(mask_file, return_img=True, as_ndarray=False)
+    if not _same_grid(mask_img.shape, mask_affine, dwi_img.shape, dwi_affine):
+        raise PipelineError(
+            f"User-provided mask {mask_file} (shape {mask_img.shape[:3]}) is not "
+            f"on the grid of the input DWI {dwi_file} (shape "
+            f"{dwi_img.shape[:3]}). Resample or register the mask to the DWI "
+            "first."
+        )
+
+
+def _user_mask_on_grid(
+    *, mask_file, stage_name, stage_config, resolved_outputs, io_config
+):
+    """Bring a user-provided mask onto the grid of the data of a mask stage.
+
+    The mask stage is skipped in favour of the user mask, so the mask must lie
+    on the grid of the volume that stage would have masked. The mask is on
+    the grid of the input DWI (see :func:`_check_user_mask_grid`); when an
+    earlier stage reslices the DWI, the mask follows it: it is resampled onto
+    the new grid with nearest-neighbour interpolation.
+
+    Parameters
+    ----------
+    mask_file : str
+        Path to the user-provided mask.
+    stage_name : str
+        Name of the mask stage the user mask replaces.
+    stage_config : dict
+        Configuration of that stage.
+    resolved_outputs : dict
+        Mapping of stage_name -> {output_param -> file_path}.
     io_config : dict
         IO configuration.
 
     Returns
     -------
     str
-        Path to the resliced mask, written to the output directory as
-        ``<mask name>_<stage name>``, or ``mask_file`` itself when its voxel
-        size already matches.
+        ``mask_file`` when it is already on the grid of the data, or when the
+        input of the stage is not a single file. Otherwise the resampled mask,
+        written to the output directory as ``<mask name>_<stage name>``.
     """
     params = _stage_run_params(
-        resolved_config=resolve_stage_parameters(reslice_stage, {}, io_config)
+        resolved_config=resolve_stage_parameters(
+            stage_config, resolved_outputs, io_config
+        )
     )
+    data_file = params.get("input_files")
+    if not isinstance(data_file, (str, os.PathLike)) or not os.path.isfile(data_file):
+        return mask_file
+
+    _, data_affine, data_img = load_nifti(data_file, return_img=True, as_ndarray=False)
+    mask, mask_affine = load_nifti(mask_file)
+    if _same_grid(mask.shape, mask_affine, data_img.shape, data_affine):
+        return mask_file
+
+    on_grid = AffineMap(
+        np.eye(4),
+        domain_grid_shape=data_img.shape[:3],
+        domain_grid2world=data_affine,
+        codomain_grid_shape=mask.shape[:3],
+        codomain_grid2world=mask_affine,
+    ).transform(mask.astype(np.float64), interpolation="nearest")
     name, ext = split_filename_extension(mask_file)
-    flow = ResliceFlow(force=True)
-    flow.run(
-        mask_file,
-        new_vox_size=params.get("new_vox_size"),
-        order=0,
-        out_dir=io_config.get("out_dir", "."),
-        out_resliced=f"{name}_{reslice_stage['name']}{ext}",
+    out_file = os.path.join(io_config.get("out_dir", "."), f"{name}_{stage_name}{ext}")
+    save_nifti(out_file, (on_grid > 0).astype(np.uint8), data_affine)
+    logger.info(
+        f"Resampled the user-provided mask onto the grid of {data_file}: {out_file}"
     )
-    return str(flow.last_generated_outputs["out_resliced"])
+    return out_file
 
 
 def _stage_params_fingerprint(
@@ -2238,10 +2275,7 @@ def execute_semantic_pipeline(
     user_mask_stages = set()
     user_mask = io_config.get("mask")
     if user_mask:
-        reslice_stages = {
-            s["name"] for s in pipeline_stages if s.get("cli") == "dipy_reslice"
-        }
-        resliced_masks = {}
+        _check_user_mask_grid(mask_file=user_mask, io_config=io_config)
         for stage in pipeline_stages:
             cli_name = stage.get("cli", "")
             if not cli_name:
@@ -2253,22 +2287,18 @@ def execute_semantic_pipeline(
             if "out_mask" in stage_outputs:
                 sname = stage["name"]
                 mask = user_mask
-                upstream = reslice_stages & _upstream_stages(
-                    stage_name=sname, dependencies=dependencies
-                )
-                if upstream:  # the stage sees resliced data: reslice the mask alike
-                    reslice_name = max(upstream, key=full_execution_order.index)
-                    if reslice_name not in resliced_masks:
-                        resliced_masks[reslice_name] = _reslice_user_mask(
-                            mask_file=user_mask,
-                            reslice_stage=stage_map[reslice_name],
-                            io_config=io_config,
-                        )
-                    mask = resliced_masks[reslice_name]
+                if sname not in execution_order:  # skipped by --start: data on disk
+                    mask = _user_mask_on_grid(
+                        mask_file=user_mask,
+                        stage_name=sname,
+                        stage_config=stage,
+                        resolved_outputs=resolved_outputs,
+                        io_config=io_config,
+                    )
                 resolved_outputs.setdefault(sname, {})["out_mask"] = mask
                 user_mask_stages.add(sname)
                 logger.info(
-                    f"Skipping stage '{sname}' — using user-provided mask: {mask}"
+                    f"Skipping stage '{sname}' — using user-provided mask: {user_mask}"
                 )
 
     executed = set()
@@ -2293,6 +2323,14 @@ def execute_semantic_pipeline(
             continue
 
         if stage_name in user_mask_stages:
+            # the data of the stage exists only now, e.g. a resliced DWI
+            resolved_outputs[stage_name]["out_mask"] = _user_mask_on_grid(
+                mask_file=user_mask,
+                stage_name=stage_name,
+                stage_config=stage_config,
+                resolved_outputs=resolved_outputs,
+                io_config=io_config,
+            )
             stages_info.append(
                 {
                     "name": stage_name,
