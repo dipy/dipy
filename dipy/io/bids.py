@@ -817,7 +817,7 @@ def phase_encoding_axis(*, direction):
     Parameters
     ----------
     direction : str
-        'i', 'j' or 'k', with or without a trailing '-'.
+        'i', 'j' or 'k', or one of them followed by a single '-'.
 
     Returns
     -------
@@ -829,14 +829,13 @@ def phase_encoding_axis(*, direction):
     ValueError
         If ``direction`` is not a BIDS phase-encoding direction.
     """
-    axes = {"i": 0, "j": 1, "k": 2}
-    code = str(direction).strip().rstrip("-+")
-    if code not in axes:
+    match = re.fullmatch(r"([ijk])-?", str(direction).strip())
+    if match is None:
         raise ValueError(
             "The phase-encoding direction must be 'i', 'j' or 'k', optionally "
-            f"followed by '-', not {direction!r}"
+            f"followed by one '-', not {direction!r}"
         )
-    return axes[code]
+    return "ijk".index(match.group(1))
 
 
 def phase_encoding_info(*, run):
