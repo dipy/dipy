@@ -254,7 +254,6 @@ class EVACPlus:
         input_data = np.zeros((128, 128, 128, len(T1)))
         params_list = []
 
-        # Normalize the data.
         for i, T1_img in enumerate(T1):
             t_img, params = transform_img(
                 T1_img,

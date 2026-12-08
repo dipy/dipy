@@ -693,7 +693,7 @@ class BrainMaskFlow(Workflow):
         use_cuda : bool, optional
             Use CUDA for GPU acceleration. Used only for 'evac', 'synthseg'
             and 'mindgrab' methods. For 'evac' and 'mindgrab', same as
-            ``device='cuda'``.
+            ``device='cuda'``, and ``device`` is then ignored.
         device : string, optional
             Where to run 'evac' and 'mindgrab': 'auto', 'cpu' or 'cuda', and
             'webgpu' for 'mindgrab'. 'auto' uses CUDA if PyTorch finds an

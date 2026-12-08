@@ -220,7 +220,6 @@ class Model(Module):
     def __init__(self, *, model_scale=16):
         super().__init__()
 
-        # Block structure
         self.block1 = Block(
             1, model_scale, kernel_size=5, strides=1, padding=2, drop_r=0.2, n_layers=1
         )
@@ -263,7 +262,6 @@ class Model(Module):
             layer_type="up",
         )
 
-        # Upsample/decoder blocks
         self.up_block1 = Block(
             3,
             model_scale * 8,

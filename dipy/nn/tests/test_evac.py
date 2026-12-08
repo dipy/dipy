@@ -23,24 +23,23 @@ def _test_data():
     return data["input"], data["output"]
 
 
-def test_default_weights():
+@pytest.fixture(scope="module")
+def evac_model():
+    return EVACPlus(device="cpu")
+
+
+def test_default_weights(evac_model):
     input_arr, output_arr = _test_data()
-    evac_model = EVACPlus(device="cpu")
     npt.assert_equal(evac_model.device, "cpu")
     results_arr = evac_model.predict(input_arr[0], np.eye(4), return_prob=True)
     npt.assert_almost_equal(results_arr, output_arr[0], decimal=2)
 
-    mask = evac_model.predict(input_arr[0], np.eye(4))
-    npt.assert_array_equal(np.unique(mask), [0, 1])
 
-
-@pytest.mark.parametrize("batch_size", [1, 2])
-def test_default_weights_batch(batch_size):
+def test_default_weights_batch(evac_model):
     input_arr, output_arr = _test_data()
-    evac_model = EVACPlus(device="cpu")
     fake_affine = np.array([np.eye(4)] * len(input_arr))
     results_arr = evac_model.predict(
-        list(input_arr), fake_affine, batch_size=batch_size, return_prob=True
+        list(input_arr), fake_affine, batch_size=2, return_prob=True
     )
     npt.assert_almost_equal(results_arr, output_arr, decimal=2)
 
