@@ -42,7 +42,35 @@ DIPY 1.13.0 changes
 
       reslice(data, affine, zooms, new_zooms=(2, 2, 2))
 
+**Denoise**
+
+- ``genpca``, ``localpca`` and ``mppca`` take a new ``num_threads`` keyword. The
+  default ``'eig'`` method on real-valued data runs a multithreaded kernel.
+
+- With a ``mask``, every patch overlapping the mask is processed, so voxels inside
+  the mask get the same values as without a mask. Results near the mask border
+  differ from previous releases. Any non-zero mask value counts as inside.
+
+- ``genpca``, ``localpca`` and ``mppca`` raise a ``ValueError`` when ``mask``
+  does not match the spatial shape of ``arr``. Previous releases failed later
+  with an ``IndexError`` or silently used a mask of the wrong shape.
+
+- The multithreaded kernel computes the eigenvalues with LAPACK routines other
+  than those behind ``scipy.linalg.eigh``, so denoised values and estimated
+  noise differ from previous releases by floating-point round-off. Negative
+  eigenvalues, which are round-off, are treated as zeros when estimating the
+  noise variance.
+
+- ``threadpoolctl>=3.5.0`` is a new required dependency. It limits BLAS to one
+  thread inside the multithreaded kernel.
+
 **Workflows**
+
+- ``dipy_denoise_mppca``, ``dipy_denoise_lpca`` and ``dipy_denoise`` take
+  ``--mask_files`` and ``--num_threads``. Voxels outside the mask keep their
+  original values. The workflow exits with an error when the number of mask
+  files differs from the number of input volumes, or when a mask does not match
+  the spatial shape of its input volume.
 
 - ``dipy_reslice`` (``ResliceFlow``) changed how it picks the voxel size when
   ``--new_vox_size`` is not given. The old rule interpolated between the two

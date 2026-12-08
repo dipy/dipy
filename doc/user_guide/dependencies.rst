@@ -23,6 +23,7 @@ DIPY depends on the following third-party Python packages:
 * cython_ - performance-critical compiled extensions
 * nibabel_ - reading and writing neuroimaging file formats
 * h5py_ - handling large datasets in HDF5 formats
+* threadpoolctl_ - limits BLAS threads inside multithreaded kernels
 * tqdm_ - progress bars for long-running operations
 * trx-python_ - tractography file format support
 

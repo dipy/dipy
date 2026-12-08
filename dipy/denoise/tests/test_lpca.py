@@ -11,6 +11,7 @@ import scipy.special as sps
 
 from dipy.core.gradients import generate_bvecs, gradient_table
 from dipy.denoise.localpca import (
+    _local_pca_loop,
     _pca_classifier,
     compute_num_samples,
     compute_patch_size,
@@ -24,6 +25,7 @@ from dipy.denoise.localpca import (
 from dipy.sims.voxel import multi_tensor
 from dipy.testing import assert_warns
 from dipy.testing.decorators import set_random_number_generator
+from dipy.utils.parallel import threadpool_controller
 
 
 def setup_module():
@@ -405,6 +407,9 @@ def test_pca_classifier(rng=None):
     std_error = abs(std - std_gt) / std_gt * 100
     assert_(std_error < 5)
 
+    assert_raises(ValueError, _pca_classifier, L, 1)
+    assert_raises(ValueError, _pca_classifier, L[:0], 125)
+
 
 @set_random_number_generator()
 def test_mppca_in_phantom(rng=None):
@@ -546,3 +551,134 @@ def test_mppca_returned_sigma(rng=None):
         rmse_den = np.sum(np.abs(DWIden1 - DWIden0)) / np.sum(np.abs(DWIden0))
         rmse_ref = np.sum(np.abs(DWIden1 - DWIgt)) / np.sum(np.abs(DWIgt))
         assert_(rmse_den < rmse_ref)
+
+
+def _low_rank_volume(rng, *, shape, dim, rank=3, dtype=np.float64):
+    signal = rng.standard_normal(shape + (rank,)) @ rng.standard_normal((rank, dim))
+    noise = rng.standard_normal(shape + (dim,))
+    return (100 + 20 * signal + 3 * noise).astype(dtype)
+
+
+@set_random_number_generator(1234)
+def test_genpca_kernel_matches_loop(rng=None):
+    # n_samples (27) < dim (40) uses the Gram matrix, n_samples > dim (20) the
+    # covariance matrix; both must match the voxel-wise reference loop run on
+    # the whole volume, also inside a mask.
+    shape = (9, 8, 7)
+    patch_radius = np.array([1, 1, 1])
+    mask = np.zeros(shape, dtype=bool)
+    mask[3:6, 3:5, 2:5] = True
+    for dim in (40, 20):
+        arr = _low_rank_volume(rng, shape=shape, dim=dim)
+        tau_factor = 1 + np.sqrt(dim / 27)
+        for sigma in (None, 3.0 * np.ones(shape)):
+            for msk in (np.ones(shape, dtype=bool), mask):
+                theta, thetax, var, _ = _local_pca_loop(
+                    arr,
+                    mask=np.ones(shape, dtype=bool),
+                    patch_radius_arr=patch_radius,
+                    patch_size=2 * patch_radius + 1,
+                    sigma=sigma,
+                    var=None if sigma is None else sigma**2,
+                    tau_factor=tau_factor,
+                    is_svd=False,
+                    calc_dtype=np.float64,
+                    return_sigma=True,
+                )
+                with np.errstate(invalid="ignore"):
+                    expected = np.clip(thetax / theta, 0, None)
+                expected[~msk] = 0
+                out = genpca(
+                    arr,
+                    sigma=sigma,
+                    mask=msk,
+                    patch_radius=1,
+                    return_sigma=True,
+                    suppress_warning=True,
+                )
+                assert_array_almost_equal(out[0], expected, decimal=8)
+                if sigma is None:
+                    with np.errstate(invalid="ignore"):
+                        expected_sigma = np.sqrt(var / theta[..., 0])
+                    expected_sigma[~msk] = 0
+                    assert_array_almost_equal(out[1], expected_sigma, decimal=8)
+
+
+@set_random_number_generator(4321)
+def test_genpca_num_threads(rng=None):
+    arr = _low_rank_volume(rng, shape=(16, 14, 6), dim=40, dtype=np.float32)
+    kwargs = {"patch_radius": 1, "suppress_warning": True}
+    ref, ref_sigma = mppca(arr, return_sigma=True, num_threads=1, **kwargs)
+    for num_threads in (2, 3, -1, None):
+        den, sigma = mppca(arr, return_sigma=True, num_threads=num_threads, **kwargs)
+        # Same-coloured blocks never overlap, so the accumulation order, and
+        # hence the result, does not depend on the number of threads.
+        assert_equal(den, ref)
+        assert_equal(sigma, ref_sigma)
+    assert_raises(ValueError, mppca, arr, num_threads=0, **kwargs)
+    assert_raises(TypeError, mppca, arr, num_threads=1.5, **kwargs)
+
+
+@set_random_number_generator(2468)
+def test_genpca_restores_blas_threads(rng=None):
+    # The kernel limits BLAS to one thread; the previous limits must be back
+    # once it returns, also when it raises.
+    arr = _low_rank_volume(rng, shape=(8, 8, 6), dim=40, dtype=np.float32)
+    blas = threadpool_controller().select(user_api="blas").lib_controllers
+    before = [lib.num_threads for lib in blas]
+    mppca(arr, patch_radius=1, num_threads=2, suppress_warning=True)
+    assert_raises(
+        ValueError, mppca, arr, patch_radius=1, num_threads=0, suppress_warning=True
+    )
+    after = [lib.num_threads for lib in blas]
+    assert_equal(after, before)
+
+
+def test_mppca_background_sigma_finite():
+    # Patches that are mostly zero background give round-off eigenvalues that
+    # used to make the classifier run off and return NaN.
+    arr = np.zeros((12, 12, 12, 30), dtype=np.float32)
+    arr[5:7, 5:7, 5:7] = np.arange(1, 31, dtype=np.float32)
+    arr[6, 6, 6, ::3] += 4
+    den, sigma = mppca(arr, patch_radius=2, return_sigma=True)
+    assert_(np.all(np.isfinite(sigma)))
+    assert_(np.all(np.isfinite(den)))
+    assert_equal(den[0, 0, 0], np.zeros(30))
+
+
+@set_random_number_generator(2468)
+def test_genpca_mask_matches_whole_volume(rng=None):
+    arr = _low_rank_volume(rng, shape=(20, 18, 12), dim=40)
+    mask = np.zeros(arr.shape[:3], dtype=bool)
+    mask[7:13, 6:11, 4:8] = True
+    for pca_method in ("eig", "svd"):
+        full, full_sigma = mppca(
+            arr, patch_radius=2, pca_method=pca_method, return_sigma=True
+        )
+        den, sigma = mppca(
+            arr, mask=mask, patch_radius=2, pca_method=pca_method, return_sigma=True
+        )
+        assert_array_almost_equal(den[mask], full[mask], decimal=8)
+        assert_array_almost_equal(sigma[mask], full_sigma[mask], decimal=8)
+        assert_equal(den[~mask], 0)
+        assert_equal(sigma[~mask], 0)
+        # Any non-zero value is inside, as for a boolean mask.
+        den = mppca(arr, mask=0.4 * mask, patch_radius=2, pca_method=pca_method)
+        assert_array_almost_equal(den[mask], full[mask], decimal=8)
+
+
+@set_random_number_generator(1357)
+def test_genpca_mask_shape(rng=None):
+    arr = _low_rank_volume(rng, shape=(8, 8, 6), dim=20)
+    for bad in (np.ones((8, 8), dtype=bool), np.ones((8, 8, 5), dtype=bool)):
+        assert_raises(ValueError, genpca, arr, mask=bad, patch_radius=1)
+
+
+@set_random_number_generator(9753)
+def test_genpca_zero_sigma_keeps_input(rng=None):
+    # With a zero threshold every component is kept, including the dim - n
+    # null eigenvalues of the Gram path (27 samples < 40 dimensions).
+    for dim in (40, 20):
+        arr = _low_rank_volume(rng, shape=(7, 6, 5), dim=dim)
+        den = genpca(arr, sigma=0.0, patch_radius=1, suppress_warning=True)
+        assert_array_almost_equal(den, arr.clip(min=0), decimal=8)
