@@ -34,6 +34,10 @@ series) and both series are corrected::
 
     dipy_correct_sucor dwi_AP.nii.gz dwi_PA.nii.gz --pe_axis 1 --out_dir sucor_output
 
+With ``--bvalues_files_plus`` or ``--bvalues_files_minus``, the command checks
+that volume ``b0_ref`` of that series is a b0, and takes the first b0 of the
+series if it is not.
+
 The PE axis is the axis of the voxel array along which the PE gradient was
 applied: ``PhaseEncodingDirection`` ``i``, ``j`` or ``k`` in the BIDS sidecar
 is axis 0, 1 or 2. ``--pe_direction`` takes that BIDS value directly (``j-``
@@ -62,8 +66,9 @@ The susceptibility field is estimated from the mean b0 of each series. Then
 every volume is predicted from all the others by a Gaussian process over the
 gradient directions and b-values, and registered to its prediction: a rigid
 motion, and a displacement field along PE for the eddy currents that is linear
-in space. The volume is corrected for the susceptibility field, the motion and
-the eddy field in one resampling. Prediction and correction are repeated
+in space. The raw volume is corrected for the susceptibility field and the
+motion in one interpolation, and then for the eddy field by a second resampling
+along PE that conserves the signal. Prediction and correction are repeated
 ``--eddy_iters`` times (default 2), since corrected volumes give better
 predictions.
 
@@ -71,7 +76,12 @@ With ``--eddy``, ``sucor_plus.nii.gz`` and ``sucor_minus.nii.gz`` are the
 corrected mean b0 of each series. The corrected series are
 ``sucor_eddy_plus.nii.gz`` and ``sucor_eddy_minus.nii.gz``, both on the grid of
 the first input, with their rotated b-vectors in ``sucor_eddy_plus.bvec`` and
-``sucor_eddy_minus.bvec``. The volumes are corrected in parallel processes,
+``sucor_eddy_minus.bvec``. The b-vectors of a volume are rotated by the inverse
+of the rotation found in it, as :func:`dipy.core.gradients.reorient_bvecs`
+does, and those of the second series also for the motion between the two
+acquisitions. The b-vectors are read and written in the convention of ``.bvec``
+files: along the voxel axes of the image, with the first component negated
+when the determinant of the image affine is positive. The volumes are corrected in parallel processes,
 ``--num_threads`` of them.
 
 The ``preprocessing`` and ``full`` pipelines of ``dipy_auto`` run the
@@ -117,10 +127,11 @@ field is rescaled by their ratio. The readout times are read from the
 can be given with ``--estimate_readout`` and ``--apply_readout`` (seconds).
 With neither, the field is not rescaled.
 
-The two options also work without a BOLD series, including with ``--eddy``:
-the field is then rescaled before it is applied to the two input series. Use
-them when the volumes the field is estimated from were acquired with another
-readout time than the data to correct.
+Without a BOLD series the field corrects the pair it is estimated from, and
+is not rescaled. Give ``--apply_readout`` to rescale it before it is applied
+to the two input series, including with ``--eddy``, when the volumes the field
+is estimated from were acquired with another readout time than the data to
+correct.
 
 -------
 Options

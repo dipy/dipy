@@ -57,12 +57,14 @@ bvectors_files = "${io.bvecs}"
 # encoding, SuCor estimates the field from the pair. Without one, Synb0-SyN
 # estimates it from the T1 image. With neither, or when the phase-encoding
 # direction is unknown, both stages are skipped and the stages after them read
-# the motion-corrected data, as the fallbacks say.
+# the motion-corrected data, as the fallbacks say. The b-values tell each
+# stage which volume is a b0.
 [[pipeline]]
 name = "synb0_correction"
 cli = "dipy_correct_synb0_syn"
 dwi_files = "${motion_correction.out_moved}"
 t1_files = "${io.t1w}"
+bvalues_files = "${io.bvals}"
 pe_direction = "${io.pe_dir}"
 out_corrected = "synb0_corrected.nii.gz"
 out_field = "synb0_field.nii.gz"
@@ -75,6 +77,7 @@ name = "distortion_correction"
 cli = "dipy_correct_sucor"
 input_files_plus = "${motion_correction.out_moved}"
 input_files_minus = "${io.dwi_opp_phase}"
+bvalues_files_plus = "${io.bvals}"
 pe_direction = "${io.pe_dir}"
 optional = true
 fallback = { out_plus = "${synb0_correction.out_corrected}" }
@@ -306,12 +309,14 @@ bvectors_files = "${io.bvecs}"
 # encoding, SuCor estimates the field from the pair. Without one, Synb0-SyN
 # estimates it from the T1 image. With neither, or when the phase-encoding
 # direction is unknown, both stages are skipped and the stages after them read
-# the motion-corrected data, as the fallbacks say.
+# the motion-corrected data, as the fallbacks say. The b-values tell each
+# stage which volume is a b0.
 [[pipeline]]
 name = "synb0_correction"
 cli = "dipy_correct_synb0_syn"
 dwi_files = "${motion_correction.out_moved}"
 t1_files = "${io.t1w}"
+bvalues_files = "${io.bvals}"
 pe_direction = "${io.pe_dir}"
 out_corrected = "synb0_corrected.nii.gz"
 out_field = "synb0_field.nii.gz"
@@ -324,6 +329,7 @@ name = "distortion_correction"
 cli = "dipy_correct_sucor"
 input_files_plus = "${motion_correction.out_moved}"
 input_files_minus = "${io.dwi_opp_phase}"
+bvalues_files_plus = "${io.bvals}"
 pe_direction = "${io.pe_dir}"
 optional = true
 fallback = { out_plus = "${synb0_correction.out_corrected}" }

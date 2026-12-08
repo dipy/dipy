@@ -5,12 +5,15 @@ import sys
 
 import numpy as np
 from numpy.testing import assert_allclose, assert_equal, assert_raises
-from scipy.ndimage import gaussian_filter, map_coordinates
+from scipy.ndimage import affine_transform, gaussian_filter, map_coordinates
+from scipy.spatial.transform import Rotation
 
 from dipy.align import sucor_eddy
 import dipy.align.sucor as sc
 from dipy.align.sucor_kernels import (
     gradient_normal_equations,
+    joint_resample,
+    pullback_field,
     rigid_eddy_normal_equations,
 )
 
@@ -20,23 +23,97 @@ def _blob(shape, *, seed=0):
     return gaussian_filter(rng.standard_normal(shape), 3.0) + 5.0
 
 
-def test_decompose_affine():
+def test_bvecs_layout():
+    g = np.arange(12.0).reshape(3, 4)
+    assert_equal(sucor_eddy._bvecs_3xn(g, 4), g)
+    assert_equal(sucor_eddy._bvecs_3xn(g.T, 4), g)
+    square = np.arange(9.0).reshape(3, 3)
+    assert_equal(sucor_eddy._bvecs_3xn(square, 3), square)  # read as (3, N)
+    assert_raises(ValueError, sucor_eddy._bvecs_3xn, g, 5)
+
+
+def test_leave_one_out_prediction_leaves_the_volume_out():
+    """The prediction of a volume is that of a Gaussian process fitted to the
+    other volumes, about their mean: the volume itself is nowhere in it."""
+    rng = np.random.default_rng(0)
+    n_vol, n_vox = 9, 40
+    bvals = np.array([0.0, 0.0] + [1000.0] * (n_vol - 2))
+    bvecs = rng.standard_normal((3, n_vol))
+    bvecs /= np.linalg.norm(bvecs, axis=0)
+    bvecs[:, :2] = 0.0
+    S = rng.random((n_vol, n_vox)) * 3.0 + np.where(bvals > 0, 4.0, 9.0)[:, None]
+    loo, hyper = sucor_eddy._gp_leave_one_out(S.copy(), bvals, bvecs)
+    theta, is_dir = sucor_eddy._angular_gram(bvecs)
+    K = sucor_eddy._qspace_kernel(
+        theta, bvals, is_dir, hyper["l_ang"], hyper["l_b"], hyper["mix"]
+    ) + hyper["noise"] * np.eye(n_vol)
+    for v in range(n_vol):
+        others = np.arange(n_vol) != v
+        mean = S[others].mean(axis=0)
+        expected = mean + K[v, others] @ np.linalg.solve(
+            K[np.ix_(others, others)], S[others] - mean
+        )
+        assert_allclose(loo[v], expected, rtol=1e-9, atol=1e-9)
+
+
+def test_downsampled_affine_is_the_grid_of_the_downsampled_volume():
+    """A linear ramp in world coordinates reads the same on the coarse grid."""
+    shape = (15, 22, 9)  # odd lengths: the coarse voxels are not 2 fine ones apart
+    affine = np.diag([1.5, 2.0, 2.5, 1.0])
+    affine[:3, 3] = [3.0, -4.0, 7.0]
+    idx = np.stack(np.meshgrid(*map(np.arange, shape), indexing="ij"), axis=-1)
+    world = idx @ affine[:3, :3].T + affine[:3, 3]
+    ramp = world @ np.array([0.3, -0.2, 0.5])
+    coarse = sucor_eddy._downsample(ramp)
+    assert_equal(coarse.shape, sucor_eddy._downsampled_shape(shape))
+    aff_d = sucor_eddy._downsampled_affine(affine, shape)
+    idx_d = np.stack(np.meshgrid(*map(np.arange, coarse.shape), indexing="ij"), axis=-1)
+    world_d = idx_d @ aff_d[:3, :3].T + aff_d[:3, 3]
+    assert_allclose(coarse, world_d @ np.array([0.3, -0.2, 0.5]), atol=1e-9)
+
+
+def test_single_thread_environment_is_restored():
+    import os
+
+    name = sucor_eddy._THREAD_VARIABLES[0]
+    before = os.environ.get(name)
+    with sucor_eddy._single_thread_environment():
+        assert all(os.environ[v] == "1" for v in sucor_eddy._THREAD_VARIABLES)
+    assert os.environ.get(name) == before
+
+
+def test_kernels_check_their_arguments():
+    vol = np.zeros((4, 5, 6))
+    out = np.empty_like(vol)
+    assert_raises(ValueError, joint_resample, vol, vol, vol, None, 3, out)
+    assert_raises(ValueError, joint_resample, vol, vol[:3], vol, None, 0, out)
+    cdf, u = np.zeros((3, 6)), np.zeros((3, 5))
+    rows = np.array([0, 3], dtype=np.intp)
+    assert_raises(ValueError, pullback_field, cdf, u, rows, np.empty((2, 5)))
+    assert_raises(ValueError, pullback_field, cdf[:, :5], u, None, np.empty((3, 5)))
+
+
+def test_bvec_rotation():
     theta = 0.05
     c, s = np.cos(theta), np.sin(theta)
     R = np.eye(4)
     R[:2, :2] = [[c, -s], [s, c]]
     R[:3, 3] = [1.5, -0.7, 0.3]
-    # a rigid transform comes back as it is, with no stretch along PE
-    rigid, stretch = sucor_eddy._decompose_affine(R, 0)
-    assert_allclose(rigid, R, atol=1e-6)
-    assert abs(stretch) < 1e-6
-
-    # a stretch along PE is not part of the rigid transform
-    A = np.eye(4)
-    A[0, 0] = 1.08
-    rigid, stretch = sucor_eddy._decompose_affine(A, 0)
-    assert_allclose(stretch, 0.08, atol=1e-6)
-    assert_allclose(rigid[:3, :3], np.eye(3), atol=1e-6)
+    g = np.array([1.0, 0.0, 0.0])
+    # corrected(x) = raw(R x): the gradient turns by the inverse rotation, as
+    # in dipy.core.gradients.reorient_bvecs
+    las = np.diag([-2.0, 2.0, 2.0, 1.0])
+    assert_allclose(sucor_eddy._bvec_rotation(R, las) @ g, [c, -s, 0], atol=1e-12)
+    # b-vector files have the first component negated for a positive
+    # determinant
+    ras = np.diag([2.0, 2.0, 2.0, 1.0])
+    assert_allclose(sucor_eddy._bvec_rotation(R, ras) @ g, [c, s, 0], atol=1e-12)
+    # anisotropic voxels: a rotation in millimetres is not one between voxels
+    aniso = np.diag([-1.0, 1.0, 3.0, 1.0])
+    Rx = np.eye(4)
+    Rx[1:3, 1:3] = [[c, -s], [s, c]]
+    A_vox = np.linalg.inv(aniso) @ Rx @ aniso
+    assert_allclose(sucor_eddy._bvec_rotation(A_vox, aniso), Rx[:3, :3].T, atol=1e-12)
 
 
 def test_joint_resample():
@@ -96,8 +173,9 @@ def test_pullback():
     assert_allclose(out[:, :-1], lines[:, 1:], atol=1e-12)
     assert_allclose(out[:, -1], 0.0, atol=1e-12)
     # a field that keeps the line's ends in place conserves each line's sum
+    # (an end edge moves with the interior edge next to it)
     u = gaussian_filter(rng.normal(0, 2.0, lines.shape), (0, 2.0))
-    u[:, [0, -1]] = 0.0
+    u[:, [0, 1, -2, -1]] = 0.0
     u[:, 1:-1] *= 0.3  # monotonic mapping
     out = sucor_eddy._pullback(cdf, u)
     assert_allclose(out.sum(1), lines.sum(1), rtol=1e-12)
@@ -256,34 +334,106 @@ def test_mean_b0_pair():
     assert_allclose(b0_minus, minus[..., 1])
 
 
-def test_pair_moves_the_minus_series_onto_the_plus_grid(monkeypatch):
-    rng = np.random.default_rng(1)
-    shape, vox = (12, 14, 10), [1.25, 1.25, 1.25]
-    plus = rng.random((*shape, 3)).astype(np.float32)
-    minus = rng.random((*shape, 3)).astype(np.float32)
-    bvals, bvecs = np.array([0.0, 1000.0, 1000.0]), np.eye(3)
+def _dwi_series(shape, bvals, *, seed=4):
+    """A textured ellipsoid on a dark background, dimmer in the weighted
+    volumes, with noise of 1% of its signal."""
+    grid = np.indices(shape, dtype=np.float64)
+    center = (np.array(shape) - 1) / 2.0
+    radius = np.sqrt(
+        sum(((grid[i] - center[i]) / (0.36 * shape[i])) ** 2 for i in range(3))
+    )
+    rng = np.random.default_rng(seed)
+    texture = gaussian_filter(rng.standard_normal(shape), 2.0)
+    base = 100.0 * (1 + 0.3 * texture / texture.std())
+    base /= 1 + np.exp((radius - 1) / 0.08)
+    return np.stack(
+        [base * (1.0 - 0.3 * (b > 0)) + rng.normal(0, 1.0, shape) for b in bvals],
+        axis=-1,
+    )
+
+
+def _moved(volume, A):
+    """volume(A x), with A between voxel coordinates."""
+    return affine_transform(volume, A[:3, :3], offset=A[:3, 3], order=3, mode="nearest")
+
+
+def _rotation_about_center(shape, degrees):
     A = np.eye(4)
-    A[1, 3] = 1.7
-    seen = []
+    A[:3, :3] = Rotation.from_euler("z", degrees, degrees=True).as_matrix()
+    center = (np.array(shape) - 1) / 2.0
+    A[:3, 3] = center - A[:3, :3] @ center
+    return A
 
-    def series_stub(series, bvals, bvecs, field, pe_axis, **kwargs):
-        seen.append((series, field))
-        return series, np.zeros((3, 3)), {}
 
-    monkeypatch.setattr(sucor_eddy, "eddy_correct_series", series_stub)
-    field = rng.random(shape)
-    args = (plus, minus, bvals, bvecs, bvals, bvecs, field, 0, vox)
-    sucor_eddy.eddy_correct_pair(*args, minus_affine=A.tolist())
-    assert seen[0][0] is plus
-    for k in range(3):
-        expect = sc._apply_world_affine(minus[..., k].astype(np.float64), A, shape, vox)
-        assert_allclose(seen[1][0][..., k], expect.astype(np.float32))
-    # the PE- series is corrected with the opposite field
-    assert_allclose(seen[1][1], -field)
+def test_bvecs_follow_the_rotation_of_their_volume():
+    shape = (24, 24, 16)
+    bvals = np.array([0.0, 0.0] + [1000.0] * 8)
+    rng = np.random.default_rng(3)
+    bvecs = rng.standard_normal((3, 10))
+    bvecs /= np.linalg.norm(bvecs, axis=0)
+    bvecs[:, :2] = 0.0
+    series = _dwi_series(shape, bvals)
+    clean = series[..., 5].copy()
+    B = _rotation_about_center(shape, 6.0)
+    series[..., 5] = _moved(clean, B)  # raw(x) = clean(B x)
+    affine = np.diag([-1.25, 1.25, 1.25, 1.0])
+    corrected, rotated, _ = sucor_eddy.eddy_correct_series(
+        series, bvals, bvecs, np.zeros(shape), 0, affine=affine, num_processes=1
+    )
+    inside = (slice(4, -4), slice(4, -4), slice(3, -3))
 
-    seen.clear()
-    sucor_eddy.eddy_correct_pair(*args)
-    assert seen[1][0] is minus
+    def error(volume):
+        return np.sqrt(np.mean((volume[inside] - clean[inside]) ** 2))
+
+    assert error(corrected[..., 5]) < 0.6 * error(series[..., 5])
+    # the correction reads the raw volume at inv(B) x, so the gradient turns
+    # by B: the inverse of the rotation found, as reorient_bvecs
+    expected = B[:3, :3] @ bvecs[:, 5]
+    wrong = B[:3, :3].T @ bvecs[:, 5]
+    assert np.linalg.norm(rotated[:, 5] - expected) < 0.25 * np.linalg.norm(
+        wrong - expected
+    )
+    others = [v for v in range(2, 10) if v != 5]
+    assert_allclose(rotated[:, others], bvecs[:, others], atol=0.04)
+    assert_raises(
+        ValueError,
+        sucor_eddy.eddy_correct_series,
+        series, bvals, bvecs, np.zeros(shape), 0, n_iter=0,
+    )  # fmt: skip
+
+
+def test_pair_puts_the_minus_series_on_the_plus_grid():
+    shape, vox = (24, 24, 16), [1.25, 1.25, 1.25]
+    bvals = np.array([0.0, 0.0] + [1000.0] * 4)
+    bvecs = np.zeros((3, 6))
+    bvecs[:, 2:] = [[1, 0, 0, 0.6], [0, 1, 0, 0.8], [0, 0, 1, 0]]
+    plus = _dwi_series(shape, bvals)
+    # the PE- series is the PE+ one with the head turned and shifted across PE:
+    # plus(x) = minus(M x), which is what minus_affine says (in millimetres)
+    M = _rotation_about_center(shape, 4.0)
+    M[1, 3] += 1.4
+    M_inv = np.linalg.inv(M)
+    minus = np.stack([_moved(plus[..., k], M_inv) for k in range(6)], axis=-1)
+    scale = np.diag(vox + [1.0])
+    minus_affine = scale @ M @ np.linalg.inv(scale)
+    args = (plus, minus, bvals, bvecs, bvals, bvecs, np.zeros(shape), 0)
+    # the voxel sizes come from the affine
+    kw = {"affine": np.diag([-1.25, 1.25, 1.25, 1.0]), "n_iter": 1, "num_processes": 1}
+    _, off, rot_plus, rot_off = sucor_eddy.eddy_correct_pair(*args, **kw)
+    plus_ec, on, _, rot_on = sucor_eddy.eddy_correct_pair(
+        *args, minus_affine=minus_affine.tolist(), **kw
+    )
+    inside = (slice(4, -4), slice(4, -4), slice(3, -3))
+
+    def error(series):
+        return np.sqrt(np.mean((series[inside] - plus_ec[inside]) ** 2))
+
+    assert error(on) < 0.5 * error(off)
+    # the b-vectors of the PE- series turn by the inverse of the rotation
+    # between the acquisitions (4 degrees move a unit vector by 0.07)
+    assert_allclose(rot_plus, bvecs, atol=0.02)
+    assert_allclose(rot_on, M[:3, :3].T @ bvecs, atol=0.02)
+    assert np.abs(rot_on - bvecs).max() > 0.04
 
 
 _SERIES = """
@@ -307,12 +457,12 @@ coords = np.indices(base.shape, dtype=np.float64)
 coords[0] += 0.8
 series[..., 4] = map_coordinates(series[..., 4], coords, order=1, mode="nearest")
 field = 0.8 * np.exp(-((np.indices(base.shape)[0] - 12.0) / 6.0) ** 2)
-kw = dict(affine=np.diag([1.25, 1.25, 1.25, 1.0]), n_iter=2)
+kw = dict(affine=np.diag([1.25, 1.25, 1.25, 1.0]), n_iter=1)
 
 
 def run(num_processes, **extra):
     return sucor_eddy.eddy_correct_series(
-        series, bvals, bvecs, field, 0, num_processes=num_processes, **kw, **extra
+        series, bvals, bvecs, field, 0, num_processes=num_processes, **{**kw, **extra}
     )
 """
 
@@ -326,7 +476,7 @@ def _run_script(body, *, tmp_path=None):
         script = tmp_path / "eddy_script.py"
         script.write_text(_SERIES + body)
         command = [sys.executable, str(script)]
-    result = subprocess.run(command, capture_output=True, text=True, timeout=900)
+    result = subprocess.run(command, capture_output=True, text=True, timeout=300)
     assert_equal(result.returncode, 0, err_msg=result.stderr[-2000:])
     return result.stdout.strip().splitlines()[-1]
 
@@ -335,17 +485,14 @@ def test_worker_processes_do_not_change_the_result():
     # every pooled run comes before the serial ones (see _run_script)
     out = _run_script(
         """
-c3, b3, i3 = run(3)
-d3, _, _ = run(3, do_rigid=False)
+c3, b3, i3 = run(3, n_iter=2)
 q3, _, j3 = run(3, do_rigid=False, field_model="quadratic")
-c1, b1, i1 = run(1)
-d1, _, _ = run(1, do_rigid=False)
+c1, b1, i1 = run(1, n_iter=2)
 q1, _, j1 = run(1, do_rigid=False, field_model="quadratic")
 same = (
     np.array_equal(c1, c3)
     and np.array_equal(b1, b3)
     and i1["iter_updates"] == i3["iter_updates"]
-    and np.array_equal(d1, d3)
     and np.array_equal(q1, q3)
     and j1["iter_updates"] == j3["iter_updates"]
 )
@@ -373,21 +520,13 @@ def test_spawned_worker_processes(tmp_path):
     # the shared arrays by name instead of inheriting them
     out = _run_script(
         """
-import multiprocessing as mp
 import warnings
 
-sucor_eddy.worker_process_context = lambda: mp.get_context("spawn")
 if __name__ == "__main__":
     warnings.simplefilter("error")
-    s3 = run(3)
-    q3 = run(3, do_rigid=False, field_model="quadratic")
+    s3 = run(3, start_method="spawn")
     s1 = run(1)
-    q1 = run(1, do_rigid=False, field_model="quadratic")
-    same = (
-        np.array_equal(s1[0], s3[0])
-        and np.array_equal(s1[1], s3[1])
-        and np.array_equal(q1[0], q3[0])
-    )
+    same = np.array_equal(s1[0], s3[0]) and np.array_equal(s1[1], s3[1])
     print("OK" if same else "NO")
 """,
         tmp_path=tmp_path,

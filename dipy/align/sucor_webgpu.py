@@ -56,14 +56,15 @@ _STATE = {}  # the device and its compiled kernels, made at the first use
 
 
 def _setup():
-    """The WebGPU device and the pipeline of each kernel."""
-    if "error" in _STATE:
-        raise RuntimeError(_STATE["error"])
+    """The WebGPU device and the pipeline of each kernel.
+
+    They are kept once made. A failure is not kept: an adapter that could not
+    be reached once may be there at the next call."""
     if "device" in _STATE:
         return _STATE["device"], _STATE["pipelines"]
+    if not have_wgpu:
+        raise RuntimeError("the wgpu package is not installed")
     try:
-        if not have_wgpu:
-            raise RuntimeError("the wgpu package is not installed")
         adapter = wgpu.gpu.request_adapter_sync(power_preference="high-performance")
         if adapter is None:
             raise RuntimeError("no WebGPU adapter found")
@@ -87,8 +88,7 @@ def _setup():
             for name in PASSES
         }
     except Exception as e:
-        _STATE["error"] = str(e)
-        raise RuntimeError(_STATE["error"]) from e
+        raise RuntimeError(str(e)) from e
     logger.info(
         f"SuCor on WebGPU: {info.get('device', 'unknown')} "
         f"({info.get('backend_type', 'unknown')})"
@@ -257,6 +257,8 @@ def run_level(
     nit : int
         Steps run.
     """
+    if denoise_iters % 2:
+        raise ValueError("denoise_iters must be even")
     device, pipelines = _setup()
     lv = _Level(device, pipelines, u.shape)
     nv, nl = lv.n_voxels, lv.n_lines
@@ -322,8 +324,6 @@ def run_level(
             "denoise_main", {"params": dn_params, "src": buf[spare], "dst": buf["u"]}
         )
         denoise = [there, back] * (denoise_iters // 2)
-        if denoise_iters % 2:
-            raise ValueError("denoise_iters must be even")
 
         ssd0 = ssd = None
         nit = 0

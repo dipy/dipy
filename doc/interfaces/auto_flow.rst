@@ -171,6 +171,7 @@ motion-corrected data are passed on::
     cli = "dipy_correct_synb0_syn"
     dwi_files = "${motion_correction.out_moved}"
     t1_files = "${io.t1w}"
+    bvalues_files = "${io.bvals}"
     pe_direction = "${io.pe_dir}"
     optional = true
     unless = "${io.dwi_opp_phase}"
@@ -181,6 +182,7 @@ motion-corrected data are passed on::
     cli = "dipy_correct_sucor"
     input_files_plus = "${motion_correction.out_moved}"
     input_files_minus = "${io.dwi_opp_phase}"
+    bvalues_files_plus = "${io.bvals}"
     pe_direction = "${io.pe_dir}"
     optional = true
     fallback = { out_plus = "${synb0_correction.out_corrected}" }
@@ -190,13 +192,16 @@ motion-corrected data are passed on::
     cli = "dipy_correct_biasfield"
     input_files = "${distortion_correction.out_plus}"
 
-Both corrections need the phase-encoding direction, ``${io.pe_dir}``, and are
+Both corrections need the phase-encoding axis, ``${io.pe_dir}``, and are
 skipped without it. With ``--bids`` it comes from the dataset, with the
 opposite-PE image and the T1 image. Otherwise give the images with
-``--dwi_opp_phase_file`` and ``--t1_file``; the direction is read from the
-JSON sidecar of the DWI file, or from ``pe_dir`` in the ``[io]`` section of a
-configuration file. The opposite-PE image can be a single b0 volume and has to
-be on the grid of the DWI. SuCor needs PyTorch; Synb0-SyN does not.
+``--dwi_opp_phase_file`` and ``--t1_file``; the axis is taken from ``pe_dir``
+in the ``[io]`` section of a configuration file, or else read from the JSON
+sidecar of the DWI file (``PhaseEncodingDirection`` or ``PhaseEncodingAxis``)
+and, with an opposite-PE image, from that image's sidecar and the NIfTI
+headers of the two. The b-values tell each correction which volume is a b0:
+the first b0 is used when volume 0 is not one. The opposite-PE image can be a
+single b0 volume and has to be on the grid of the DWI.
 
 Run it with::
 

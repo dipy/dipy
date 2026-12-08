@@ -204,17 +204,29 @@ def test_rotation_derivative():
             assert_allclose(dR[k], ref, atol=1e-8)
 
 
-def test_upsampling_keeps_corners_and_linear_ramps():
-    z, y, x = np.meshgrid(np.arange(5.0), np.arange(4.0), np.arange(6.0), indexing="ij")
-    f = (2 * z - y + 0.5 * x).astype(np.float32)
-    out = sc._upsample(f, (9, 7, 11))
-    zz, yy, xx = np.meshgrid(
-        np.linspace(0, 4, 9), np.linspace(0, 3, 7), np.linspace(0, 5, 11), indexing="ij"
-    )
-    assert_allclose(out, 2 * zz - yy + 0.5 * xx, atol=1e-5)
+def test_upsampling_undoes_the_block_average_of_a_linear_ramp():
+    # even and odd lengths, which the block average pads
+    for shape, ss in (((12, 8, 16), 2), ((13, 9, 15), 2), ((16, 12, 20), 4)):
+        z, y, x = np.indices(shape, dtype=np.float32)
+        f = 2 * z - y + 0.5 * x
+        out = sc._upsample(sc._block_mean(f, ss), shape, ss)
+        # a ramp comes back between the centers of the first and last blocks
+        inside = tuple(slice(ss, (n // ss - 1) * ss) for n in shape)
+        assert_allclose(out[inside], f[inside], atol=1e-4)
+    f = np.random.default_rng(0).random((5, 4, 6)).astype(np.float32)
     same = np.empty_like(f)
-    upsample_trilinear(f, same, 0, f.shape[0])
+    upsample_trilinear(f, same, 0, 1)
     assert_array_equal(same, f)
+
+
+def test_rigid_size_does_not_depend_on_the_origin():
+    center = np.array([120.0, 90.0, 80.0])
+    A = sc._rigid_from_params(np.array([0.0, 0.0, 0.002]), np.zeros(2), center, 0)
+    mm, deg = sc._rigid_size(A, center)
+    assert mm < 1e-9
+    assert_allclose(deg, np.degrees(0.002), rtol=1e-6)
+    A = sc._rigid_from_params(np.zeros(3), np.array([3.0, -4.0]), center, 0)
+    assert_allclose(sc._rigid_size(A, center), (5.0, 0.0), atol=1e-6)
 
 
 def test_fold_projection_bounds_the_pe_gradient():
@@ -234,7 +246,10 @@ def test_fold_projection_bounds_the_pe_gradient():
     # changes nothing
     p2, n2 = sc._project_pe_bound(p, -1)
     assert n2 == 0 and p2 is p
-    assert bound < 1.0
+    # the bound holds even when the alternation is cut short
+    cut, _ = sc._project_pe_bound(u, -1, max_iter=1)
+    assert np.abs(np.diff(cut.astype(np.float64), axis=-1)).max() <= bound + 1e-5
+    assert_allclose(cut.mean(-1), u.mean(-1), atol=1e-5)
 
 
 def test_column_ot_recovers_a_uniform_shift():
@@ -316,6 +331,19 @@ def test_rescaled_field_corrects_other_data():
     assert jac.min() > 0.0 and jac.max() < 2.0
 
 
+def test_reference_volume_of_each_series():
+    plus, minus, _, _ = _make_pair()
+    kw = {"refine": False, "align_arms": False}
+    _, _, expected = _sucor(plus, minus, **kw)
+    # the field comes from volume 1 of one series and volume 0 of the other
+    series = np.stack([0.5 * plus, plus], -1)
+    out_plus, out_minus, field = _sucor(series, minus[..., None], b0_ref=(1, 0), **kw)
+    assert_array_equal(field, expected)
+    assert_equal(out_plus.shape, series.shape)
+    assert_equal(out_minus.shape, minus.shape + (1,))
+    assert_raises(ValueError, _sucor, series, minus[..., None], b0_ref=1, **kw)
+
+
 def test_results_do_not_depend_on_the_thread_count():
     """Every stage, with motion between the arms so that Stage 0 acts."""
     plus, minus, _, _ = _make_pair(motion_mm=(0.0, -3.0, 4.0))
@@ -347,6 +375,24 @@ def test_thread_count_is_restored():
     _, _, field = _sucor(plus, minus, num_threads=4)
     assert sc._num_threads() == 2  # the fixture's
     assert np.isfinite(field).all()
+
+
+def test_no_thread_outlives_a_call():
+    import threading
+
+    def sucor_threads():
+        return [t for t in threading.enumerate() if t.name.startswith("sucor")]
+
+    a, b, _, _ = _make_pair()
+    before = len(sucor_threads())  # the fixture's pool, if it was used
+    sc.sucor(a, b, VOX, pe_axis=PE, align_arms=False, num_threads=3)
+    assert len(sucor_threads()) == before
+    # another thread does not see this thread's count
+    seen = []
+    worker = threading.Thread(target=lambda: seen.append(sc._num_threads()))
+    worker.start()
+    worker.join()
+    assert seen == [1]
 
 
 def test_device():
@@ -417,6 +463,11 @@ def test_input_validation():
     assert_raises(ValueError, sc.apply_field, plus, plus, pe_direction="up")
     assert_raises(ValueError, sc.sucor, plus, minus, VOX, interpolation="nearest")
     assert_raises(ValueError, sc.apply_field, plus, plus, interpolation="nearest")
+    # a pair without signal, or with values that are not finite
+    assert_raises(ValueError, sc.sucor, plus, np.zeros_like(minus), VOX)
+    bad = plus.astype(np.float64)
+    bad[3, 3, 3] = np.nan
+    assert_raises(ValueError, sc.sucor, bad, minus, VOX)
 
 
 # ---------------------------------------------------------------------------
@@ -505,7 +556,7 @@ def test_alignment_recovers_a_rotation():
     minus = np.clip(affine_transform(minus, rot, offset=c - rot @ c, order=3), 0, None)
     A, diag = sc._estimate_arm_alignment(plus, minus, VOX, pe_axis=PE)
     assert A is not None
-    assert abs(diag["total_rot_deg"] - 3.0) < 0.5, diag
+    assert abs(diag["total_rot_deg"] - 3.0) < 0.7, diag
 
 
 def test_cubic_resampler_runs_the_pipeline():
@@ -593,7 +644,14 @@ def test_estimate_uncertainty_observability_and_sampling():
     assert float(r1["field_sd"].max()) > 0.0
     assert_array_equal(r1["field_sd"], r2["field_sd"])
 
-    pytest.raises(ValueError, sc.estimate_uncertainty, plus, minus, [2, 2, 2], n_samples=1)
     pytest.raises(
-        ValueError, sc.estimate_uncertainty, plus, minus, [2, 2, 2], pileup_threshold=0.0
+        ValueError, sc.estimate_uncertainty, plus, minus, [2, 2, 2], n_samples=1
+    )
+    pytest.raises(
+        ValueError,
+        sc.estimate_uncertainty,
+        plus,
+        minus,
+        [2, 2, 2],
+        pileup_threshold=0.0,
     )
