@@ -1,5 +1,11 @@
 import numpy as np
-from numpy.testing import assert_, assert_array_almost_equal, assert_raises
+from numpy.testing import (
+    assert_,
+    assert_array_almost_equal,
+    assert_array_equal,
+    assert_raises,
+)
+import pytest
 
 from dipy.denoise.gibbs import (
     _gibbs_removal_1d,
@@ -103,6 +109,18 @@ def test_gibbs_2d():
     # Test if gibbs_removal works for 2D data
     image_cor2 = gibbs_removal(image_gibbs, inplace=False)
     assert_array_almost_equal(image_cor2, image_cor)
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32, np.int16])
+def test_gibbs_stack_matches_slices(dtype):
+    stack = np.stack([image_gibbs, image_gibbs.T[::-1], 2.0 * image_gibbs[:, ::-1]])
+    stack = (100 * stack).astype(dtype)
+    expected = np.stack([_gibbs_removal_2d(s) for s in stack])
+    assert_array_equal(_gibbs_removal_2d(stack), expected)
+    assert_array_equal(
+        gibbs_removal(np.moveaxis(stack, 0, 2), inplace=False, num_processes=2),
+        np.moveaxis(expected, 0, 2).astype(dtype),
+    )
 
 
 def test_gibbs_3d():

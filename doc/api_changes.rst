@@ -64,6 +64,10 @@ DIPY 1.13.0 changes
 - ``threadpoolctl>=3.5.0`` is a new required dependency. It limits BLAS to one
   thread inside the multithreaded kernel.
 
+- ``gibbs_removal`` processes stacks of slices at once, and ``num_processes``
+  now sets a number of threads instead of child processes. Results are unchanged.
+  It no longer sets the global ``multiprocessing`` start method to ``'spawn'``.
+
 **Workflows**
 
 - ``dipy_denoise_mppca``, ``dipy_denoise_lpca`` and ``dipy_denoise`` take
