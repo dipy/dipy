@@ -65,8 +65,10 @@ DIPY 1.13.0 changes
   thread inside the multithreaded kernel.
 
 - ``gibbs_removal`` processes stacks of slices at once, and ``num_processes``
-  now sets a number of threads instead of child processes. Results are unchanged.
-  It no longer sets the global ``multiprocessing`` start method to ``'spawn'``.
+  now sets a number of threads instead of child processes. Results do not depend
+  on ``num_processes``; with some SciPy builds they differ from previous releases
+  by floating-point round-off. It no longer sets the global ``multiprocessing``
+  start method to ``'spawn'``.
 
 - ``gibbs_removal`` corrects unsigned integer data (e.g. ``uint16``) in floating
   point. Previous releases computed its differences in unsigned arithmetic, which

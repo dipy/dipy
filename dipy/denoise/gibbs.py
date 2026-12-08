@@ -337,7 +337,7 @@ def gibbs_removal(vol, *, slice_axis=2, n_points=3, inplace=True, num_processes=
         vol[:, :] = _gibbs_removal_2d(vol, n_points=n_points, G0=G0, G1=G1)
     else:
         n_slices = shap[0]
-        size = max(1, min(-(-n_slices // num_processes), _CHUNK_VOXELS // vol[0].size))
+        size = max(1, _CHUNK_VOXELS // vol[0].size)
         chunks = [slice(i, i + size) for i in range(0, n_slices, size)]
 
         run = partial(_gibbs_removal_chunk, vol=vol, n_points=n_points, G0=G0, G1=G1)
