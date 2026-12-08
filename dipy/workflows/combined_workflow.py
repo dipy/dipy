@@ -63,7 +63,7 @@ from dipy.io.bids import (
     write_dataset_description,
 )
 from dipy.io.image import load_nifti, load_nifti_data, save_nifti
-from dipy.io.utils import split_filename_extension
+from dipy.io.utils import is_header_compatible, split_filename_extension
 from dipy.utils.logging import file_handler, logger
 from dipy.utils.optpkg import optional_package
 from dipy.workflows import interactive, report, templates
@@ -1831,13 +1831,6 @@ def _downstream_stages(*, stage_name, dependencies):
     return found
 
 
-def _same_grid(shape_a, affine_a, shape_b, affine_b):
-    """Whether two images share their spatial shape and affine."""
-    return tuple(shape_a[:3]) == tuple(shape_b[:3]) and np.allclose(
-        affine_a, affine_b, atol=1e-3
-    )
-
-
 def _check_user_mask_grid(*, mask_file, io_config):
     """Check that a user-provided mask is on the grid of the input DWI.
 
@@ -1857,16 +1850,12 @@ def _check_user_mask_grid(*, mask_file, io_config):
         If the shape or affine of the mask differ from those of the DWI.
     """
     dwi_file = io_config.get("dwi")
-    if not isinstance(dwi_file, (str, os.PathLike)) or not os.path.isfile(dwi_file):
+    if not isinstance(dwi_file, (str, os.PathLike)) or not Path(dwi_file).is_file():
         return
-    _, dwi_affine, dwi_img = load_nifti(dwi_file, return_img=True, as_ndarray=False)
-    _, mask_affine, mask_img = load_nifti(mask_file, return_img=True, as_ndarray=False)
-    if not _same_grid(mask_img.shape, mask_affine, dwi_img.shape, dwi_affine):
+    if not is_header_compatible(mask_file, dwi_file):
         raise PipelineError(
-            f"User-provided mask {mask_file} (shape {mask_img.shape[:3]}) is not "
-            f"on the grid of the input DWI {dwi_file} (shape "
-            f"{dwi_img.shape[:3]}). Resample or register the mask to the DWI "
-            "first."
+            f"User-provided mask {mask_file} is not on the grid of the input DWI "
+            f"{dwi_file}. Resample or register the mask to the DWI first."
         )
 
 
@@ -1875,11 +1864,8 @@ def _user_mask_on_grid(
 ):
     """Bring a user-provided mask onto the grid of the data of a mask stage.
 
-    The mask stage is skipped in favour of the user mask, so the mask must lie
-    on the grid of the volume that stage would have masked. The mask is on
-    the grid of the input DWI (see :func:`_check_user_mask_grid`); when an
-    earlier stage reslices the DWI, the mask follows it: it is resampled onto
-    the new grid with nearest-neighbour interpolation.
+    The user mask is on the grid of the input DWI; when an earlier stage
+    reslices the DWI, it is resampled onto the new grid (nearest neighbour).
 
     Parameters
     ----------
@@ -1907,13 +1893,13 @@ def _user_mask_on_grid(
         )
     )
     data_file = params.get("input_files")
-    if not isinstance(data_file, (str, os.PathLike)) or not os.path.isfile(data_file):
+    if not isinstance(data_file, (str, os.PathLike)) or not Path(data_file).is_file():
+        return mask_file
+    if is_header_compatible(mask_file, data_file):
         return mask_file
 
     _, data_affine, data_img = load_nifti(data_file, return_img=True, as_ndarray=False)
     mask, mask_affine = load_nifti(mask_file)
-    if _same_grid(mask.shape, mask_affine, data_img.shape, data_affine):
-        return mask_file
 
     on_grid = AffineMap(
         np.eye(4),
@@ -1923,7 +1909,7 @@ def _user_mask_on_grid(
         codomain_grid2world=mask_affine,
     ).transform(mask.astype(np.float64), interpolation="nearest")
     name, ext = split_filename_extension(mask_file)
-    out_file = os.path.join(io_config.get("out_dir", "."), f"{name}_{stage_name}{ext}")
+    out_file = str(Path(io_config.get("out_dir", ".")) / f"{name}_{stage_name}{ext}")
     save_nifti(out_file, (on_grid > 0).astype(np.uint8), data_affine)
     logger.info(
         f"Resampled the user-provided mask onto the grid of {data_file}: {out_file}"
