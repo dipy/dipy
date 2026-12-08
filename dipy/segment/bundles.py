@@ -23,12 +23,25 @@ from dipy.utils.deprecator import warning_for_keywords
 from dipy.utils.logging import logger
 
 
-def check_range(streamline, gt, lt):
-    length_s = length(streamline)
-    if (length_s > gt) & (length_s < lt):
-        return True
-    else:
-        return False
+@warning_for_keywords()
+def check_range(streamline, *, gt, lt):
+    """Check whether the length of a streamline is strictly within a range.
+
+    Parameters
+    ----------
+    streamline : ndarray, shape (n_points, 3)
+        Streamline.
+    gt : float
+        The length must be strictly greater than this value.
+    lt : float
+        The length must be strictly less than this value.
+
+    Returns
+    -------
+    in_range : bool
+        True if ``gt < length(streamline) < lt``.
+    """
+    return bool(gt < length(streamline) < lt)
 
 
 def bundle_adjacency(dtracks0, dtracks1, threshold):
@@ -59,27 +72,9 @@ def bundle_adjacency(dtracks0, dtracks1, threshold):
     """
     d01 = bundles_distances_mdf(dtracks0, dtracks1)
 
-    pair12 = []
-
-    for i in range(len(dtracks0)):
-        if np.min(d01[i, :]) < threshold:
-            j = np.argmin(d01[i, :])
-            pair12.append((i, j))
-
-    pair12 = np.array(pair12)
-    pair21 = []
-
-    # solo2 = []
-    for i in range(len(dtracks1)):
-        if np.min(d01[:, i]) < threshold:
-            j = np.argmin(d01[:, i])
-            pair21.append((i, j))
-
-    pair21 = np.array(pair21)
-    A = len(pair12) / float(len(dtracks0))
-    B = len(pair21) / float(len(dtracks1))
-    res = 0.5 * (A + B)
-    return res
+    A = np.count_nonzero(d01.min(axis=1) < threshold) / len(dtracks0)
+    B = np.count_nonzero(d01.min(axis=0) < threshold) / len(dtracks1)
+    return 0.5 * (A + B)
 
 
 @warning_for_keywords()
@@ -195,18 +190,66 @@ def bundle_shape_similarity(
     if len(bundle1) == 0 or len(bundle2) == 0:
         return 0
 
-    bundle1_centroids = cluster_bundle(bundle1, clust_thr=clust_thr, rng=rng)
-    bundle2_centroids = cluster_bundle(bundle2, clust_thr=clust_thr, rng=rng)
-    bundle1_centroids = Streamlines(bundle1_centroids)
-    bundle2_centroids = Streamlines(bundle2_centroids)
-
-    ba_value = ba_analysis(
-        recognized_bundle=bundle1_centroids,
-        expert_bundle=bundle2_centroids,
-        threshold=threshold,
+    ba_matrix = bundle_shape_similarity_matrix(
+        (bundle1, bundle2), rng, clust_thr=clust_thr, threshold=threshold
     )
+    return ba_matrix[0, 1]
 
-    return ba_value
+
+def bundle_shape_similarity_matrix(bundles, rng, *, clust_thr=(5, 3, 1.5), threshold=6):
+    """Calculate the bundle shape similarity of every pair of bundles.
+
+    Each bundle is clustered once, and the similarity of every pair is the
+    bundle adjacency (BA) of their centroids, as in
+    :func:`bundle_shape_similarity`.
+
+    See :footcite:p:`Garyfallidis2012a`, :footcite:p:`Chandio2020a` for further
+    details about the method.
+
+    Parameters
+    ----------
+    bundles : iterable of Streamlines
+        White matter tracts, e.g. the same tract of several subjects. It can
+        be a generator: only the centroids of each bundle are kept in memory.
+    rng : np.random.Generator
+        Random number generator.
+    clust_thr : array-like, optional
+        list of clustering thresholds used in quickbundlesX
+    threshold : float, optional
+        Threshold used for in computing bundle adjacency. Threshold controls
+        how much strictness user wants while calculating shape similarity
+        between two bundles. Smaller threshold means bundles should be strictly
+        similar to get higher shape similarity score.
+
+    Returns
+    -------
+    ba_matrix : ndarray, shape (n_bundles, n_bundles)
+        Symmetric matrix of the bundle similarity scores. The rows and columns
+        of empty bundles are 0.
+
+    References
+    ----------
+    .. footbibliography::
+    """
+    centroids = [
+        Streamlines(cluster_bundle(bundle, clust_thr=clust_thr, rng=rng))
+        if len(bundle)
+        else None
+        for bundle in bundles
+    ]
+
+    n_bundles = len(centroids)
+    ba_matrix = np.zeros((n_bundles, n_bundles))
+    for i in range(n_bundles):
+        for j in range(i, n_bundles):
+            if centroids[i] is None or centroids[j] is None:
+                continue
+            ba_matrix[i, j] = ba_matrix[j, i] = ba_analysis(
+                recognized_bundle=centroids[i],
+                expert_bundle=centroids[j],
+                threshold=threshold,
+            )
+    return ba_matrix
 
 
 class RecoBundles:
@@ -263,13 +306,11 @@ class RecoBundles:
         ----------
         .. footbibliography::
         """
-        map_ind = np.zeros(len(streamlines))
-        for i in range(len(streamlines)):
-            map_ind[i] = check_range(streamlines[i], gt=greater_than, lt=less_than)
-        map_ind = map_ind.astype(bool)
+        lengths = length(streamlines) if len(streamlines) else np.zeros(0)
+        map_ind = (lengths > greater_than) & (lengths < less_than)
 
-        self.orig_indices = np.array(list(range(0, len(streamlines))))
-        self.filtered_indices = np.array(self.orig_indices[map_ind])
+        self.orig_indices = np.arange(len(streamlines))
+        self.filtered_indices = self.orig_indices[map_ind]
         self.streamlines = Streamlines(streamlines[map_ind])
         self.nb_streamlines = len(self.streamlines)
         self.verbose = verbose
@@ -738,13 +779,15 @@ class RecoBundles:
         centroid_matrix[centroid_matrix > reduction_thr] = np.inf
 
         mins = np.min(centroid_matrix, axis=0)
-        close_clusters_indices = list(np.where(mins != np.inf)[0])
+        close_clusters_indices = np.flatnonzero(mins != np.inf)
 
-        close_clusters = self.cluster_map[close_clusters_indices]
+        neighb_indices = [self.indices[i] for i in close_clusters_indices]
 
-        neighb_indices = [cluster.indices for cluster in close_clusters]
-
-        neighb_streamlines = Streamlines(chain(*close_clusters))
+        neighb_streamlines = (
+            self.streamlines[np.concatenate(neighb_indices)].copy()
+            if neighb_indices
+            else Streamlines([])
+        )
 
         nb_neighb_streamlines = len(neighb_streamlines)
 
@@ -899,9 +942,7 @@ class RecoBundles:
 
         pruned_streamlines = transf_streamlines[idx]
 
-        initial_indices = list(chain(*neighb_indices))
-        final_indices = [initial_indices[i] for i in pruned_indices]
-        labels = final_indices
+        labels = np.concatenate(neighb_indices)[idx]
         if self.verbose:
             logger.info(f" Number of centroids: {len(rtransf_centroids)}")
             logger.info(

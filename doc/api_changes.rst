@@ -115,6 +115,40 @@ DIPY 1.13.0 changes
   extension-less name, so an existing output was overwritten without
   ``--force``.
 
+- ``dipy_lmm`` (``LinearMixedModelsFlow``) no longer uses ``statsmodels``. The
+  model ``metric ~ group + (1 | subject)`` is now fitted by
+  ``dipy.stats.analysis.lmm_group_pvalues``, a REML solver that converges further
+  than the default ``statsmodels`` ``MixedLM.fit()``, so the saved p-values change
+  slightly (up to 0.4 in -log10 p on flat likelihoods). It raises ``ValueError``
+  when a disk has fewer than two subjects in either group, where ``statsmodels``
+  returned 0 or NaN. Points with a NaN value are still dropped. A disk where
+  the metric has no residual variance (e.g. a constant metric) gets a NaN
+  p-value, and the other disks are still fitted. When the subject variance is estimated at zero and the joint Hessian is not positive
+  definite, the standard error of the group effect comes from the fixed
+  effects alone: ``statsmodels`` could return p-values such as 1e-40 there.
+
+- ``dipy_BS`` (``BundleShapeAnalysis``) clusters each bundle once. Its matrices
+  are exactly symmetric, with a diagonal of 1 for non-empty bundles and rows and
+  columns of 0 for empty bundles, and they are no longer recomputed with a new
+  random clustering for every pair.
+
+- HDF5 files written by ``dipy_ba`` (``save_buan_profiles_hdf5``) have no
+  PyTables column indexes and use zlib level 1 compression. ``where=`` queries
+  still work.
+
+**Stats**
+
+- ``dipy.stats.analysis.buan_profile`` takes a new keyword-only ``assignment``
+  argument: the ``(dist, indx)`` output of ``assignment_map``, to reuse the same
+  assignment for several metrics. Without it, the assignment is computed as
+  before.
+
+- New ``dipy.stats.analysis.lmm_group_pvalues`` and
+  ``dipy.segment.bundles.bundle_shape_similarity_matrix``.
+
+- ``dipy.segment.bundles.check_range`` takes ``gt`` and ``lt`` as keyword-only
+  arguments. Passing them positionally keeps working and warns until 2.0.0.
+
 **Reconstruction**
 
 - Models whose options moved after ``*args`` in 1.12.0 now report the old positional

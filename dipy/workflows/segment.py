@@ -374,7 +374,7 @@ class RecoBundlesFlow(Workflow):
 
             bundle_summary[bundle_name] = len(labels)
             new_tractogram = StatefulTractogram(
-                recognized_bundle, streamline_files, Space.RASMM
+                recognized_bundle, input_obj.space_attributes, Space.RASMM
             )
             save_tractogram(new_tractogram, out_rec, bbox_valid_check=False)
             logger.info("Saving output files ...")
@@ -424,20 +424,25 @@ class LabelsBundlesFlow(Workflow):
         logger.info("### Labels to Bundles ###")
 
         io_it = self.get_io_iterator()
+        sft = None
+        loaded_file = None
         for f_steamlines, f_labels, out_bundle in io_it:
-            logger.info(f_steamlines)
-            sft = load_tractogram(f_steamlines, "same", bbox_valid_check=False)
-            streamlines = sft.streamlines
+            # The same whole-brain tractogram is usually shared by every
+            # labels file: load it once.
+            if f_steamlines != loaded_file:
+                logger.info(f_steamlines)
+                sft = load_tractogram(f_steamlines, "same", bbox_valid_check=False)
+                loaded_file = f_steamlines
 
             logger.info(f_labels)
             location = np.load(f_labels)
             if len(location) < 1:
                 bundle = Streamlines([])
             else:
-                bundle = streamlines[location]
+                bundle = sft.streamlines[location]
 
             logger.info("Saving output files ...")
-            new_sft = StatefulTractogram(bundle, sft, Space.RASMM)
+            new_sft = StatefulTractogram(bundle, sft.space_attributes, Space.RASMM)
             save_tractogram(new_sft, out_bundle, bbox_valid_check=False)
             logger.info(out_bundle)
 
