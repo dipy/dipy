@@ -583,6 +583,34 @@ def test_find_opposite_pe_fmap_skips_other_modality():
         fmap = _fmap_of(root=root, dwi=dwi)
         npt.assert_equal(Path(fmap).name, "sub-04_dir-PA_epi.nii.gz")
 
+        # a same-polarity fieldmap that sorts first and names the DWI is skipped
+        _write_nifti(Path(root) / "sub-04/fmap/sub-04_dir-AP_epi.nii.gz")
+        _write_json(
+            Path(root) / "sub-04/fmap/sub-04_dir-AP_epi.json",
+            {
+                "PhaseEncodingDirection": "j-",
+                "IntendedFor": "sub-04/dwi/sub-04_dir-AP_dwi.nii.gz",
+            },
+        )
+        fmap = _fmap_of(root=root, dwi=dwi)
+        npt.assert_equal(Path(fmap).name, "sub-04_dir-PA_epi.nii.gz")
+
+        # a dir- label outside OPPOSITE_PE leaves the decision to the sidecars
+        renamed = Path(dwi).with_name("sub-04_dir-98_dwi.nii.gz")
+        Path(dwi).rename(renamed)
+        Path(dwi.replace(".nii.gz", ".json")).rename(
+            renamed.with_name("sub-04_dir-98_dwi.json")
+        )
+        _write_json(
+            Path(root) / "sub-04/fmap/sub-04_dir-AP_epi.json",
+            {
+                "PhaseEncodingDirection": "j",
+                "IntendedFor": "sub-04/dwi/sub-04_dir-98_dwi.nii.gz",
+            },
+        )
+        fmap = _fmap_of(root=root, dwi=str(renamed))
+        npt.assert_equal(Path(fmap).name, "sub-04_dir-AP_epi.nii.gz")
+
 
 def test_fmap_of_other_run_is_a_warned_last_resort(caplog):
     with TemporaryDirectory() as tmp:

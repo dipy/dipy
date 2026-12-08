@@ -7,8 +7,9 @@ import nibabel as nib
 import numpy as np
 import numpy.testing as npt
 import pytest
+from scipy import ndimage
 
-from dipy.align.sucor import apply_field
+from dipy.align.sucor import apply_field, field_compression
 from dipy.align.tests.test_imwarp import get_synthetic_warped_circle
 from dipy.align.tests.test_parzenhist import setup_random_transform
 from dipy.align.transforms import regtransforms
@@ -1019,6 +1020,13 @@ def _sucor_pair(tmp_path, *, nvol=2, sidecars=None):
 
 def test_sucor_flow_dmri(tmp_path):
     (fplus, fminus), field, affine = _sucor_pair(tmp_path)
+    for path in (fplus, fminus):
+        # int16 on disk, as scanners write it, with a repetition time
+        img = nib.Nifti1Image(
+            np.rint(nib.load(path).get_fdata()).astype(np.int16), affine
+        )
+        img.header.set_zooms((2.0, 2.0, 2.0, 2.4))
+        nib.save(img, path)
     flow = SuCorFlow()
     flow._force_overwrite = True
     flow.run(str(fplus), str(fminus), pe_axis=0, out_dir=tmp_path)
@@ -1032,9 +1040,34 @@ def test_sucor_flow_dmri(tmp_path):
     npt.assert_equal(f.shape, field.shape)
     npt.assert_equal(jac.shape, field.shape)
     npt.assert_array_equal(aff, affine)
+    # integer input is resampled as float, not rounded back to integers
+    npt.assert_(np.any(c_plus != np.rint(c_plus)))
+    # the corrected series keeps the repetition time of its input
+    npt.assert_equal(nib.load(out["out_plus"]).header.get_zooms()[3], 2.4)
     npt.assert_(not Path(out["out_bold"]).exists())
     m = field > 0.2 * field.max()
     npt.assert_(np.corrcoef(f[m], field[m])[0, 1] > 0.9)
+
+    # voxels are paired by index, so a pair on shifted grids is refused
+    shifted = tmp_path / "shifted.nii.gz"
+    moved = affine.copy()
+    moved[0, 3] += 12.0
+    save_nifti(shifted, load_nifti_data(fminus), moved)
+    # affines are read in mm: a header in metres is refused
+    in_metres = tmp_path / "metres.nii.gz"
+    img = nib.Nifti1Image(load_nifti_data(fminus), affine)
+    img.header.set_xyzt_units("meter")
+    nib.save(img, in_metres)
+    for pair in ((fplus, shifted), (fplus, fminus, shifted), (fplus, in_metres)):
+        npt.assert_raises(
+            ValueError,
+            flow.run,
+            str(pair[0]),
+            str(pair[1]),
+            bold_file=str(pair[2]) if len(pair) > 2 else None,
+            pe_axis=0,
+            out_dir=tmp_path,
+        )
 
 
 def test_sucor_flow_series_with_a_single_reverse_b0(tmp_path):
@@ -1060,6 +1093,10 @@ def test_sucor_flow_takes_the_first_b0(tmp_path):
     npt.assert_equal(handle_b0_idx(0, fbval), 1)
     npt.assert_equal(handle_b0_idx(2, fbval), 2)
     npt.assert_equal(handle_b0_idx(0, None), 0)
+    # a one-volume series: its b-values file reads back as a scalar
+    np.savetxt(fbval, [0.0], fmt="%g")
+    npt.assert_equal(handle_b0_idx(0, fbval), 0)
+    np.savetxt(fbval, np.array([1000.0, 0.0, 0.0])[None], fmt="%g")
     fields = {}
     for name, kwargs in (
         ("from_bvals", {"bvalues_files_plus": fbval, "bvalues_files_minus": fbval}),
@@ -1085,6 +1122,7 @@ def test_sucor_flow_takes_the_first_b0(tmp_path):
 _EDDY_FLOW = """
 import sys
 from pathlib import Path
+import nibabel as nib
 import numpy as np
 from dipy.workflows.tests.test_align import _sucor_pair
 from dipy.io.image import load_nifti, load_nifti_data
@@ -1092,6 +1130,10 @@ from dipy.workflows.align import SuCorFlow
 
 tmp = Path(sys.argv[1])
 (fplus, fminus), field, affine = _sucor_pair(tmp, nvol=6)
+for path, tr in ((fplus, 2.4), (fminus, 3.5)):
+    img = nib.load(path)
+    img.header.set_zooms((2.0, 2.0, 2.0, tr))
+    nib.save(nib.Nifti1Image(img.get_fdata(), affine, img.header), path)
 bvals = np.array([0.0, 1000.0, 1000.0, 0.0, 1000.0, 1000.0])
 bvecs = np.array(
     [[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 0], [0, 0, 1], [0.6, 0.8, 0]], float
@@ -1126,6 +1168,9 @@ ok = (
     and np.loadtxt(out["out_bvecs_plus"]).shape == (3, 6)
     and np.loadtxt(out["out_bvecs_minus"]).shape == (3, 6)
     and np.isfinite(series).all()
+    # each series keeps the repetition time of its own acquisition
+    and nib.load(out["out_eddy_plus"]).header.get_zooms()[3] == np.float32(2.4)
+    and nib.load(out["out_eddy_minus"]).header.get_zooms()[3] == np.float32(3.5)
 )
 f = load_nifti_data(out["out_field"])
 m = field > 0.2 * field.max()
@@ -1316,6 +1361,38 @@ def test_sucor_flow_fmri_rescales_by_readout(tmp_path):
     kept = load_nifti_data(flow.last_generated_outputs["out_bold"])
     npt.assert_allclose(kept, apply_field(bold, outs[True]), rtol=1e-5, atol=1e-3)
     npt.assert_(np.abs(kept - corrected).max() > 1.0)
+
+
+def test_sucor_flow_minus_bold_is_in_the_pose_of_the_minus_input(tmp_path):
+    (fplus, fminus), _, affine = _sucor_pair(tmp_path, nvol=1)
+    # head motion between the arms, across PE
+    moved = ndimage.shift(load_nifti_data(fminus), (0, -1.5, 2.0, 0), order=1)
+    save_nifti(fminus, moved.astype(np.float32), affine)
+    outs = {}
+    for name, bold in (("pair", {}), ("bold", {"bold_file": str(fminus)})):
+        flow = SuCorFlow()
+        flow._force_overwrite = True
+        flow.run(
+            str(fplus),
+            str(fminus),
+            pe_axis=0,
+            bold_pe_direction="minus",
+            bold_jacobian=True,
+            observability=True,
+            out_dir=tmp_path / name,
+            **bold,
+        )
+        outs[name] = flow.last_generated_outputs
+    npt.assert_array_equal(
+        load_nifti_data(outs["bold"]["out_bold"]),
+        load_nifti_data(outs["pair"]["out_minus"]),
+    )
+    # compression maps the field that was applied, in the PE- frame
+    npt.assert_allclose(
+        load_nifti_data(outs["bold"]["out_compression"]),
+        field_compression(load_nifti_data(outs["bold"]["out_field"]), pe_axis=0),
+        atol=1e-6,
+    )
 
 
 def test_sucor_flow_dmri_readout_options(tmp_path):

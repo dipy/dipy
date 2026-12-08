@@ -32,6 +32,7 @@ import multiprocessing as mp
 from multiprocessing import resource_tracker, shared_memory
 import os
 import sys
+import threading
 import time
 
 import numpy as np
@@ -350,7 +351,7 @@ def _accelerate_blas_setter():
     return fn
 
 
-def _worker_process_context(start_method=None):
+def _worker_process_context(*, start_method=None):
     """How the per-volume worker processes are started.
 
     Workers are forked where they can then be held to one BLAS thread: nothing
@@ -706,6 +707,10 @@ _VOL_CTX = {}
 # series, corrected (X, Y, Z, N); pred, sc0_d (N, ...), volume first so that a
 # worker reads its volume from one block of memory.
 _POOL = {}
+# Forked workers inherit ``_POOL``, so one multi-process call fills it at a time.
+# ponytail: global lock serializes concurrent multi-process calls; each already
+# uses every core. Pass state to forked workers explicitly if that ever matters.
+_POOL_LOCK = threading.Lock()
 
 # The shared-memory blocks a spawned worker has attached to, kept open for as
 # long as the worker uses the arrays in ``_POOL``.
@@ -954,19 +959,19 @@ def _register_rigid(moving, static, affine, pe_axis, *, max_iter=20, tol=1e-3):
     return A
 
 
-def _correct_volume_susceptibility_only(v):
+def _correct_volume_susceptibility_only(v, *, sh=_POOL, ctx=_VOL_CTX):
     """Correct raw volume ``v`` for susceptibility only.
 
     The volume is not moved and gets no eddy field; the ``prealign`` of the
     series is applied. The result does not change between iterations, so it is
     computed once: it is the first ``corrected`` volume, and its downsampled copy
     is the image that the rigid registration moves in every iteration. Reads and
-    writes ``_POOL``.
+    writes ``sh``, by default ``_POOL``, with context ``ctx``, by default
+    ``_VOL_CTX``.
     """
-    sh = _POOL
-    susc, grad = _context_fields(_VOL_CTX)
+    susc, grad = _context_fields(ctx)
     raw_v = sh["series"][..., v].astype(np.float64)
-    s0 = _joint_resample(raw_v, susc, grad, _VOL_CTX["prealign"], _VOL_CTX["pe_axis"])
+    s0 = _joint_resample(raw_v, susc, grad, ctx["prealign"], ctx["pe_axis"])
     sh["corrected"][..., v] = s0  # cast to float32 on assignment
     if sh["sc0_d"] is not None:
         sh["sc0_d"][v] = _downsample(s0)
@@ -1022,13 +1027,13 @@ def _correct_volume(c, raw_v, pred_v, sc0_d):
     return corrected_v, R, float(np.abs(eddy_field).mean())
 
 
-def _correct_volume_in_worker(v):
+def _correct_volume_in_worker(v, *, sh=_POOL, ctx=_VOL_CTX):
     """Correct volume ``v`` for ``eddy_correct_series`` (``_correct_volume``).
-    The arrays come from ``_POOL`` and the corrected volume is written there."""
-    sh = _POOL
+    The arrays come from ``sh``, by default ``_POOL``, and the corrected volume
+    is written there."""
     sc0_d = None if sh["sc0_d"] is None else sh["sc0_d"][v]
     corrected_v, R, mean_u = _correct_volume(
-        _VOL_CTX, sh["series"][..., v], sh["pred"][v], sc0_d
+        ctx, sh["series"][..., v], sh["pred"][v], sc0_d
     )
     sh["corrected"][..., v] = corrected_v  # cast to float32 on assignment
     return v, R, mean_u
@@ -1144,7 +1149,7 @@ def eddy_correct_series(
 
     n_workers = _S._resolve_num_threads(n_workers)
     n_workers = max(1, min(int(n_workers), N))
-    mpctx = _worker_process_context(start_method)
+    mpctx = _worker_process_context(start_method=start_method)
     use_fork = n_workers > 1 and mpctx.get_start_method() == "fork"
     ctx = {
         "pe_axis": pe_axis,
@@ -1169,6 +1174,8 @@ def eddy_correct_series(
     spec = None
     timing = info["timing"] = {"init": 0.0, "gp": [], "volumes": []}
     ex = None
+    if n_workers > 1:
+        _POOL_LOCK.acquire()
     try:
         if n_workers > 1:
             corrected = blocks.new("corrected", series.shape, np.float32)
@@ -1184,8 +1191,9 @@ def eddy_correct_series(
             pred = np.zeros((N, X, Y, Z), dtype=np.float64)
             if do_rigid:
                 sc0_d = np.empty((N,) + d_shape, dtype=np.float64)
-        _POOL.clear()
-        _POOL.update(series=series, corrected=corrected, pred=pred, sc0_d=sc0_d)
+        # the serial path keeps its arrays local, so concurrent calls stay apart
+        state = _POOL if n_workers > 1 else {}
+        state.update(series=series, corrected=corrected, pred=pred, sc0_d=sc0_d)
         t0 = time.time()
         if n_workers > 1:
             ex = ProcessPoolExecutor(
@@ -1211,9 +1219,8 @@ def eddy_correct_series(
                 )
             list(progress(first_pass, "Susceptibility"))
         else:
-            _set_context(ctx)
             for v in progress(range(N), "Susceptibility"):
-                _correct_volume_susceptibility_only(v)
+                _correct_volume_susceptibility_only(v, sh=state, ctx=ctx)
         if mask is None:
             b0 = corrected[..., np.asarray(bvals) < b0_thresh]
             ref = b0.mean(-1) if b0.size else corrected.mean(-1)
@@ -1247,7 +1254,7 @@ def eddy_correct_series(
                 volumes = progress(range(N), round_name)
                 res = _S._blas_single_thread(
                     lambda volumes=volumes: [
-                        _correct_volume_in_worker(v) for v in volumes
+                        _correct_volume_in_worker(v, sh=state, ctx=ctx) for v in volumes
                     ]
                 )()
             upd = 0.0
@@ -1270,10 +1277,11 @@ def eddy_correct_series(
     finally:
         if ex is not None:
             ex.shutdown()
-        _POOL.clear()
         _CACHE.clear()
-        _VOL_CTX.clear()
-        pred = sc0_d = None  # let go of the shared memory before freeing it
+        pred = sc0_d = state = None  # let go of the shared memory before freeing it
+        if n_workers > 1:
+            _POOL.clear()
+            _POOL_LOCK.release()
         blocks.release()
     info["hyper"] = hyper
     return corrected, bvecs_rot, info

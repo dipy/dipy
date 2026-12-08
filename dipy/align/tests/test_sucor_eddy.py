@@ -507,9 +507,14 @@ print("OK" if same and shapes and np.array_equal(b1[:, :2], bvecs[:, :2]) else "
 def test_worker_processes_after_a_serial_run():
     out = _run_script(
         """
+from concurrent.futures import ThreadPoolExecutor
 s1 = run(1)
 s3 = run(3)
-print("OK" if np.array_equal(s1[0], s3[0]) and np.array_equal(s1[1], s3[1]) else "NO")
+# concurrent serial calls, as for subjects in a thread pool, keep apart
+with ThreadPoolExecutor(2) as tp:
+    t1 = list(tp.map(lambda _: run(1), range(2)))
+same = all(np.array_equal(s1[0], s[0]) and np.array_equal(s1[1], s[1]) for s in [s3, *t1])
+print("OK" if same else "NO")
 """
     )
     assert_equal(out, "OK")

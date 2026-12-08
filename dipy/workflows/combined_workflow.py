@@ -1244,7 +1244,7 @@ def _write_stage_qc(
         else:
             try:
                 resolved = resolve_stage_parameters(
-                    stage_map[name], resolved_outputs, io_config
+                    _stage_inputs(stage=stage_map[name]), resolved_outputs, io_config
                 )
             except ValueError:
                 resolved = stage_map[name]
@@ -1360,7 +1360,10 @@ def execute_pipeline_stage(
 
     workflow_params = _stage_run_params(
         resolved_config=resolve_stage_parameters(
-            stage_config, resolved_outputs, io_config, known_stages=known_stages
+            _stage_inputs(stage=stage_config),
+            resolved_outputs,
+            io_config,
+            known_stages=known_stages,
         )
     )
 
@@ -2055,7 +2058,10 @@ def _stage_params_fingerprint(
     try:
         params = _stage_run_params(
             resolved_config=resolve_stage_parameters(
-                stage_config, resolved_outputs, io_config, known_stages=known_stages
+                _stage_inputs(stage=stage_config),
+                resolved_outputs,
+                io_config,
+                known_stages=known_stages,
             )
         )
     except Exception:

@@ -20,7 +20,8 @@ Name                   Stages
                        extraction, brain mask: the preprocessing of ``full``
 ``dti_only``           Denoising, brain mask, DTI fit and tensor metrics
 ``tractography``       Denoising, brain mask, DTI and CSD fits, tracking
-``full``               Full preprocessing with motion correction, T1
+``full``               Full preprocessing with motion and susceptibility
+                       distortion correction, T1
                        registration to the b0, DTI and FORCE fits, tracking,
                        SLR to an atlas, RecoBundles, bundle labelling, BUAN
                        profiles

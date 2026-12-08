@@ -95,10 +95,24 @@ The outputs are:
   With head motion between the two acquisitions, the corrected PE- series
   stays in the frame of its own run (it is interpolated only once), and is
   saved with that run's affine.
-- ``sucor_field.nii.gz``: the displacement field, in voxels along PE.
+- ``sucor_field.nii.gz``: the displacement field, in voxels along PE. With a
+  ``minus`` BOLD series, the PE- frame field that was applied, and the
+  Jacobian is ``1 - du/dx``.
 - ``sucor_jacobian.nii.gz``: the Jacobian ``1 + du/dx`` of the PE+
   correction; values at or below 0 mark folding. The Jacobian of the PE-
   correction is ``2 - J``.
+- With ``--observability``: ``sucor_compression.nii.gz``,
+  ``sucor_pileup_mask.nii.gz`` (compression at or above
+  ``--pileup_threshold``, default 0.85) and ``sucor_misfit.nii.gz``.
+- With ``--uncertainty_samples N`` (N >= 2), these and
+  ``sucor_field_sd.nii.gz``, the field standard deviation over N
+  noise-perturbed runs (seed ``--uncertainty_seed``).
+
+The two inputs, and the BOLD series, must share one voxel grid: their voxel
+positions may differ by at most 0.1 mm, and their affines must be in mm.
+Corrected series keep the header, such as the repetition time, of their input.
+The compression and pile-up maps describe the field that was applied; the
+misfit and field standard deviation are in the frame of the first input.
 
 ---------------
 Functional MRI
@@ -113,7 +127,8 @@ series (``plus`` if it matches the first input)::
         --bold_pe_direction plus --pe_axis 1 --out_dir sucor_output
 
 This writes ``sucor_bold.nii.gz``, together with the field applied to the
-BOLD series and its Jacobian.
+BOLD series and its Jacobian. The BOLD series is taken to be in the head pose
+of the input of its polarity.
 
 The BOLD series is resampled without the Jacobian factor: gradient-echo signal
 is not conserved under the distortion, so each output voxel is the mean of the
@@ -137,7 +152,7 @@ correct.
 Options
 -------
 
-The defaults reproduce the method as published. The main options are:
+The main options are:
 
 - ``--tau``: edge knee of the field regularization, in units of the
   field noise (default 1.5). Lower values give a sharper, noisier field.
@@ -147,7 +162,8 @@ The defaults reproduce the method as published. The main options are:
 - ``--skip_harmonize_gain``: skip the removal of the smooth intensity
   difference between the two acquisitions.
 - ``--interpolation cubic``: a sharper interpolation of the correction along PE.
-  Like the default, it conserves the signal sum along each PE line.
+  Like the default, it conserves the signal sum along each PE line, except
+  signal displaced past the field of view.
 - ``--device webgpu``: run the field refinement on a GPU through WebGPU. This
   needs the ``wgpu`` package (``pip install "dipy[webgpu]"``) and works with
   the GPUs of all vendors. ``--device auto`` uses the GPU where one is found.

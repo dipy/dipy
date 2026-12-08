@@ -758,6 +758,14 @@ def find_opposite_pe_fmap(*, root, dwi_path, dwi_metadata, entities):
     for candidate in candidates:
         _, metadata = read_sidecar(root=root, path=candidate)
         intended = _intended_for_paths(metadata=metadata)
+        # IntendedFor also names same-polarity fieldmaps: skip a known mismatch,
+        # judged by the sidecars, else by dir- labels both in OPPOSITE_PE
+        fmap_pe = metadata.get("PhaseEncodingDirection")
+        known = (dwi_pe, fmap_pe)
+        if not set(known) <= OPPOSITE_PE.keys():
+            known = (dwi_dir, parse_entities(filename=candidate).get("dir"))
+        if set(known) <= OPPOSITE_PE.keys() and known[1] != OPPOSITE_PE[known[0]]:
+            continue
         if any(
             entry in (dwi_relative, dwi_subject_relative)
             or entry.endswith(dwi_relative)
