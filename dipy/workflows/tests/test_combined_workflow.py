@@ -30,6 +30,7 @@ from dipy.workflows.combined_workflow import (
     _planned_stage_outputs,
     _resolve_atlas_paths,
     _save_timing_cache,
+    _stage_params_fingerprint,
     _validate_io_refs,
     _validate_mask_file,
     _write_bids_derivative_links,
@@ -311,6 +312,16 @@ def test_optional_stage_runs_whatever_its_fallback_refers_to():
         io_config={"dwi": "a"},
     )
     npt.assert_equal(skipped, {"from_t1": "no value for io.t1w"})
+    # running from_pair resolves only its inputs, not its unused fallback
+    npt.assert_(
+        _stage_params_fingerprint(
+            stage_config=stages[1],
+            resolved_outputs={},
+            io_config={"dwi": "a"},
+            known_stages=("from_t1", "from_pair"),
+        )
+        is not None
+    )
 
 
 def test_optional_stage_unless():

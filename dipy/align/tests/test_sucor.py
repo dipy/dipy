@@ -454,6 +454,14 @@ def test_apply_field_without_the_jacobian_factor():
     jac = sc.field_jacobian(field, pe_axis=PE)
     assert_allclose(summed[inside], (mean * jac)[inside], rtol=1e-10)
 
+    # read-only inputs (memmaps) reach the kernels uncopied when PE is last
+    ro = [np.moveaxis(a, PE, -1).copy() for a in (flat, field)]
+    for a in ro:
+        a.flags.writeable = False
+    assert_allclose(
+        sc.apply_field(*ro, pe_axis=2), np.moveaxis(summed, PE, -1), rtol=1e-10
+    )
+
 
 def test_input_validation():
     plus, minus, _, _ = _make_pair()

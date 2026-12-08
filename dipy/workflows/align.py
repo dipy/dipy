@@ -15,6 +15,7 @@ from dipy.align.streamwarp import bundlewarp
 from dipy.align.sucor import (
     apply_field,
     estimate_uncertainty,
+    field_compression,
     field_jacobian,
     rescale_field,
     sucor,
@@ -1343,6 +1344,33 @@ def _phase_encoding_axis(*, pe_axis, pe_direction, nifti_paths):
     )
 
 
+def _check_same_grid(img, other, *, tol_mm=0.1):
+    """Raise unless two images sample the same voxel grid.
+
+    SuCor pairs voxels by index, so the grid corners must agree within
+    ``tol_mm``, which absorbs header rounding but not a real shift. Affines
+    are taken in mm, so other declared spatial units are refused."""
+    for im in (img, other):
+        unit = im.header.get_xyzt_units()[0]
+        if unit not in ("mm", "unknown"):
+            raise ValueError(f"{im.get_filename()} declares {unit}; give mm.")
+    shape = img.shape[:3]
+    if other.shape[:3] != shape:
+        raise ValueError(
+            f"{other.get_filename()} has grid {other.shape[:3]}, "
+            f"{img.get_filename()} has {shape}."
+        )
+    corners = np.array(np.meshgrid(*[(0, n - 1) for n in shape])).reshape(3, -1).T
+    # apply_affine is linear in the matrix
+    diff = img.affine - other.affine
+    gap = np.linalg.norm(nib.affines.apply_affine(diff, corners), axis=1).max()
+    if gap > tol_mm:
+        raise ValueError(
+            f"{other.get_filename()} and {img.get_filename()} differ in position "
+            f"by up to {gap:.2f} mm; resample them to one grid first."
+        )
+
+
 def _readout_scale(*, t_estimate, t_apply):
     """Factor between a SuCor field and the same field for data with another
     EPI total readout time.
@@ -1437,14 +1465,16 @@ class SuCorFlow(Workflow):
             Path to the PE+ (blip-up) series or fieldmap. This path may
             contain wildcards to process multiple inputs at once.
         input_files_minus : string or Path
-            Path to the PE- (blip-down) series or fieldmap, one per PE+ input.
+            Path to the PE- (blip-down) series or fieldmap, one per PE+ input,
+            on the PE+ grid within 0.1 mm, with affines in mm.
         bold_file : string or Path, optional
             fMRI only: path to the BOLD series to correct, on the fieldmap
             grid. If given, only the BOLD series is corrected. It is a single
             file, used with every input pair.
         bold_pe_direction : string, optional
             fMRI only: PE polarity of the BOLD series, 'plus' (as
-            ``input_files_plus``) or 'minus'.
+            ``input_files_plus``) or 'minus'. The series is taken to lie in
+            the head pose of the input of that polarity.
         bold_jacobian : bool, optional
             fMRI only: keep the Jacobian factor when the BOLD series is
             resampled, which conserves the signal sum along PE. This suits a
@@ -1453,8 +1483,9 @@ class SuCorFlow(Workflow):
         pe_axis : int, optional
             Phase-encoding axis of the voxel array (0, 1 or 2). If neither
             ``pe_axis`` nor ``pe_direction`` is given, the axis is read from
-            the BIDS JSON sidecars of the pair (``PhaseEncodingDirection``)
-            and, without them, from the NIfTI headers (the phase dimension of
+            the BIDS JSON sidecars of the pair (``PhaseEncodingDirection``,
+            ``PhaseEncodingAxis``) and, without them, from the NIfTI headers
+            (the phase dimension of
             ``dim_info``). It is an error if none of these gives it.
         pe_direction : string, optional
             Phase-encoding direction as BIDS writes it in
@@ -1535,17 +1566,18 @@ class SuCorFlow(Workflow):
         out_dir : string or Path, optional
             Output directory.
         out_plus : string, optional
-            Name of the corrected PE+ series.
+            Name of the corrected PE+ series. Corrected series keep the header
+            (e.g. TR) of their input.
         out_minus : string, optional
             Name of the corrected PE- series. It stays in the PE- run's frame.
         out_bold : string, optional
             Name of the corrected BOLD series (fMRI).
         out_field : string, optional
-            Name of the displacement field (voxels along PE), as applied to
-            the corrected data.
+            Name of the displacement field (voxels along PE) applied to the
+            PE+ data, or to the BOLD series.
         out_jacobian : string, optional
-            Name of the Jacobian map ``1 + du/dx_PE``; values <= 0 mark
-            folding.
+            Name of the Jacobian map ``1 + du/dx_PE`` (``1 - du/dx_PE`` for a
+            'minus' BOLD series); values <= 0 mark folding.
         out_eddy_plus : string, optional
             With ``eddy``: name of the corrected PE+ series.
         out_eddy_minus : string, optional
@@ -1557,16 +1589,18 @@ class SuCorFlow(Workflow):
             With ``eddy``: name of the rotated b-vectors of the PE- series.
         out_compression : string, optional
             With ``observability`` or ``uncertainty_samples >= 2``: name of the
-            one-sided maximum PE compression map.
+            one-sided maximum PE compression map of the applied field.
         out_pileup_mask : string, optional
             With ``observability`` or ``uncertainty_samples >= 2``: name of the
             binary pile-up mask where compression >= ``pileup_threshold``.
         out_misfit : string, optional
             With ``observability`` or ``uncertainty_samples >= 2``: name of the
-            smoothed relative residual between corrected opposite-PE b0 images.
+            smoothed relative residual between corrected opposite-PE b0 images,
+            in the frame of ``input_files_plus``.
         out_field_sd : string, optional
             With ``uncertainty_samples >= 2``: name of the per-voxel field
-            standard deviation map (voxels).
+            standard deviation map (voxels), in the frame of
+            ``input_files_plus``.
         """
         if bold_pe_direction not in ("plus", "minus"):
             raise ValueError(
@@ -1621,8 +1655,12 @@ class SuCorFlow(Workflow):
             )
             logger.info(f"Phase-encoding axis {pe_axis}, from {source}")
             logger.info(f"Loading {fplus} and {fminus}")
-            data_plus, affine_plus = load_nifti(fplus)
-            data_minus, affine_minus = load_nifti(fminus)
+            data_plus, affine_plus, img_plus = load_nifti(fplus, return_img=True)
+            data_minus, affine_minus, img_minus = load_nifti(fminus, return_img=True)
+            _check_same_grid(img_plus, img_minus)
+            if bold_file:
+                img_bold = nib.load(bold_file)  # header only until the field is fit
+                _check_same_grid(img_plus, img_bold)
             t_plus = _readout_time(nifti_path=fplus)
             t_minus = _readout_time(nifti_path=fminus)
             if t_plus and t_minus and abs(t_plus - t_minus) / t_plus > 0.01:
@@ -1663,6 +1701,7 @@ class SuCorFlow(Workflow):
                     affine_minus,
                     gradient_files,
                     (oplus, ominus, ofield, ojac, *eddy_out),
+                    hdrs=(img_plus.header, img_minus.header),
                     pe_axis=pe_axis,
                     eddy_iters=eddy_iters,
                     num_threads=num_threads,
@@ -1679,6 +1718,12 @@ class SuCorFlow(Workflow):
                 )
                 continue
 
+            # sucor returns its input dtype: integer data would be rounded and
+            # clipped, so resample it as float (as the BOLD series)
+            data_plus, data_minus = (
+                np.asarray(d, dtype=np.result_type(d, np.float32))
+                for d in (data_plus, data_minus)
+            )
             vox_plus = nib.affines.voxel_sizes(affine_plus)
             b0_ref_pair = (
                 handle_b0_idx(b0_ref, bvalues_files_plus),
@@ -1703,27 +1748,48 @@ class SuCorFlow(Workflow):
                 return_info=True,
                 verbose=True,
             )
+            saved_field = field
+            minus_bold = bold_file and bold_pe_direction == "minus"
             if bold_file:
+                # a BOLD series lies in the pose of the arm of its polarity
+                if minus_bold:
+                    saved_field = info.get("field_minus", field)
                 if scale != 1.0:
                     field = rescale_field(field, scale, pe_axis=pe_axis)
-                bold, affine_bold = load_nifti(bold_file)
+                    saved_field = rescale_field(saved_field, scale, pe_axis=pe_axis)
                 corrected = apply_field(
-                    bold,
-                    field,
+                    np.asarray(img_bold.dataobj, dtype=np.float32),
+                    saved_field,
                     pe_axis=pe_axis,
                     pe_direction=bold_pe_direction,
                     interpolation=interpolation,
                     num_threads=num_threads,
                     jacobian_modulation=bold_jacobian,
                 )
-                save_nifti(obold, corrected.astype(np.float32, copy=False), affine_bold)
+                save_nifti(
+                    obold,
+                    corrected,
+                    img_bold.affine,
+                    hdr=img_bold.header,
+                    dtype=np.float32,
+                )
                 logger.info(f"Corrected BOLD series saved as {obold}")
             else:
-                save_nifti(oplus, c_plus.astype(np.float32, copy=False), affine_plus)
-                save_nifti(ominus, c_minus.astype(np.float32, copy=False), affine_minus)
+                save_nifti(
+                    oplus, c_plus, affine_plus, hdr=img_plus.header, dtype=np.float32
+                )
+                save_nifti(
+                    ominus,
+                    c_minus,
+                    affine_minus,
+                    hdr=img_minus.header,
+                    dtype=np.float32,
+                )
                 logger.info(f"Corrected series saved as {oplus} and {ominus}")
-            jacobian = field_jacobian(field, pe_axis=pe_axis)
-            save_nifti(ofield, field.astype(np.float32), affine_plus)
+            jacobian = field_jacobian(saved_field, pe_axis=pe_axis)
+            if minus_bold:
+                jacobian = 2 - jacobian
+            save_nifti(ofield, saved_field.astype(np.float32), affine_plus)
             save_nifti(ojac, jacobian.astype(np.float32), affine_plus)
             logger.info(f"Field and Jacobian saved as {ofield} and {ojac}")
             self._save_uncertainty(
@@ -1745,6 +1811,7 @@ class SuCorFlow(Workflow):
                 interpolation=interpolation,
                 device=device,
                 num_threads=num_threads,
+                applied_field=saved_field,
                 **unc_kwargs,
             )
 
@@ -1774,6 +1841,7 @@ class SuCorFlow(Workflow):
         interpolation,
         device,
         num_threads,
+        applied_field=None,
     ):
         if not (observability or uncertainty_samples >= 2):
             return
@@ -1800,6 +1868,10 @@ class SuCorFlow(Workflow):
             device=device,
             num_threads=num_threads,
         )
+        if applied_field is not None:
+            # a minus BOLD series gets the PE- frame field: map what was applied
+            unc["compression"] = field_compression(applied_field, pe_axis=pe_axis)
+            unc["pileup_mask"] = unc["compression"] >= pileup_threshold
         save_nifti(ocomp, unc["compression"].astype(np.float32), affine)
         save_nifti(opileup, unc["pileup_mask"].astype(np.uint8), affine)
         save_nifti(omisfit, unc["misfit"].astype(np.float32), affine)
@@ -1826,6 +1898,7 @@ class SuCorFlow(Workflow):
         pileup_threshold=0.85,
         uncertainty_seed=0,
         unc_out=None,
+        hdrs,
     ):
         """Susceptibility, eddy-current and motion correction of two series.
 
@@ -1858,6 +1931,13 @@ class SuCorFlow(Workflow):
             CPU threads of SuCor and worker processes of the eddy correction.
         sucor_kwargs : dict
             Other arguments of :func:`dipy.align.sucor.sucor`.
+        observability, uncertainty_samples, pileup_threshold, uncertainty_seed
+            As in :meth:`run`.
+        unc_out : tuple of str or None
+            Output names of the observability and uncertainty maps.
+        hdrs : tuple of nifti header
+            Headers of the PE+ and PE- series, which keep their timing in the
+            corrected series; both are saved on the PE+ grid.
         """
         if data_plus.ndim != 4 or data_minus.ndim != 4:
             raise ValueError("eddy needs two 4-D diffusion series.")
@@ -1931,8 +2011,13 @@ class SuCorFlow(Workflow):
             num_processes=num_threads,
             verbose=True,
         )
-        save_nifti(oeddy_plus, eddy_plus, affine)
-        save_nifti(oeddy_minus, eddy_minus, affine)
+        save_nifti(oeddy_plus, eddy_plus, affine, hdr=hdrs[0], dtype=np.float32)
+        # the PE- timing with the PE+ qform and sform, which nibabel would
+        # otherwise drop when the two differ within the grid tolerance
+        hdr_minus = hdrs[1].copy()
+        hdr_minus.set_qform(*hdrs[0].get_qform(coded=True))
+        hdr_minus.set_sform(*hdrs[0].get_sform(coded=True))
+        save_nifti(oeddy_minus, eddy_minus, affine, hdr=hdr_minus, dtype=np.float32)
         np.savetxt(obvec_plus, rot_plus)
         np.savetxt(obvec_minus, rot_minus)
         logger.info(f"Corrected series saved as {oeddy_plus} and {oeddy_minus}")

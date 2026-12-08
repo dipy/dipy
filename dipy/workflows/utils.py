@@ -51,7 +51,7 @@ def handle_b0_idx(b0_idx, bvals_file, *, b0_threshold=50):
     if not bvals_file:
         return b0_idx
     bvals, _ = read_bvals_bvecs(str(bvals_file), None)
-    is_b0 = np.asarray(bvals) <= b0_threshold
+    is_b0 = np.atleast_1d(bvals) <= b0_threshold
     if -is_b0.size <= b0_idx < is_b0.size and is_b0[b0_idx]:
         return b0_idx
     if not is_b0.any():

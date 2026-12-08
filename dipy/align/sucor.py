@@ -6,7 +6,7 @@ blip-up/blip-down b0 pair in diffusion MRI, or a spin-echo fieldmap pair in
 functional MRI), and corrects every volume of the data with a mass-conserving
 pullback of that field.
 
-The pipeline (stage numbers as in the paper):
+The pipeline:
 
 0. Inter-arm rigid alignment: head motion between the two acquisitions,
    estimated together with a smooth field.
@@ -1332,7 +1332,7 @@ class _Adam:
     lrs : list of float
         Step size of each.
     beta1, beta2, eps : float, optional
-        As in the paper.
+        As in Adam (Kingma and Ba, 2015).
     """
 
     def __init__(self, params, lrs, *, beta1=0.9, beta2=0.999, eps=1e-8):
@@ -2181,8 +2181,8 @@ def apply_field(
         PE polarity of ``data`` relative to the field.
     interpolation : {'linear', 'cubic'}, optional
         Interpolation of the cumulative sum along PE: linear, or a monotone
-        cubic that is sharper. Both conserve the sum along each line and give
-        non-negative output.
+        cubic that is sharper. Both conserve the sum along each line, except
+        signal displaced past the field of view, and give non-negative output.
     num_threads : int, optional
         Threads for 4-D data. If None, the usable CPUs (at most 8). Negative
         values count back from the number of CPUs.
@@ -2653,7 +2653,8 @@ def sucor(
     interpolation : {'linear', 'cubic'}, optional
         Interpolation of the cumulative sum along PE in the correction:
         linear, or a monotone cubic that is sharper. Both conserve the sum
-        along each line and give non-negative output.
+        along each line, except signal displaced past the field of view, and
+        give non-negative output.
     device : {'cpu', 'webgpu', 'auto'}, optional
         Where the refinement (Stage 4) runs: on the CPU, or on a GPU through
         WebGPU, which needs the ``wgpu`` package. 'auto' takes the GPU where

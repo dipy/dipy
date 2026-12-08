@@ -30,7 +30,7 @@ cdef int _require(bint ok, str what) except -1:
     return 0
 
 
-def cdf_lines(real[:, ::1] img, real[:, ::1] cdf):
+def cdf_lines(const real[:, ::1] img, real[:, ::1] cdf):
     """Cumulative sums of the non-negative part of each line.
 
     Parameters
@@ -166,7 +166,7 @@ cdef inline double _line(const real* cdf_a, const real* cdf_b, const real* u,
     return ssd
 
 
-def ssd_grad(real[:, ::1] cdf_a, real[:, ::1] cdf_b, real[:, ::1] u,
+def ssd_grad(const real[:, ::1] cdf_a, const real[:, ::1] cdf_b, const real[:, ::1] u,
              real[:, ::1] g, double[::1] line_ssd, double den):
     """Squared differences of the two corrected images and their gradient.
 
@@ -206,9 +206,11 @@ def ssd_grad(real[:, ::1] cdf_a, real[:, ::1] cdf_b, real[:, ::1] u,
     free(buf)
 
 
-def ssd_grad_motion(real[:, ::1] cdf_a, real[:, ::1] u, real[:, :, ::1] vol,
-                    double[:, ::1] rot, double[::1] shift,
-                    double[::1] spacing, double[::1] step, double[::1] origin,
+def ssd_grad_motion(const real[:, ::1] cdf_a, const real[:, ::1] u,
+                    const real[:, :, ::1] vol,
+                    const double[:, ::1] rot, const double[::1] shift,
+                    const double[::1] spacing, const double[::1] step,
+                    const double[::1] origin,
                     int pe, Py_ssize_t first, Py_ssize_t n_cross,
                     real[:, ::1] g, double[::1] line_ssd,
                     double[:, ::1] line_motion, double den):
@@ -383,7 +385,7 @@ def ssd_grad_motion(real[:, ::1] cdf_a, real[:, ::1] u, real[:, :, ::1] vol,
     free(xs)
 
 
-def upsample_trilinear(real[:, :, ::1] f, real[:, :, ::1] out,
+def upsample_trilinear(const real[:, :, ::1] f, real[:, :, ::1] out,
                        Py_ssize_t first, Py_ssize_t factor):
     """Trilinear resampling of a block-averaged volume onto the fine grid.
 
@@ -484,8 +486,8 @@ cdef inline double _sample_extended(const double* v, Py_ssize_t X, Py_ssize_t Y,
     return acc
 
 
-def joint_resample(double[:, :, ::1] raw, double[:, :, ::1] field,
-                   double[:, :, ::1] field_grad, double[:, ::1] motion,
+def joint_resample(const double[:, :, ::1] raw, const double[:, :, ::1] field,
+                   const double[:, :, ::1] field_grad, const double[:, ::1] motion,
                    int pe_axis, double[:, :, ::1] out):
     """Correct a raw volume for motion and a PE displacement field in one
     trilinear interpolation.
@@ -560,7 +562,8 @@ def joint_resample(double[:, :, ::1] raw, double[:, :, ::1] field,
                     )
 
 
-def pullback_field(double[:, ::1] cdf, double[:, ::1] u, Py_ssize_t[::1] rows,
+def pullback_field(const double[:, ::1] cdf, const double[:, ::1] u,
+                   const Py_ssize_t[::1] rows,
                    double[:, ::1] out):
     """Sum-conserving resampling of PE lines through a displacement field.
 
@@ -622,8 +625,8 @@ def pullback_field(double[:, ::1] cdf, double[:, ::1] u, Py_ssize_t[::1] rows,
                 prev = c
 
 
-def gradient_normal_equations(double[:, ::1] warped, Py_ssize_t[::1] where,
-                              double[:, ::1] basis, double[::1] target,
+def gradient_normal_equations(const double[:, ::1] warped, const Py_ssize_t[::1] where,
+                              const double[:, ::1] basis, const double[::1] target,
                               double[:, ::1] normal, double[::1] rhs):
     """Normal equations of one Gauss-Newton step of the linear eddy fit.
 
@@ -683,13 +686,13 @@ def gradient_normal_equations(double[:, ::1] warped, Py_ssize_t[::1] where,
                 normal[a, b] = normal[b, a]
 
 
-def rigid_eddy_normal_equations(double[:, :, ::1] moving,
-                                double[:, :, :, ::1] gradient,
-                                double[:, :, ::1] static, Py_ssize_t step,
-                                double threshold, double[:, ::1] grid2world,
-                                double[:, ::1] world2grid,
-                                double[:, ::1] motion, double[::1] shear,
-                                double[::1] pe, double[::1] center,
+def rigid_eddy_normal_equations(const double[:, :, ::1] moving,
+                                const double[:, :, :, ::1] gradient,
+                                const double[:, :, ::1] static, Py_ssize_t step,
+                                double threshold, const double[:, ::1] grid2world,
+                                const double[:, ::1] world2grid,
+                                const double[:, ::1] motion, const double[::1] shear,
+                                const double[::1] pe, const double[::1] center,
                                 double[:, ::1] normal, double[::1] rhs):
     """Normal equations of one Gauss-Newton step of the rigid registration.
 
