@@ -123,6 +123,14 @@ def test_gibbs_stack_matches_slices(dtype):
     )
 
 
+def test_gibbs_unsigned_input():
+    data = (100 * np.stack([image_gibbs, image_gibbs.T], axis=2)).astype(np.uint16)
+    assert_array_equal(
+        gibbs_removal(data, inplace=False),
+        gibbs_removal(data.astype(np.float32), inplace=False).astype(np.uint16),
+    )
+
+
 def test_gibbs_3d():
     image3d = np.zeros((6 * Nre, 6 * Nre, 2))
     image3d[:, :, 0] = image_gibbs

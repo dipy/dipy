@@ -68,6 +68,10 @@ DIPY 1.13.0 changes
   now sets a number of threads instead of child processes. Results are unchanged.
   It no longer sets the global ``multiprocessing`` start method to ``'spawn'``.
 
+- ``gibbs_removal`` corrects unsigned integer data (e.g. ``uint16``) in floating
+  point. Previous releases computed its differences in unsigned arithmetic, which
+  wrapped around and returned corrupted values.
+
 **Workflows**
 
 - ``dipy_denoise_mppca``, ``dipy_denoise_lpca`` and ``dipy_denoise`` take

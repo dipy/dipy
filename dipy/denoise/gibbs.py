@@ -104,6 +104,9 @@ def _gibbs_removal_1d(x, *, axis=0, n_points=3):
     ssamp = np.linspace(0.02, 0.9, num=45, dtype=dtype_float)
 
     xs = x.copy() if axis else np.swapaxes(x, -1, -2).copy()
+    if xs.dtype.kind == "u":
+        # differences of unsigned values wrap around
+        xs = xs.astype(dtype_float)
 
     # TV for shift zero (baseline)
     tvr, tvl = _image_tv(xs, axis=1, n_points=n_points)
