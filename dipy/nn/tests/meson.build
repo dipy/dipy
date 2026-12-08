@@ -9,6 +9,7 @@ python_sources = [
   'test_tf.py',
   'test_unet3d.py',
   'test_utils.py',
+  'test_vnet3d.py',
   'test_synthseg.py',
   ]
 

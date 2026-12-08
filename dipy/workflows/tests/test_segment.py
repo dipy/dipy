@@ -352,32 +352,20 @@ def test_brain_mask_flow(tmp_path_factory, rng=None):
     result_mask_data = load_nifti_data(Path(out_dir) / mask_name)
     npt.assert_equal(result_mask_data.shape, volume.shape[:3])
 
-    if has_torch:
-        out_dir = tmp_path_factory.mktemp("evacplus")
-        data = rng.uniform(low=0.0, high=1.0, size=(32, 32, 32))
-        temp_path = out_dir / "temp.nii.gz"
-        save_nifti(temp_path, data, np.eye(4))
+    out_dir = tmp_path_factory.mktemp("evacplus")
+    data = rng.uniform(low=0.0, high=1.0, size=(32, 32, 32))
+    temp_path = out_dir / "temp.nii.gz"
+    save_nifti(temp_path, data, np.eye(4))
 
-        # EVACPlus accuracy is tested in nn/tests/test_evac.py.
-        # Mock it here to avoid loading model weights in this workflow test.
-        class _FakeEVACPlus:
-            def __init__(self, **kwargs):
-                pass
+    # EVACPlus accuracy is tested in nn/tests/test_evac.py.
+    flow = BrainMaskFlow()
+    flow.run(temp_path, method="evac", device="cpu", out_dir=out_dir)
 
-            def predict(self, vol, affine, **kwargs):
-                return np.ones(vol.shape)
+    mask_name = flow.last_generated_outputs["out_mask"]
+    mask_data = load_nifti_data(out_dir / mask_name)
 
-        with pytest.MonkeyPatch.context() as mp:
-            mp.setattr("dipy.nn.evac.EVACPlus", _FakeEVACPlus)
-            flow = BrainMaskFlow()
-            flow.run(temp_path, method="evac", out_dir=out_dir)
-
-        mask_name = flow.last_generated_outputs["out_mask"]
-        mask_data = load_nifti_data(out_dir / mask_name)
-
-        npt.assert_equal(mask_data.shape, data.shape)
-        npt.assert_equal(mask_data.min() >= 0, True)
-        npt.assert_equal(mask_data.max() <= 1, True)
+    npt.assert_equal(mask_data.shape, data.shape)
+    npt.assert_equal(np.isin(mask_data, [0, 1]).all(), True)
 
     if has_torch:
         out_dir = tmp_path_factory.mktemp("synthseg")

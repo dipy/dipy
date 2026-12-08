@@ -231,6 +231,15 @@ DIPY 1.13.0 changes
   where it previously ran on the CPU unless ``--use_cuda`` was given.
   ``--use_cuda`` is deprecated in favor of ``--device cuda``.
 
+- ``dipy_evac_plus`` (``EVACPlusFlow``) and ``dipy_brain_mask --method evac``
+  (``BrainMaskFlow``) no longer need PyTorch or TensorFlow. ``dipy_evac_plus``
+  gains the ``--device`` and ``--num_threads`` options, and
+  ``dipy_brain_mask`` now passes its ``--device`` and ``--num_threads``
+  options to EVAC+. With the default ``--device auto``, EVAC+ runs on CUDA
+  when PyTorch finds an NVIDIA GPU. It previously always ran on the CPU with
+  ``dipy_evac_plus``, and on the CPU unless ``--use_cuda`` was given with
+  ``dipy_brain_mask``.
+
 **Neural Networks**
 
 - ``dipy.nn.synb0`` no longer depends on a deep learning framework: ``Synb0``
@@ -258,6 +267,24 @@ DIPY 1.13.0 changes
 - ``DeepN4`` loads its default weights when it is created, which downloads
   them on first use. Calling ``fetch_default_weights`` afterwards is no longer
   needed.
+- ``dipy.nn.evac`` no longer depends on a deep learning framework:
+  ``EVACPlus`` runs on the CPU with a compiled kernel and reads the PyTorch
+  weights without PyTorch, which is only used to run it on a GPU
+  (``device="cuda"``). The module moves from ``dipy.nn.torch.evac`` to
+  ``dipy.nn.evac`` and the PyTorch network to ``dipy.nn.torch.vnet3d``; the
+  old location is deprecated and will be removed in DIPY 1.15. The
+  ``DIPY_NN_BACKEND`` environment variable no longer switches it to the
+  TensorFlow version, which stays available in ``dipy.nn.tf.evac``.
+- ``EVACPlus`` gains the ``device`` and ``num_threads`` parameters, with the
+  same meaning as for ``DeepN4``. ``use_cuda`` is deprecated in favor of
+  ``device="cuda"`` and will be removed in DIPY 1.15. ``EVACPlus.init_model``
+  is removed and the network is stored in ``EVACPlus.network`` instead of
+  ``EVACPlus.model``. ``prepare_img`` returns NumPy arrays instead of PyTorch
+  tensors.
+- ``EVACPlus.predict`` with several images now processes every
+  ``batch_size`` pass correctly. Previously, the result of the last pass
+  overwrote those of the earlier ones, or raised an error when ``batch_size``
+  was larger than 1.
 
 DIPY 1.12.0 changes
 -------------------

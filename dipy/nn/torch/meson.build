@@ -6,6 +6,7 @@ python_sources = [
   'synthseg.py',
   'unet3d.py',
   'utils.py',
+  'vnet3d.py',
   ]
 
 
