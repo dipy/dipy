@@ -23,6 +23,7 @@ from dipy.workflows.combined_workflow import (
     PipelineError,
     _classify_inputs,
     _fill_io_section,
+    _fill_phase_encoding,
     _load_stage_state,
     _load_timing_cache,
     _pipeline_fingerprint,
@@ -281,6 +282,35 @@ def test_optional_stage_fallback():
             pipeline_stages=stages, execution_order=order, io_config={"dwi": "a"}
         )
     npt.assert_equal(error.value.stage, "bias")
+
+
+def test_optional_stage_runs_whatever_its_fallback_refers_to():
+    stages = [
+        {
+            "name": "from_t1",
+            "cli": "x",
+            "t1": "${io.t1w}",
+            "optional": True,
+        },
+        {
+            "name": "from_pair",
+            "cli": "x",
+            "input_files": "${io.dwi}",
+            "optional": True,
+            "fallback": {
+                "out_plus": "${from_t1.out_corrected}",
+                "out_note": "${io.note}",
+            },
+        },
+    ]
+    # from_t1 is skipped and has no fallback, and io.note has no value: both
+    # are named only in the fallback of from_pair, which has all its inputs
+    skipped = optional_stages_to_skip(
+        pipeline_stages=stages,
+        execution_order=["from_t1", "from_pair"],
+        io_config={"dwi": "a"},
+    )
+    npt.assert_equal(skipped, {"from_t1": "no value for io.t1w"})
 
 
 def test_optional_stage_unless():
@@ -1047,6 +1077,35 @@ def test_full_pipeline_skips_t1_registration_without_t1():
             info["optional_skips"],
             {**no_opposite_pe, "synb0_correction": "no value for io.pe_dir"},
         )
+
+
+def test_phase_encoding_is_looked_up_as_the_sucor_flow_does(tmp_path):
+    affine = np.eye(4)
+    for name in ("AP_dwi", "PA_dwi", "T1"):
+        save_nifti(tmp_path / f"{name}.nii.gz", np.zeros((4, 4, 4), "f4"), affine)
+    dwi, opposite = str(tmp_path / "AP_dwi.nii.gz"), str(tmp_path / "PA_dwi.nii.gz")
+    t1 = str(tmp_path / "T1.nii.gz")
+
+    def filled(**io):
+        io_config = {"dwi": dwi, **io}
+        _fill_phase_encoding(io_config=io_config)
+        return io_config.get("pe_dir")
+
+    # nothing says it
+    npt.assert_equal(filled(dwi_opp_phase=opposite), None)
+    npt.assert_equal(filled(t1w=t1), None)
+    # the axis alone, as dcm2niix writes it when it cannot tell the polarity
+    (tmp_path / "AP_dwi.json").write_text('{"PhaseEncodingAxis": "i"}')
+    npt.assert_equal(filled(t1w=t1), "i")
+    npt.assert_equal(filled(dwi_opp_phase=opposite), "i")
+    # a value in the [io] section is kept, and nothing is read without a
+    # second image
+    npt.assert_equal(filled(t1w=t1, pe_dir="k-"), "k-")
+    npt.assert_equal(filled(), None)
+    # the sidecar of the other image of the pair is enough
+    (tmp_path / "AP_dwi.json").unlink()
+    (tmp_path / "PA_dwi.json").write_text('{"PhaseEncodingDirection": "j-"}')
+    npt.assert_equal(filled(dwi_opp_phase=opposite).rstrip("-"), "j")
 
 
 @pytest.mark.parametrize("pipeline_name", ["preprocessing", "full"])

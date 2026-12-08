@@ -36,7 +36,7 @@ from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import functools
 import math
-import os
+import threading
 import time
 
 import numpy as np
@@ -49,6 +49,7 @@ from scipy.ndimage import (
     zoom,
 )
 from scipy.optimize import isotonic_regression
+from scipy.stats import median_abs_deviation
 
 from dipy.align import sucor_webgpu
 from dipy.align.sucor_kernels import (
@@ -60,7 +61,7 @@ from dipy.align.sucor_kernels import (
 from dipy.utils.logging import logger
 from dipy.utils.multiproc import determine_num_processes, get_usable_cpu_affinity
 from dipy.utils.optpkg import optional_package
-from dipy.utils.parallel import _available_ram
+from dipy.utils.parallel import available_ram
 
 threadpoolctl, have_threadpoolctl, _ = optional_package("threadpoolctl")
 
@@ -170,21 +171,45 @@ def _resolve_device(device):
     return "cpu"
 
 
-_POOLS = {}
-_THREADS = [1]  # SuCor's thread count, set by ``_threads``
+# SuCor's thread count (``n``) and thread pool (``pool``) in the calling thread,
+# set by ``_threads``. They are local to that thread, so calls from different
+# threads do not share them, and a job on the pool sees one thread.
+_STATE = threading.local()
+
+
+class _SerialPool:
+    """Stands in for the thread pool when SuCor has one thread."""
+
+    map = staticmethod(map)
+
+
+_SERIAL = _SerialPool()
 
 
 def _num_threads():
-    return _THREADS[0]
+    """SuCor's thread count in the calling thread."""
+    return getattr(_STATE, "n", 1)
 
 
 def _pool():
-    """A thread pool with SuCor's thread count, kept for reuse."""
+    """SuCor's thread pool and its thread count.
+
+    The pool is made on first use inside ``_threads``, which shuts it down
+    when it ends.
+
+    Returns
+    -------
+    pool : object
+        Its ``map`` runs jobs on the threads.
+    n : int
+        Number of threads.
+    """
     n = _num_threads()
-    key = (os.getpid(), n)  # a forked worker makes its own
-    if key not in _POOLS:
-        _POOLS[key] = ThreadPoolExecutor(max_workers=n, thread_name_prefix="sucor")
-    return _POOLS[key], n
+    if n == 1:
+        return _SERIAL, 1
+    if getattr(_STATE, "pool", None) is None:
+        _STATE.pool = ThreadPoolExecutor(max_workers=n, thread_name_prefix="sucor")
+    return _STATE.pool, n
 
 
 def _on_slabs(job, n):
@@ -239,18 +264,24 @@ def _resolve_num_threads(num_threads):
 
 @contextlib.contextmanager
 def _threads(num_threads):
-    """Context: SuCor on ``num_threads`` threads (default: the usable CPUs).
+    """Context: SuCor on ``num_threads`` threads (None: the usable CPUs).
 
     The threads are SuCor's own pool (``_pool``), which works through slabs
     of a volume or blocks of lines with NumPy, SciPy and Cython calls that
-    release the GIL, and SciPy's FFT workers. The results do not depend on
-    the thread count."""
-    old = _THREADS[0]
-    _THREADS[0] = _resolve_num_threads(num_threads)
+    release the GIL. The results do not depend on the thread count. A nested
+    context with the same count shares the pool; the pool a context made is
+    shut down when the context ends, so no thread outlives it."""
+    old_n, old_pool = _num_threads(), getattr(_STATE, "pool", None)
+    _STATE.n = _resolve_num_threads(num_threads)
+    if _STATE.n != old_n:
+        _STATE.pool = None
     try:
         yield
     finally:
-        _THREADS[0] = old
+        pool = getattr(_STATE, "pool", None)
+        if pool is not None and pool is not old_pool:
+            pool.shutdown()
+        _STATE.n, _STATE.pool = old_n, old_pool
 
 
 def _threaded(fn):
@@ -275,10 +306,11 @@ def _pe_edges(n):
 
 
 def _cdf_batch(rho):
-    """CDF from density. rho: (N, n) -> cdf: (N, n + 1)."""
-    N, n = rho.shape
-    cdf = np.zeros((N, n + 1), dtype=np.float64)
-    np.cumsum(np.clip(rho, 0.0, None), axis=1, out=cdf[:, 1:])
+    """CDF of the non-negative part of each line, in float64 (``cdf_lines``).
+    rho: (N, n) -> cdf: (N, n + 1)."""
+    rho = np.ascontiguousarray(rho, dtype=np.float64)
+    cdf = np.empty((rho.shape[0], rho.shape[1] + 1), dtype=np.float64)
+    cdf_lines(rho, cdf)
     return cdf
 
 
@@ -593,11 +625,6 @@ def _column_ot_blocks(a_lines, b_lines, idx_v, ma_v, mb_v, mbar, line_conf, edge
 # whole array, so the result does not depend on the thread count.
 
 
-def _mad_std(x):
-    """Standard deviation from the median absolute deviation."""
-    return np.median(np.abs(x - np.median(x))) / 0.6745
-
-
 def _cross_pe_grad_std(u):
     """MAD-based noise estimate of the gradients across the axes of ``u``
     other than the last."""
@@ -605,13 +632,14 @@ def _cross_pe_grad_std(u):
     nz = gc[gc != 0]
     if len(nz) < 10:
         return 0.0
-    return float(_mad_std(nz))
+    return float(median_abs_deviation(nz, scale="normal"))
 
 
 def _mad_noise(vals):
     if len(vals) < 10:
         return None
-    return max(float(_mad_std(vals) / np.sqrt(2.0)), 1e-3)
+    sigma = median_abs_deviation(vals, scale="normal")
+    return max(float(sigma / np.sqrt(2.0)), 1e-3)
 
 
 def _estimate_field_noise(field0, valid_mask):
@@ -1089,27 +1117,28 @@ def _smooth(v, fwhm_mm, vox_mm):
     return _gaussian_mt(v, [sig / d for d in vox_mm])
 
 
-def _block_sub(v, ss):
+def _block_mean(v, ss):
+    """Block average of a volume by the integer factor ``ss``, in its dtype.
+
+    A remainder at the far faces is filled up with the edge values, so every
+    voxel is in a block and coarse voxel k is centered on the fine position
+    ``k * ss + (ss - 1) / 2``."""
     if ss <= 1:
         return v
     pads = [(0, (ss - s % ss) % ss) for s in v.shape]
     if any(p[1] for p in pads):
         v = np.pad(v, pads, mode="edge")
     a, b, c = v.shape
-    return (
-        v.reshape(a // ss, ss, b // ss, ss, c // ss, ss)
-        .mean(axis=(1, 3, 5))
-        .astype(np.float32)
-    )
+    return v.reshape(a // ss, ss, b // ss, ss, c // ss, ss).mean(axis=(1, 3, 5))
 
 
-def _upsample(f, target):
-    """Trilinear resampling of a float32 volume onto a grid of shape
-    ``target`` with the same corner voxels."""
+def _upsample(f, target, ss):
+    """Trilinear resampling of a float32 volume from the grid of
+    ``_block_mean(., ss)`` back onto the fine grid of shape ``target``."""
     f = np.ascontiguousarray(f, dtype=np.float32)
     out = np.empty(tuple(target), dtype=np.float32)
     _on_blocks(
-        lambda lo, hi: upsample_trilinear(f, out[lo:hi], lo, out.shape[0]),
+        lambda lo, hi: upsample_trilinear(f, out[lo:hi], lo, ss),
         out.shape[0],
         size=8,
     )
@@ -1148,11 +1177,19 @@ def _pm_denoise(u, axes, delta, *, n_it=4, dt=0.2):
 
 
 class _FluidSSD:
-    """SSD between the two corrected images of one level and its gradient in
-    the field, PE last.
+    """SSD between the two corrected images of one level, and its gradient.
 
     The PE+ image's CDF is computed once; so is the PE- image's unless that
-    image changes at every step (joint motion, ``b_pe=None``)."""
+    image changes at every step (joint motion).
+
+    Parameters
+    ----------
+    a_pe : ndarray, shape (..., n)
+        PE+ image of the level, PE last.
+    b_pe : ndarray, shape (..., n), optional
+        PE- image of the level. None when it moves at every step
+        (``value_grad_motion``).
+    """
 
     def __init__(self, a_pe, *, b_pe=None):
         self.shape = tuple(a_pe.shape)
@@ -1286,8 +1323,17 @@ def _rigid_param_grads(rot, center, pe_axis, g_rot, g_shift):
 
 
 class _Adam:
-    """Adam (Kingma and Ba, 2015) on a few small parameter arrays, each with
-    its own step size. The arrays are updated in place."""
+    """Adam (Kingma and Ba, 2015) on a few small parameter arrays.
+
+    Parameters
+    ----------
+    params : list of ndarray
+        The parameters. ``step`` updates them in place.
+    lrs : list of float
+        Step size of each.
+    beta1, beta2, eps : float, optional
+        As in the paper.
+    """
 
     def __init__(self, params, lrs, *, beta1=0.9, beta2=0.999, eps=1e-8):
         self.params, self.lrs = params, lrs
@@ -1327,25 +1373,52 @@ def _run_level(
 ):
     """Fluid-regularized gradient descent on the CDF-SSD of one level.
 
-    ``field_lv``: float32 field of the level, original orientation; ``lr_lv``,
-    ``rl_lv``: the level's images (float32). ``motion``: for a rigid motion
-    of the PE- image estimated with the field (see ``_fluid_refine``), a dict
-    with the rotation vector ``rot`` and the cross-PE translation ``trans``
-    (both updated in place), the ``center`` they rotate about, the PE- volume
-    ``vol`` they move and its voxel size ``spacing``, the voxel size ``step``
-    and first voxel center ``origin`` of the level's grid, and the optimizer
-    ``opt`` that steps the two parameters.
-
     The step direction is a heavy-ball average of the gradients,
-    ``m <- momentum * m + g``, carried across the denoise steps. The level
-    runs until the SSD has not improved by ``_STAGE4_TOL`` (relative) for
-    ``patience`` steps, and at most ``_STAGE4_MAX_SCALE`` times the schedule's
-    ``n_steps``: the number of steps is set by convergence.
+    ``m <- momentum * m + g``, carried across the denoise steps. The level runs
+    until the SSD has not improved by ``_STAGE4_TOL`` (relative) for ``patience``
+    steps, and at most ``_STAGE4_MAX_SCALE`` times the schedule's ``n_steps``:
+    the number of steps is set by convergence.
 
     On the CPU the field does not depend on the thread count. With
-    ``device="webgpu"`` every step of a level without motion runs on the GPU
-    and the result agrees with the CPU's to rounding, amplified by the
-    iteration. Returns (field, diagnostics)."""
+    ``device="webgpu"`` every step of a level without motion runs on the GPU and
+    the result agrees with the CPU's to rounding, amplified by the iteration.
+
+    Parameters
+    ----------
+    field_lv : ndarray, shape (X, Y, Z), float32
+        Field of the level, original orientation.
+    lr_lv, rl_lv : ndarray, shape (X, Y, Z), float32
+        PE+ and PE- images of the level.
+    pe_axis : int
+        Phase-encoding axis.
+    n_steps : int
+        The schedule's number of steps.
+    sigma_cross, sigma_pe : float
+        Sigma of the smoothing of a step across and along PE, in voxels.
+    max_step : float
+        Largest change of the field in a step, in voxels.
+    momentum : float
+        Heavy-ball momentum.
+    patience : int
+        Steps without improvement that end the level.
+    motion : dict, optional
+        For a rigid motion of the PE- image estimated with the field (see
+        ``_fluid_refine``): the rotation vector ``rot`` and the cross-PE
+        translation ``trans`` (both updated in place), the ``center`` they
+        rotate about, the PE- volume ``vol`` they move and its voxel size
+        ``spacing``, the voxel size ``step`` and first voxel center ``origin``
+        of the level's grid, and the optimizer ``opt`` that steps the two
+        parameters.
+    device : {'cpu', 'webgpu'}, optional
+        Where the level runs.
+
+    Returns
+    -------
+    field : ndarray, shape (X, Y, Z), float32
+        Field of the level after the descent.
+    info : dict
+        ``ssd0``, ``ssd``, ``nit``, ``max_steps``, ``early_stop`` and ``dt``.
+    """
     ndim = field_lv.ndim
     pe = pe_axis % ndim
     a_pe = np.ascontiguousarray(np.moveaxis(lr_lv, pe, -1), dtype=np.float32)
@@ -1445,19 +1518,39 @@ def _run_level(
     }
 
 
-def _project_pe_bound(u, pe_axis, *, bound=None):
-    """Least-squares projection of ``u`` onto
-    ``{|u[i + 1] - u[i]| <= bound along PE}``.
+def _project_pe_bound(u, pe_axis, *, bound=None, max_iter=500):
+    """Least-squares projection of a field onto a bound on its PE differences.
 
-    The forward-difference bound makes the voxel-center maps x +/- u monotone,
-    and so (their averages) the edge maps of ``field_jacobian``: J and 2 - J
-    are both >= 1 - bound. Each PE line is projected on its own, exactly: with
-    v = u + bound * i the lower bound says v is non-decreasing (isotonic
-    regression, pool-adjacent-violators), likewise the upper bound for
-    u - bound * i, and Dykstra's alternation gives the projection onto both.
-    It changes the field only around the violations and keeps every line's
-    mean. Lines without a violation, in practice nearly all, are returned
-    untouched. Returns (field, number of lines changed)."""
+    The set is ``{|u[i + 1] - u[i]| <= bound along PE}``. The forward-difference
+    bound makes the voxel-center maps x +/- u monotone, and so (their averages)
+    the edge maps of ``field_jacobian``: J and 2 - J are both >= 1 - bound. Each
+    PE line is projected on its own, exactly: with v = u + bound * i the lower
+    bound says v is non-decreasing (isotonic regression, pool-adjacent-violators),
+    likewise the upper bound for u - bound * i, and Dykstra's alternation gives
+    the projection onto both. It changes the field only around the violations
+    and keeps every line's mean. Lines without a violation, in practice nearly
+    all, are returned untouched. A line on which the alternation has not
+    converged after ``max_iter`` rounds is shrunk about its mean until the bound
+    holds, so the bound holds on every line.
+
+    Parameters
+    ----------
+    u : ndarray
+        Field, in voxels.
+    pe_axis : int
+        Phase-encoding axis of ``u``.
+    bound : float, optional
+        Largest difference of neighbors along PE. If None, ``1 - _FOLD_EPS``.
+    max_iter : int, optional
+        Most rounds of Dykstra's alternation on a line.
+
+    Returns
+    -------
+    field : ndarray
+        The projected field; ``u`` itself if no line was changed.
+    n_lines : int
+        Number of lines changed.
+    """
     c = (1.0 - _FOLD_EPS) if bound is None else float(bound)
     up = np.moveaxis(u, pe_axis, -1)
     n = up.shape[-1]
@@ -1465,7 +1558,7 @@ def _project_pe_bound(u, pe_axis, *, bound=None):
     bad = (np.abs(np.diff(up, axis=-1)) > c + tol).any(axis=-1)
     if not bad.any():
         return u, 0
-    out = np.moveaxis(u.copy(), pe_axis, -1)  # view on the copy
+    out = np.moveaxis(u.copy(), pe_axis, -1)
     ramp = c * np.arange(n, dtype=np.float64)
     lines = up[bad].astype(np.float64)
     for k in range(lines.shape[0]):
@@ -1479,7 +1572,7 @@ def _project_pe_bound(u, pe_axis, *, bound=None):
         else:  # both bounds active on this line: Dykstra
             p = np.zeros(n)
             q = np.zeros(n)
-            for _ in range(500):
+            for _ in range(max_iter):
                 a = isotonic_regression(y + p + ramp).x - ramp
                 p = y + p - a
                 y_new = ramp - isotonic_regression(ramp - (a + q)).x
@@ -1488,6 +1581,12 @@ def _project_pe_bound(u, pe_axis, *, bound=None):
                 y = y_new
                 if moved < 1e-7 and np.abs(np.diff(y)).max() <= c + 1e-9:
                     break
+        worst = np.abs(np.diff(y)).max()
+        if worst > c + 1e-9:
+            # the alternation ended before it converged: shrink the line about
+            # its mean until the bound holds
+            m = y.mean()
+            y = m + (y - m) * (c / worst)
         # float32 round-off of the field must not put a difference back over
         # the bound
         y32 = y.astype(out.dtype)
@@ -1566,7 +1665,10 @@ def _fluid_refine(
     shape = data_plus.shape
     pe = pe_axis % len(shape)
 
-    sf = 100.0 / (0.5 * (float(data_plus.mean()) + float(data_minus.mean())))
+    mean = 0.5 * (float(data_plus.mean()) + float(data_minus.mean()))
+    if not mean > 0:
+        raise ValueError("the two images have no positive signal")
+    sf = 100.0 / mean
     lr_sc = (data_plus * sf).astype(np.float32)
     rl_sc = (data_minus * sf).astype(np.float32)
 
@@ -1583,10 +1685,10 @@ def _fluid_refine(
         ss, fwhm, n_steps, sig_c, sig_pe, max_step = params
         sig_pe = max(sig_pe, pe_sigma_min)
         vox_ss = [v * ss for v in voxel_size]
-        lr_lv = _smooth(_block_sub(lr_sc, ss), fwhm, vox_ss)
-        rl_lv = _smooth(_block_sub(rl_sc, ss), fwhm, vox_ss)
+        lr_lv = _smooth(_block_mean(lr_sc, ss), fwhm, vox_ss)
+        rl_lv = _smooth(_block_mean(rl_sc, ss), fwhm, vox_ss)
 
-        field_lv = _smooth(_block_sub(field, ss), fwhm, vox_ss) / ss
+        field_lv = _smooth(_block_mean(field, ss), fwhm, vox_ss) / ss
 
         motion = None
         if joint:
@@ -1636,7 +1738,7 @@ def _fluid_refine(
                 f"iter={info['nit']}/{info['max_steps']}{es} dt={info['dt']:.1f}s"
             )
 
-        field = _upsample(field_lv, shape) * ss if ss > 1 else field_lv
+        field = _upsample(field_lv, shape, ss) * ss if ss > 1 else field_lv
 
     fold_lines = 0
     if project:  # after the last upsampling
@@ -1750,9 +1852,13 @@ def minus_to_plus(data_minus, affine, voxel_size):
     return out.reshape(img.shape)
 
 
-def _rigid_size(A):
-    """(translation in mm, rotation in degrees) of a world rigid transform."""
-    t = float(np.linalg.norm(A[:3, 3]))
+def _rigid_size(A, center):
+    """(translation in mm, rotation in degrees) of a world rigid transform.
+    The translation is the displacement of ``center``, the point the head
+    turns about: that of the origin would grow with the rotation and with
+    the distance of the head from the origin."""
+    c = np.asarray(center, dtype=np.float64)
+    t = float(np.linalg.norm(A[:3, :3] @ c + A[:3, 3] - c))
     cos_t = np.clip((np.trace(A[:3, :3]) - 1.0) / 2.0, -1.0, 1.0)
     return t, float(np.degrees(np.arccos(cos_t)))
 
@@ -1806,7 +1912,12 @@ def _estimate_arm_alignment(
     pe = pe_axis % data_plus.ndim
     a = np.clip(np.asarray(data_plus, np.float64), 0.0, None)
     b = np.clip(np.asarray(data_minus, np.float64), 0.0, None)
-    c_head = np.argwhere(_head_mask(a)).mean(0) * np.asarray(voxel_size, float)
+    head = _head_mask(a)
+    if head.any():
+        c_head = np.argwhere(head).mean(0)
+    else:  # no signal to find the head in: the middle of the grid
+        c_head = (np.array(a.shape) - 1) / 2.0
+    c_head = c_head * np.asarray(voxel_size, float)
     _, info = _fluid_refine(
         a,
         b,
@@ -1822,7 +1933,7 @@ def _estimate_arm_alignment(
         verbose=verbose,
     )
     A = np.asarray(info["joint_A"], np.float64)
-    tot_mm, tot_deg = _rigid_size(A)
+    tot_mm, tot_deg = _rigid_size(A, c_head)
     diag = {
         "total_trans_mm": tot_mm,
         "total_rot_deg": tot_deg,
@@ -1837,18 +1948,6 @@ def _estimate_arm_alignment(
 # ============================================================================
 # Stage 1: inter-arm gain
 # ============================================================================
-
-
-def _block_mean(vol, ds):
-    """Block-average by an integer factor (a remainder at the far faces is
-    cropped)."""
-    if ds <= 1:
-        return vol
-    sh = [(s // ds) * ds for s in vol.shape[:3]]
-    v = vol[: sh[0], : sh[1], : sh[2]]
-    return v.reshape(sh[0] // ds, ds, sh[1] // ds, ds, sh[2] // ds, ds).mean(
-        axis=(1, 3, 5)
-    )
 
 
 def _smooth_log_ratio(ca, cb, voxel_size, fwhm_mm):
@@ -1926,12 +2025,9 @@ def _estimate_arm_gain(
         np.asarray(ca, np.float64), np.asarray(cb, np.float64), vox_ds, fwhm_mm
     )
     if ds > 1:
-        g = zoom(
-            g,
-            [n / m for n, m in zip(data_plus.shape, g.shape)],
-            order=1,
-            mode="nearest",
-        )
+        # back onto the full grid, each coarse voxel at the center of its block
+        g = zoom(g, ds, order=1, mode="nearest", grid_mode=True)
+        g = g[tuple(slice(n) for n in data_plus.shape)]
     head = _head_mask(data_plus + data_minus)
     return g, {"rms_log_gain": float(np.sqrt(np.mean(g[head] ** 2)))}
 
@@ -1996,16 +2092,13 @@ def _apply_weights_to_volume(
 
 
 def _num_workers(n_voxels_3d, num_threads):
-    """Thread count for the 4-D pullback: at most ``num_threads`` (default: the
+    """Thread count for the 4-D pullback: at most ``num_threads`` (None: the
     usable CPUs, capped at 8) and few enough that the float64 working sets
     (about 32 bytes per voxel each) fit in available memory."""
     n = _resolve_num_threads(num_threads)
     if num_threads is None:
         n = min(8, n)
-    try:
-        avail = float(_available_ram())
-    except Exception:
-        return max(1, n)
+    avail = float(available_ram())
     per_worker = n_voxels_3d * 8 * 4
     return max(1, min(n, int(0.7 * avail // max(per_worker, 1))))
 
@@ -2091,7 +2184,7 @@ def apply_field(
         cubic that is sharper. Both conserve the sum along each line and give
         non-negative output.
     num_threads : int, optional
-        Threads for 4-D data. Default: the usable CPUs (at most 8). Negative
+        Threads for 4-D data. If None, the usable CPUs (at most 8). Negative
         values count back from the number of CPUs.
     jacobian_modulation : bool, optional
         Keep the Jacobian factor ``|1 + s du/dx|``, which conserves the signal
@@ -2230,6 +2323,33 @@ def field_compression(field, *, pe_axis=0):
     return np.moveaxis(comp, -1, pe).astype(np.float32)
 
 
+def _reference_volume(data, b0_ref, arm):
+    """The volume of ``data`` the field is estimated from.
+
+    Parameters
+    ----------
+    data : array-like, shape (X, Y, Z) or (X, Y, Z, T)
+        Data of one PE polarity. A 3-D input is the volume.
+    b0_ref : int or pair of int
+        Volume index; a pair gives that of the PE+ and of the PE- data.
+    arm : int
+        0 for the PE+ data, 1 for the PE- data.
+
+    Returns
+    -------
+    volume : ndarray, shape (X, Y, Z)
+    """
+    data = np.asarray(data)
+    if data.ndim != 4:
+        return data
+    index = int(b0_ref if np.ndim(b0_ref) == 0 else b0_ref[arm])
+    if not -data.shape[-1] <= index < data.shape[-1]:
+        raise ValueError(
+            f"b0_ref {index} is not a volume of data with {data.shape[-1]} volumes"
+        )
+    return data[..., index]
+
+
 def _noise_sigma_second_diff(img, mask):
     """Estimate additive Gaussian noise from slice-axis second differences via MAD."""
     if img.shape[2] < 3:
@@ -2238,7 +2358,7 @@ def _noise_sigma_second_diff(img, mask):
     v = d[mask[:, :, 1:-1]]
     if v.size < 16:
         return 0.0
-    return float(np.median(np.abs(v - np.median(v))) / (0.67448975 * np.sqrt(6.0)))
+    return float(median_abs_deviation(v, scale="normal") / np.sqrt(6.0))
 
 
 def estimate_uncertainty(
@@ -2291,8 +2411,9 @@ def estimate_uncertainty(
         PE- arm.
     pe_axis : int, optional
         Phase-encoding axis of the voxel array (0, 1 or 2).
-    b0_ref : int, optional
-        Volume index used when 4-D inputs are passed.
+    b0_ref : int or pair of int, optional
+        Volume index used when 4-D inputs are passed; a pair gives that of
+        the PE+ and of the PE- data.
     n_samples : int, optional
         Number of noise-perturbed solves (0 to skip sampling, or >= 2).
     noise_sigma : float, optional
@@ -2318,14 +2439,8 @@ def estimate_uncertainty(
     if not (0.0 < float(pileup_threshold) <= 1.0):
         raise ValueError("pileup_threshold must lie in (0, 1]")
 
-    a = np.asarray(
-        data_plus[..., b0_ref] if np.ndim(data_plus) == 4 else data_plus,
-        dtype=np.float64,
-    )
-    b = np.asarray(
-        data_minus[..., b0_ref] if np.ndim(data_minus) == 4 else data_minus,
-        dtype=np.float64,
-    )
+    a = np.asarray(_reference_volume(data_plus, b0_ref, 0), dtype=np.float64)
+    b = np.asarray(_reference_volume(data_minus, b0_ref, 1), dtype=np.float64)
     pe = pe_axis % 3
     vox = [float(v) for v in voxel_size]
 
@@ -2346,20 +2461,14 @@ def estimate_uncertainty(
     if field is None:
         c_p, c_m, field, run_info = sucor(a, b, vox, return_info=True, **sucor_kw)
         if run_info.get("minus_affine") is not None:
-            c_m = minus_to_plus(c_m, run_info, vox)
+            c_m = minus_to_plus(c_m, run_info["minus_affine"], vox)
     else:
         field = np.asarray(field, dtype=np.float64)
         if corr_plus is not None and corr_minus is not None:
-            c_p = np.asarray(
-                corr_plus[..., b0_ref] if np.ndim(corr_plus) == 4 else corr_plus,
-                dtype=np.float64,
-            )
-            c_m = np.asarray(
-                corr_minus[..., b0_ref] if np.ndim(corr_minus) == 4 else corr_minus,
-                dtype=np.float64,
-            )
+            c_p = np.asarray(_reference_volume(corr_plus, b0_ref, 0), dtype=np.float64)
+            c_m = np.asarray(_reference_volume(corr_minus, b0_ref, 1), dtype=np.float64)
             if run_info.get("minus_affine") is not None:
-                c_m = minus_to_plus(c_m, run_info, vox)
+                c_m = minus_to_plus(c_m, run_info["minus_affine"], vox)
         else:
             b_al = b
             if run_info.get("minus_affine") is not None:
@@ -2518,9 +2627,10 @@ def sucor(
         Voxel sizes in mm.
     pe_axis : int, optional
         Phase-encoding axis of the voxel array.
-    b0_ref : int, optional
+    b0_ref : int or pair of int, optional
         Volume of 4-D inputs the field is estimated from. It should have the
-        same contrast in both series (a b0 in diffusion MRI).
+        same contrast in both series (a b0 in diffusion MRI). A pair gives
+        the volume of ``data_plus`` and that of ``data_minus``.
     tau : float, optional
         Edge knee of the Charbonnier regularization of the field, in units of
         the field noise across PE. Lower gives a sharper, noisier field.
@@ -2551,7 +2661,7 @@ def sucor(
         field does not depend on the thread count; on a GPU it agrees with
         the CPU's to rounding, amplified by the iteration.
     num_threads : int, optional
-        CPU threads. Default: all usable CPUs. Negative values count back
+        CPU threads. If None, all usable CPUs. Negative values count back
         from the number of CPUs.
     return_info : bool, optional
         Also return a dict of diagnostics.
@@ -2609,8 +2719,19 @@ def sucor(
         )
     # The two inputs may have different numbers of volumes, e.g. a diffusion
     # series and a single b0 image with the opposite phase encoding.
-    a_raw = (a_full[..., b0_ref] if a_full.ndim == 4 else a_full).astype(np.float64)
-    b_raw = (b_full[..., b0_ref] if b_full.ndim == 4 else b_full).astype(np.float64)
+    a_raw = _reference_volume(a_full, b0_ref, 0).astype(np.float64)
+    b_raw = _reference_volume(b_full, b0_ref, 1).astype(np.float64)
+    for name, vol in (("data_plus", a_raw), ("data_minus", b_raw)):
+        if not np.isfinite(vol).all():
+            raise ValueError(
+                f"the volume of {name} the field is estimated from "
+                "has values that are not finite"
+            )
+        if not vol.max() > 0:
+            raise ValueError(
+                f"the volume of {name} the field is estimated from "
+                "has no positive signal"
+            )
     pe = pe_axis % 3
     info = {}
 

@@ -22,16 +22,19 @@ foreach ext: cython_sources
   #   extra_args += ['--depfile', meson.current_source_dir() +'/'+ ext + '.pxd', ]
   # endif
   ext_c_args = cython_c_args
+  ext_deps = [omp]
   if ext == 'sucor_kernels'
     # a * b + c is not fused into one rounding, so the float32 results are
-    # the same on every CPU and compiler
+    # the same on every CPU and compiler. MSVC does not take the flag; its
+    # default, /fp:precise, does not fuse them either since Visual Studio 2022.
     ext_c_args += cc.get_supported_arguments('-ffp-contract=off')
+    ext_deps = []  # no OpenMP: the caller runs blocks of lines in threads
   endif
   py3.extension_module(ext,
     cython_gen.process(ext + '.pyx', extra_args: extra_args),
     c_args: ext_c_args,
     include_directories: [incdir_numpy, inc_local],
-    dependencies: [omp],
+    dependencies: ext_deps,
     install: true,
     subdir: 'dipy/align'
   )

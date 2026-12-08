@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 from warnings import warn
 
@@ -33,7 +34,7 @@ from dipy.tracking.streamline import set_number_of_points, transform_streamlines
 from dipy.utils.deprecator import deprecated_params, warning_for_keywords
 from dipy.utils.logging import logger
 from dipy.utils.optpkg import optional_package
-from dipy.workflows.utils import handle_vol_idx
+from dipy.workflows.utils import handle_b0_idx, handle_vol_idx
 from dipy.workflows.workflow import Workflow
 
 pd, have_pd, _ = optional_package("pandas")
@@ -1238,22 +1239,40 @@ class BundleWarpFlow(Workflow):
         np.save(Path(out_dir) / out_matched_pairs, mp)
 
 
-def _readout_time(nifti_path):
-    """TotalReadoutTime (s) from the BIDS JSON sidecar of ``nifti_path``, or
-    None if there is no sidecar or it has no numeric value."""
+def _sidecar_metadata(*, nifti_path):
+    """Metadata of the JSON sidecars that apply to ``nifti_path``.
+
+    The BIDS inheritance within the folder of the file, with the JSON file of
+    the same name read last: for names that are not BIDS, such as
+    ``AP_dwi.nii.gz`` next to ``PA_dwi.nii.gz``, the inheritance alone cannot
+    tell the two sidecars apart."""
     path = Path(nifti_path).resolve()
     _, metadata = read_sidecar(root=path.parent, path=path)
+    own = path.with_name(path.name.split(".nii")[0] + ".json")
+    if own.is_file():
+        try:
+            own_metadata = json.loads(own.read_text())
+        except (OSError, ValueError):
+            own_metadata = None
+        if isinstance(own_metadata, dict):
+            metadata.update(own_metadata)
+    return metadata
+
+
+def _readout_time(*, nifti_path):
+    """TotalReadoutTime (s) from the BIDS JSON sidecar of ``nifti_path``, or
+    None if there is no sidecar or it has no numeric value."""
+    metadata = _sidecar_metadata(nifti_path=nifti_path)
     try:
         return float(metadata["TotalReadoutTime"])
     except (KeyError, TypeError, ValueError):
         return None
 
 
-def _sidecar_pe_axis(nifti_path):
+def _sidecar_pe_axis(*, nifti_path):
     """Phase-encoding axis in the BIDS JSON sidecar of ``nifti_path``, or None
     if there is no sidecar or it does not give one."""
-    path = Path(nifti_path).resolve()
-    _, metadata = read_sidecar(root=path.parent, path=path)
+    metadata = _sidecar_metadata(nifti_path=nifti_path)
     # dcm2niix writes PhaseEncodingAxis when it cannot tell the polarity
     for key in ("PhaseEncodingDirection", "PhaseEncodingAxis"):
         if metadata.get(key):
@@ -1261,14 +1280,14 @@ def _sidecar_pe_axis(nifti_path):
     return None
 
 
-def _header_pe_axis(nifti_path):
+def _header_pe_axis(*, nifti_path):
     """Phase-encoding axis in the header of ``nifti_path`` (the phase
     dimension of the NIfTI ``dim_info`` field), or None if it is not set."""
     get_dim_info = getattr(nib.load(nifti_path).header, "get_dim_info", None)
     return None if get_dim_info is None else get_dim_info()[1]
 
 
-def _phase_encoding_axis(pe_axis, pe_direction, nifti_paths):
+def _phase_encoding_axis(*, pe_axis, pe_direction, nifti_paths):
     """Phase-encoding axis of the images ``nifti_paths``, and where it is from.
 
     In order: ``pe_direction``, ``pe_axis``, the JSON sidecars of the images,
@@ -1308,7 +1327,7 @@ def _phase_encoding_axis(pe_axis, pe_direction, nifti_paths):
         ("JSON sidecar", _sidecar_pe_axis),
         ("NIfTI header", _header_pe_axis),
     ):
-        found = [(p, read(p)) for p in nifti_paths]
+        found = [(p, read(nifti_path=p)) for p in nifti_paths]
         found = [(p, axis) for p, axis in found if axis is not None]
         if len({axis for _, axis in found}) > 1:
             raise ValueError(
@@ -1324,7 +1343,7 @@ def _phase_encoding_axis(pe_axis, pe_direction, nifti_paths):
     )
 
 
-def _readout_scale(t_estimate, t_apply):
+def _readout_scale(*, t_estimate, t_apply):
     """Factor between a SuCor field and the same field for data with another
     EPI total readout time.
 
@@ -1443,7 +1462,9 @@ class SuCorFlow(Workflow):
             trailing '-'. If given, it sets the phase-encoding axis in place
             of ``pe_axis``.
         b0_ref : int, optional
-            Volume of 4-D inputs used to estimate the field.
+            Volume of 4-D inputs used to estimate the field. With
+            ``bvalues_files_plus`` or ``bvalues_files_minus``, the first b0
+            of that series is used if this volume is not a b0.
         estimate_readout : float, optional
             Total readout time (s) of the pair the field is estimated from.
             By default read from the BIDS JSON sidecar of the first input
@@ -1451,10 +1472,11 @@ class SuCorFlow(Workflow):
         apply_readout : float, optional
             Total readout time (s) of the data the field is applied to: the
             BOLD series in fMRI, the two input series otherwise. By default
-            read from the BIDS JSON sidecar of the BOLD series, or of the
-            first input that has one. The field is multiplied by
-            ``apply_readout / estimate_readout``; with neither known it is
-            not rescaled, and with only one known an error is raised.
+            read from the BIDS JSON sidecar of the BOLD series; without a
+            BOLD series it is ``estimate_readout``, because the field then
+            corrects the pair it is estimated from. The field is multiplied
+            by ``apply_readout / estimate_readout``; with neither known it
+            is not rescaled, and with only one known an error is raised.
         tau : float, optional
             Edge knee of the field regularization, in units of the field
             noise across PE. Lower gives a sharper, noisier field.
@@ -1472,8 +1494,8 @@ class SuCorFlow(Workflow):
             acquisitions.
         eddy : bool, optional
             Diffusion MRI only: also correct eddy currents and the motion of
-            every volume, together with the susceptibility distortion, in one
-            resampling (see :func:`dipy.align.sucor_eddy.eddy_correct_pair`).
+            every volume, together with the susceptibility distortion (see
+            :func:`dipy.align.sucor_eddy.eddy_correct_pair`).
             Needs the two full series and the four gradient files. The
             susceptibility field is then estimated from the mean b0 of each
             series, ``out_plus`` and ``out_minus`` are those two corrected
@@ -1483,18 +1505,20 @@ class SuCorFlow(Workflow):
             With ``eddy``: number of rounds in which every volume is predicted
             from the others and corrected against its prediction.
         bvalues_files_plus : string or Path, optional
-            With ``eddy``: b-values file of ``input_files_plus``.
+            b-values file of ``input_files_plus``. ``eddy`` needs it; without
+            ``eddy`` it is used to check ``b0_ref``.
         bvectors_files_plus : string or Path, optional
             With ``eddy``: b-vectors file of ``input_files_plus``.
         bvalues_files_minus : string or Path, optional
-            With ``eddy``: b-values file of ``input_files_minus``.
+            b-values file of ``input_files_minus``. ``eddy`` needs it; without
+            ``eddy`` it is used to check ``b0_ref``.
         bvectors_files_minus : string or Path, optional
             With ``eddy``: b-vectors file of ``input_files_minus``.
         device : string, optional
             Where the field refinement runs: 'cpu', 'webgpu' (a GPU, with
             the wgpu package) or 'auto' (the GPU where one is found).
         num_threads : int, optional
-            Number of CPU threads. Default: all usable CPUs. With ``eddy`` it
+            Number of CPU threads. If None, all usable CPUs. With ``eddy`` it
             is also the number of worker processes, one volume each.
         observability : bool, optional
             If True, also write per-voxel physical observability maps
@@ -1591,13 +1615,16 @@ class SuCorFlow(Workflow):
             eddy_out = (oeddy_plus, oeddy_minus, obvec_plus, obvec_minus)
             unc_out = (ocomp, opileup, omisfit, ofield_sd)
             pe_axis, source = _phase_encoding_axis(
-                requested_pe_axis, pe_direction, (fplus, fminus)
+                pe_axis=requested_pe_axis,
+                pe_direction=pe_direction,
+                nifti_paths=(fplus, fminus),
             )
             logger.info(f"Phase-encoding axis {pe_axis}, from {source}")
             logger.info(f"Loading {fplus} and {fminus}")
             data_plus, affine_plus = load_nifti(fplus)
             data_minus, affine_minus = load_nifti(fminus)
-            t_plus, t_minus = _readout_time(fplus), _readout_time(fminus)
+            t_plus = _readout_time(nifti_path=fplus)
+            t_minus = _readout_time(nifti_path=fminus)
             if t_plus and t_minus and abs(t_plus - t_minus) / t_plus > 0.01:
                 logger.warning(
                     f"The sidecar readout times of the pair differ ({t_plus:.6f} s "
@@ -1610,11 +1637,10 @@ class SuCorFlow(Workflow):
                 t_est = pair_times[0]
             t_app = apply_readout
             if t_app is None:
-                if bold_file:
-                    t_app = _readout_time(bold_file)
-                elif pair_times:
-                    t_app = pair_times[0]
-            scale = _readout_scale(t_est, t_app)
+                # without a BOLD series the field corrects the pair it is
+                # estimated from, at that pair's readout time
+                t_app = _readout_time(nifti_path=bold_file) if bold_file else t_est
+            scale = _readout_scale(t_estimate=t_est, t_apply=t_app)
             if scale != 1.0:
                 logger.info(
                     f"Readout rescale: estimate {t_est:.6f} s, apply "
@@ -1634,6 +1660,7 @@ class SuCorFlow(Workflow):
                     data_plus,
                     data_minus,
                     affine_plus,
+                    affine_minus,
                     gradient_files,
                     (oplus, ominus, ofield, ojac, *eddy_out),
                     pe_axis=pe_axis,
@@ -1653,12 +1680,16 @@ class SuCorFlow(Workflow):
                 continue
 
             vox_plus = nib.affines.voxel_sizes(affine_plus)
+            b0_ref_pair = (
+                handle_b0_idx(b0_ref, bvalues_files_plus),
+                handle_b0_idx(b0_ref, bvalues_files_minus),
+            )
             c_plus, c_minus, field, info = sucor(
                 data_plus,
                 data_minus,
                 vox_plus,
                 pe_axis=pe_axis,
-                b0_ref=b0_ref,
+                b0_ref=b0_ref_pair,
                 tau=tau,
                 refine=not skip_refine,
                 align_arms=not skip_align_arms,
@@ -1705,7 +1736,7 @@ class SuCorFlow(Workflow):
                 None if bold_file else c_minus,
                 info,
                 pe_axis=pe_axis,
-                b0_ref=b0_ref,
+                b0_ref=b0_ref_pair,
                 tau=tau,
                 refine=not skip_refine,
                 align_arms=not skip_align_arms,
@@ -1782,6 +1813,7 @@ class SuCorFlow(Workflow):
         data_plus,
         data_minus,
         affine,
+        affine_minus,
         gradient_files,
         outputs,
         *,
@@ -1808,6 +1840,10 @@ class SuCorFlow(Workflow):
             The two diffusion series.
         affine : array, shape (4, 4)
             Voxel-to-world affine of the PE+ series.
+        affine_minus : array, shape (4, 4)
+            Voxel-to-world affine of the PE- series, for its corrected mean
+            b0, which stays in the frame of that series. The corrected PE-
+            series is on the PE+ grid.
         gradient_files : tuple of 4 paths
             b-values and b-vectors files of the PE+ series, then of the PE-
             series.
@@ -1851,7 +1887,7 @@ class SuCorFlow(Workflow):
             **sucor_kwargs,
         )
         save_nifti(oplus, c_plus.astype(np.float32, copy=False), affine)
-        save_nifti(ominus, c_minus.astype(np.float32, copy=False), affine)
+        save_nifti(ominus, c_minus.astype(np.float32, copy=False), affine_minus)
         save_nifti(ofield, field.astype(np.float32), affine)
         save_nifti(
             ojac, field_jacobian(field, pe_axis=pe_axis).astype(np.float32), affine
@@ -1888,8 +1924,8 @@ class SuCorFlow(Workflow):
             bvecs_minus.T,
             field,
             pe_axis,
-            voxel_size,
             affine=affine,
+            voxel_size=voxel_size,
             minus_affine=info.get("minus_affine"),
             n_iter=eddy_iters,
             num_processes=num_threads,

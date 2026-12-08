@@ -1,6 +1,10 @@
 """Module for utility functions."""
 
+import numpy as np
+
+from dipy.io.gradients import read_bvals_bvecs
 from dipy.utils.convert import expand_range
+from dipy.utils.logging import logger
 
 
 def handle_vol_idx(vol_idx):
@@ -24,3 +28,41 @@ def handle_vol_idx(vol_idx):
         elif isinstance(vol_idx, (list, tuple)):
             vol_idx = [int(idx) for idx in vol_idx]
     return vol_idx
+
+
+def handle_b0_idx(b0_idx, bvals_file, *, b0_threshold=50):
+    """Check that a volume is a b0, and take the first b0 if it is not.
+
+    Parameters
+    ----------
+    b0_idx : int
+        Index of the volume to use as the b0.
+    bvals_file : str, Path or None
+        b-values file of the series. If None, ``b0_idx`` is not checked.
+    b0_threshold : float, optional
+        A volume is a b0 when its b-value is at most this.
+
+    Returns
+    -------
+    b0_idx : int
+        ``b0_idx`` if that volume is a b0 or the series has none, else the
+        index of the first b0.
+    """
+    if not bvals_file:
+        return b0_idx
+    bvals, _ = read_bvals_bvecs(str(bvals_file), None)
+    is_b0 = np.asarray(bvals) <= b0_threshold
+    if -is_b0.size <= b0_idx < is_b0.size and is_b0[b0_idx]:
+        return b0_idx
+    if not is_b0.any():
+        logger.warning(
+            f"{bvals_file} has no b-value of {b0_threshold} or less: volume "
+            f"{b0_idx} is used as the b0."
+        )
+        return b0_idx
+    first = int(np.flatnonzero(is_b0)[0])
+    logger.warning(
+        f"Volume {b0_idx} is not a b0 according to {bvals_file}: volume {first}, "
+        "the first b0, is used."
+    )
+    return first

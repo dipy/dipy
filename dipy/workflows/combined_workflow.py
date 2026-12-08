@@ -57,7 +57,6 @@ from dipy.io.bids import (
     list_subjects,
     looks_like_dataset,
     phase_encoding_info,
-    read_sidecar,
     split_extension,
     validate_dataset,
     write_dataset_description,
@@ -570,6 +569,24 @@ def validate_pipeline_config(pipeline_stages):
     return len(errors) == 0, errors
 
 
+def _stage_inputs(*, stage):
+    """The entries of a stage that it reads when it runs.
+
+    Parameters
+    ----------
+    stage : dict
+        Stage configuration from a ``[[pipeline]]`` section.
+
+    Returns
+    -------
+    dict
+        ``stage`` without ``unless`` and ``fallback``: a ``fallback`` is read
+        only when the stage is skipped, so what it refers to does not decide
+        whether the stage can run.
+    """
+    return {k: v for k, v in stage.items() if k not in ("unless", "fallback")}
+
+
 def _unset_io_inputs(*, stage, io_config):
     """List the ``[io]`` entries a stage references but that hold no value.
 
@@ -583,10 +600,10 @@ def _unset_io_inputs(*, stage, io_config):
     Returns
     -------
     list of str
-        Sorted ``[io]`` keys, excluding the ``out_*`` ones.
+        Sorted ``[io]`` keys, excluding the ``out_*`` ones. The ``unless``
+        and ``fallback`` entries are not inputs of the stage.
     """
-    inputs = {key: value for key, value in stage.items() if key != "unless"}
-    refs = _stage_references(stage=inputs)
+    refs = _stage_references(stage=_stage_inputs(stage=stage))
     keys = {ref.split(".", 1)[1] for ref in refs if ref.startswith("io.")}
     return sorted(
         key
@@ -632,7 +649,7 @@ def _reads_without_fallback(*, stage, skipped_stage):
     fallback = skipped_stage.get("fallback") or {}
     return any(
         ref[len(prefix) :] not in fallback
-        for ref in _stage_references(stage=stage)
+        for ref in _stage_references(stage=_stage_inputs(stage=stage))
         if ref.startswith(prefix)
     )
 
@@ -2618,32 +2635,50 @@ def _fill_io_section(*, config, overrides, out_dir, out_report, reset_keys=()):
 
 
 def _fill_phase_encoding(*, io_config):
-    """Read the phase-encoding direction of the diffusion file from its sidecar.
+    """Find the phase encoding of the diffusion file when ``pe_dir`` has no value.
 
-    Only when an image with the opposite phase encoding or a T1 image is given
-    and ``pe_dir`` has no value: the distortion corrections need the direction,
-    and are skipped without it.
+    Only when an image with the opposite phase encoding or a T1 image is
+    given: the distortion corrections need the phase-encoding axis, and are
+    skipped without it. The axis is looked up as ``dipy_correct_sucor`` does:
+    in the JSON sidecar of the diffusion file, then, with an image of the
+    opposite phase encoding, in that image's sidecar and in the NIfTI headers
+    of the two.
 
     Parameters
     ----------
     io_config : dict
         Values of the ``[io]`` section, modified in place.
     """
-    has_reference = io_config.get("dwi_opp_phase") or io_config.get("t1w")
-    if not has_reference or io_config.get("pe_dir"):
+    from dipy.workflows.align import _phase_encoding_axis, _sidecar_metadata
+
+    opposite = io_config.get("dwi_opp_phase")
+    if not (opposite or io_config.get("t1w")) or io_config.get("pe_dir"):
         return
     dwi = Path(str(io_config.get("dwi", ""))).absolute()
-    _, metadata = read_sidecar(root=dwi.parent, path=dwi)
-    pe_dir = metadata.get("PhaseEncodingDirection")
+    metadata = _sidecar_metadata(nifti_path=dwi)
+    pe_dir = metadata.get("PhaseEncodingDirection") or metadata.get("PhaseEncodingAxis")
+    source = "the JSON sidecar of the DWI"
+    if not pe_dir and opposite:
+        try:
+            axis, source = _phase_encoding_axis(
+                pe_axis=None, pe_direction=None, nifti_paths=(dwi, opposite)
+            )
+            pe_dir = "ijk"[axis]
+        except (OSError, ValueError) as e:
+            logger.debug(f"Phase encoding not found: {e}")
     if pe_dir:
         io_config["pe_dir"] = pe_dir
-        logger.info(f"Phase-encoding direction '{pe_dir}' read from the DWI sidecar")
+        logger.info(f"Phase encoding '{pe_dir}', from {source}")
+        return
+    message = (
+        "The phase-encoding axis is unknown: it is not in the JSON sidecar of "
+        "the DWI and pe_dir is not set in the [io] section. The susceptibility "
+        "distortion correction is skipped."
+    )
+    if opposite:
+        logger.warning(message)
     else:
-        logger.warning(
-            "The phase-encoding direction is unknown: the DWI has no JSON "
-            "sidecar with PhaseEncodingDirection and pe_dir is not set in the "
-            "[io] section. The susceptibility distortion correction is skipped."
-        )
+        logger.info(message)
 
 
 def _write_pipeline_config(*, config, out_dir, timestamp, pipeline_name):
@@ -3843,12 +3878,12 @@ class AutoFlow(Workflow):
             out_dir=out_dir,
             out_report=out_report,
         )
-        _fill_phase_encoding(io_config=io_config)
 
         out_dir = io_config["out_dir"]
         log_file_path = os.path.join(out_dir, f"{timestamp}_dipy_auto.log")
         with file_handler(log_file_path, level=logger.getEffectiveLevel()):
             logger.info(f"Log file: {log_file_path}")
+            _fill_phase_encoding(io_config=io_config)
 
             generated_config = config_file is None
             if generated_config:
@@ -4155,7 +4190,8 @@ sequence of str or None
                     "subject": run.subject,
                     "session": run.session,
                     "entities": run.label,
-                    "pe_dir": metadata.get("PhaseEncodingDirection"),
+                    "pe_dir": metadata.get("PhaseEncodingDirection")
+                    or metadata.get("PhaseEncodingAxis"),
                     "total_readout_time": metadata.get("TotalReadoutTime"),
                     "effective_echo_spacing": metadata.get("EffectiveEchoSpacing"),
                     "echo_time": metadata.get("EchoTime"),

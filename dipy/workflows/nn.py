@@ -13,6 +13,7 @@ from dipy.nn.deepn4 import DeepN4
 from dipy.nn.evac import EVACPlus
 from dipy.utils.deprecator import deprecated_params
 from dipy.utils.logging import logger
+from dipy.workflows.utils import handle_b0_idx
 from dipy.workflows.workflow import Workflow
 
 
@@ -311,6 +312,7 @@ class Synb0SynFlow(Workflow):
         b0_to_t1_method="bbr",
         num_threads=None,
         pe_direction=None,
+        bvalues_files=None,
         out_dir="",
         out_corrected="corrected.nii.gz",
         out_field="field.nii.gz",
@@ -362,6 +364,9 @@ class Synb0SynFlow(Workflow):
             ``PhaseEncodingDirection``: 'i', 'j' or 'k', with or without a
             trailing '-'. If given, it sets the phase-encoding axis in place
             of ``pe_axis``.
+        bvalues_files : string or Path, optional
+            b-values file of the DWI. If given and volume ``b0_index`` is not
+            a b0, the first b0 is used.
         out_dir : string or Path, optional
             Directory to save the corrected image and field map.
         out_corrected : string, optional
@@ -375,6 +380,7 @@ class Synb0SynFlow(Workflow):
         """
         if pe_direction:
             pe_axis = phase_encoding_axis(direction=pe_direction)
+        b0_index = handle_b0_idx(b0_index, bvalues_files)
         io_it = self.get_io_iterator()
 
         for dwi_path, t1_path, ocorrected, ofield in io_it:

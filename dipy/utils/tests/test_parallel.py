@@ -2,7 +2,7 @@ import numpy as np
 import numpy.testing as npt
 
 import dipy.utils.parallel as para
-from dipy.utils.parallel import _available_ram, auto_ray_chunk_size
+from dipy.utils.parallel import auto_ray_chunk_size, available_ram
 
 
 def power_it(num, n=2):
@@ -65,7 +65,7 @@ def test_paramap_sequence_kwargs():
 
 
 def test_available_ram():
-    ram = _available_ram()
+    ram = available_ram()
     assert isinstance(ram, int)
     assert ram > 0
     # Sanity: at least 64 MB, at most 64 TiB

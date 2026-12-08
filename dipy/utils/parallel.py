@@ -18,7 +18,7 @@ _RAY_TASK_OVERHEAD_MS = 3.0  # empirical fixed cost per Ray task (ms)
 _RAY_T_VOXEL_MS = 0.015  # conservative compute time per voxel (ms)
 
 
-def _available_ram():
+def available_ram():
     """Estimate available RAM in bytes using stdlib only.
 
     * **Linux** — reads ``MemAvailable`` from ``/proc/meminfo`` (accurate).
@@ -62,7 +62,8 @@ def _available_ram():
             pages = os.sysconf("SC_PHYS_PAGES")
             page_size = os.sysconf("SC_PAGE_SIZE")
             return (pages * page_size) // 2
-    except Exception:
+    except (OSError, ValueError, AttributeError):
+        # no /proc/meminfo, no such sysconf name, or no such library call
         pass
     return 4 * 1024**3
 
@@ -102,7 +103,7 @@ def auto_ray_chunk_size(
           N_par = n_vox // (n_jobs * 8)   (only applied when n_vox is given)
 
     Final result: ``clamp(min(N_mem, N_par), lo=N_min)``.  Available RAM
-    is detected via :func:`_available_ram` (stdlib only, no extra
+    is detected via :func:`available_ram` (stdlib only, no extra
     dependencies).
 
     Parameters
@@ -133,7 +134,7 @@ def auto_ray_chunk_size(
 
     n_jobs = determine_num_processes(n_jobs if n_jobs != 0 else 1)
 
-    available = _available_ram()
+    available = available_ram()
 
     ray_budget = max(available * ram_fraction - shared_obj_nbytes, 0)
     bytes_per_voxel = n_gradients * 4 + output_bytes_per_voxel

@@ -21,6 +21,7 @@ from dipy.align.imwarp import SymmetricDiffeomorphicRegistration
 from dipy.align.metrics import CCMetric
 from dipy.align.reslice import reslice
 from dipy.data import get_fnames
+from dipy.io.bids import phase_encoding_axis
 from dipy.io.image import load_nifti, save_nifti
 from dipy.nn.deepn4 import DeepN4
 from dipy.nn.mindgrab import MindGrab
@@ -140,12 +141,16 @@ def _pe_direction(pe_axis, dwi_affine):
     ValueError
         If `pe_axis` is not a valid axis.
     """
+    error = "pe_axis must be 0, 1, 2 or 'i', 'j', 'k' (or 'i-', ...)."
     if isinstance(pe_axis, str):
-        pe_axis = {"i": 0, "j": 1, "k": 2, "x": 0, "y": 1, "z": 2}.get(
-            pe_axis.lower().removesuffix("-")
-        )
+        # 'x', 'y', 'z' are read as 'i', 'j', 'k'
+        bids = pe_axis.strip().lower().translate(str.maketrans("xyz", "ijk"))
+        try:
+            pe_axis = phase_encoding_axis(direction=bids)
+        except ValueError:
+            raise ValueError(error) from None
     if isinstance(pe_axis, bool) or pe_axis not in (0, 1, 2):
-        raise ValueError("pe_axis must be 0, 1, 2 or 'i', 'j', 'k' (or 'i-', ...).")
+        raise ValueError(error)
     direction = np.asarray(dwi_affine, dtype=np.float64)[:3, pe_axis]
     return int(pe_axis), direction / np.linalg.norm(direction)
 

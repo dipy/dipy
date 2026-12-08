@@ -6,9 +6,10 @@ the other volumes by a Gaussian process over the gradient directions and
 b-values. The prediction has the contrast of the volume it predicts, so a
 high-b volume is never registered to a b0. For each volume the code estimates
 a rigid motion and a displacement field along the phase-encoding (PE) axis for
-the eddy currents (linear in space by default, or quadratic), and corrects the
-volume for the susceptibility field, the motion and the eddy field in one
-resampling. Prediction and estimation are repeated a few times.
+the eddy currents (linear in space by default, or quadratic). The raw volume is
+corrected for the susceptibility field and the motion in one interpolation, and
+then for the eddy field by a second, sum-conserving resampling along PE.
+Prediction and estimation are repeated a few times.
 
 The rigid motion is found by least squares, together with a displacement along
 PE that is linear in position. Without that displacement the fit would take
@@ -34,7 +35,7 @@ import sys
 import time
 
 import numpy as np
-from scipy.linalg import polar
+from scipy.linalg import cho_solve, polar
 from scipy.ndimage import gaussian_filter, zoom
 from scipy.optimize import minimize
 from scipy.spatial.transform import Rotation
@@ -65,33 +66,79 @@ __all__ = [
 # ============================================================================
 
 
-def _angular_gram(bvecs):
-    """Angle between every pair of gradient directions, ignoring their sign (g and -g
-    count as the same direction).
+def _bvecs_3xn(bvecs, n):
+    """Gradient directions as a (3, N) float64 array.
 
-    Returns theta[i, j] = arccos(|<g_i, g_j>|) in radians. Volumes without a direction
-    (b0) have no meaningful angle; the caller relates them to other volumes by b-value
-    alone."""
+    Parameters
+    ----------
+    bvecs : array-like, shape (3, N) or (N, 3)
+        Gradient directions. A 3 by 3 array is read as (3, N), the layout of
+        ``.bvec`` files.
+    n : int
+        Number of volumes, N.
+
+    Returns
+    -------
+    bvecs : ndarray, shape (3, N)
+    """
     g = np.asarray(bvecs, dtype=np.float64)
-    if g.shape[0] == 3:
-        g = g.T  # -> (N, 3)
+    if g.shape == (3, n):
+        return g
+    if g.shape == (n, 3):
+        return g.T
+    raise ValueError(f"bvecs must have shape (3, {n}) or ({n}, 3), not {g.shape}")
+
+
+def _angular_gram(bvecs):
+    """Angle between every pair of gradient directions, ignoring their sign.
+
+    Parameters
+    ----------
+    bvecs : ndarray, shape (3, N)
+        Gradient directions; g and -g count as the same direction.
+
+    Returns
+    -------
+    theta : ndarray, shape (N, N)
+        ``arccos(|<g_i, g_j>|)`` in radians. Volumes without a direction (b0)
+        have no meaningful angle; the caller relates them to other volumes by
+        b-value alone.
+    is_directional : ndarray of bool, shape (N,)
+        Volumes that have a direction.
+    """
+    g = np.asarray(bvecs, dtype=np.float64).T  # (N, 3)
     norm = np.linalg.norm(g, axis=1, keepdims=True)
     unit = g / np.where(norm > 1e-8, norm, 1.0)
     dots = np.clip(np.abs(unit @ unit.T), 0.0, 1.0)
     theta = np.arccos(dots)
-    return theta, (norm[:, 0] > 1e-8)  # theta, is_directional
+    return theta, (norm[:, 0] > 1e-8)
 
 
 def _qspace_kernel(theta, bvals, is_dir, l_ang, l_b, mix):
-    """How strongly the signals of two volumes are related (the covariance, for unit
-    signal variance).
+    """Covariance of the signals of every two volumes, for unit signal variance.
 
         k(i,j) = [(1-mix) + mix * exp(-theta^2 / (2 l_ang^2))]
                  * exp(-(b_i-b_j)^2 / (2 l_b^2))
 
-    ``mix`` sets the weight of the angular term, which applies only when both volumes
-    have a direction; pairs that involve a b0 are related by b-value alone. `theta`
-    already ignores the sign of the directions."""
+    Parameters
+    ----------
+    theta : ndarray, shape (N, N)
+        Angles between the directions (``_angular_gram``).
+    bvals : array-like, shape (N,)
+        b-values.
+    is_dir : ndarray of bool, shape (N,)
+        Volumes that have a direction. The angular term applies only when
+        both volumes have one; pairs that involve a b0 are related by b-value
+        alone.
+    l_ang, l_b : float
+        Length scales of the angle (radians) and of the b-value.
+    mix : float
+        Weight of the angular term, in (0, 1).
+
+    Returns
+    -------
+    K : ndarray, shape (N, N)
+    """
     b = np.asarray(bvals, dtype=np.float64)
     db = (b[:, None] - b[None, :]) / max(l_b, 1e-6)
     bterm = np.exp(-0.5 * db * db)
@@ -103,11 +150,24 @@ def _qspace_kernel(theta, bvals, is_dir, l_ang, l_b, mix):
 
 
 def _fit_gp_hyperparams(S_sub, theta, bvals, is_dir):
-    """Fit (l_ang, l_b, mix, noise) by maximising the marginal likelihood.
+    """Fit the kernel parameters by maximising the marginal likelihood.
 
-    The kernel is the same for every voxel, so the likelihood of a sample of voxels
-    depends only on K and on the matrix G = S_sub @ S_sub.T / n_vox. The signal variance
-    has a closed form. Returns a dict of the fitted values."""
+    The kernel is the same for every voxel, so the likelihood of a sample of
+    voxels depends only on K and on the matrix G = S_sub @ S_sub.T / n_vox.
+    The signal variance has a closed form.
+
+    Parameters
+    ----------
+    S_sub : ndarray, shape (N, n_vox)
+        Centred signal of a sample of voxels.
+    theta, bvals, is_dir : ndarray
+        As in ``_qspace_kernel``.
+
+    Returns
+    -------
+    hyper : dict
+        ``l_ang``, ``l_b``, ``mix`` and ``noise``.
+    """
     N = S_sub.shape[0]
     nv = S_sub.shape[1]
     G = (S_sub @ S_sub.T) / nv  # (N, N) empirical covariance
@@ -123,8 +183,7 @@ def _fit_gp_hyperparams(S_sub, theta, bvals, is_dir):
             return 1e12
         # profile signal variance s2 = tr(K^{-1} G) / N ; NLL up to const:
         #   N/2 logdet K + nv*N/2 log(s2) + const
-        Kinv_G = np.linalg.solve(K, G)
-        s2 = np.trace(Kinv_G) / N
+        s2 = np.trace(cho_solve((L, True), G)) / N
         if not np.isfinite(s2) or s2 <= 0:
             return 1e12
         logdet = 2.0 * np.log(np.diag(L)).sum()
@@ -151,9 +210,23 @@ def _fit_gp_hyperparams(S_sub, theta, bvals, is_dir):
 
 
 def _masked_signal(signal, midx):
-    """The masked voxels of an (X, Y, Z, N) series in float64, as (N, n_vox). The memory
-    layout is that of ``np.asarray(signal, float64)[mask].T`` (the last digits of the
-    results below depend on it), but the 4-D float64 copy is never made."""
+    """The masked voxels of a series in float64.
+
+    The memory layout is that of ``np.asarray(signal, float64)[mask].T`` (the
+    last digits of the results depend on it), but the 4-D float64 copy is never
+    made.
+
+    Parameters
+    ----------
+    signal : ndarray, shape (X, Y, Z, N)
+        Series.
+    midx : ndarray of int
+        Flat indices of the masked voxels.
+
+    Returns
+    -------
+    S : ndarray, shape (N, n_vox)
+    """
     N = signal.shape[-1]
     return (
         np.ascontiguousarray(signal)
@@ -164,23 +237,45 @@ def _masked_signal(signal, midx):
 
 
 def _gp_leave_one_out(S, bvals, bvecs, *, max_fit_voxels=4000, rng_seed=0):
-    """Predict every DWI volume from all the other volumes (leave-one-out Gaussian
-    process).
+    """Predict every volume from all the other volumes with a Gaussian process.
 
-    ``S`` is the masked signal (N, n_vox); it is overwritten. The kernel parameters are
-    fitted on a random sample of at most ``max_fit_voxels`` voxels. Returns
-    ``(loo, hyper)``, with ``loo`` of shape (N, n_vox).
+    The covariance K is the same for every voxel, so it is factored once and
+    the predictions of all volumes come from one solve and one matrix product
+    (Rasmussen & Williams, eq. 5.12). With mu the mean of all N volumes and
+    Sc = S - mu:
 
-    The covariance K is the same for every voxel, so it is factored once and the
-    predictions of all volumes come from one solve and one matrix product (Rasmussen &
-    Williams, eq. 5.12):
+        alpha = Kinv @ Sc
+        loo = mu + Sc - alpha / diag(Kinv) - Sc * r / (N - 1)
+        r = (Kinv @ 1) / diag(Kinv)
 
-        alpha = Kinv @ (S - mu)
-        loo = mu + (S - mu) - alpha / diag(Kinv)
+    The last term takes the predicted volume out of the mean: the prediction
+    of volume v is that of a process whose mean is the mean of the other
+    volumes, so nothing of v is in its own prediction.
+
+    Parameters
+    ----------
+    S : ndarray, shape (N, n_vox)
+        Masked signal. It is overwritten.
+    bvals : array-like, shape (N,)
+        b-values.
+    bvecs : ndarray, shape (3, N)
+        Gradient directions.
+    max_fit_voxels : int, optional
+        The kernel parameters are fitted on a random sample of at most this
+        many voxels.
+    rng_seed : int, optional
+        Seed of that sample.
+
+    Returns
+    -------
+    loo : ndarray, shape (N, n_vox)
+        Prediction of every volume.
+    hyper : dict
+        Fitted kernel parameters (``_fit_gp_hyperparams``).
     """
     N = S.shape[0]
-    mu = S.mean(axis=0, keepdims=True)  # per-voxel mean over volumes
-    Sc = np.subtract(S, mu, out=S)  # centred
+    mu = S.mean(axis=0, keepdims=True)
+    Sc = np.subtract(S, mu, out=S)
     del S
 
     theta, is_dir = _angular_gram(bvecs)
@@ -195,9 +290,11 @@ def _gp_leave_one_out(S, bvals, bvecs, *, max_fit_voxels=4000, rng_seed=0):
     diag = np.diag(Kinv)[:, None]  # (N, 1)
     loo = Kinv @ Sc  # alpha, (N, n_vox)
     loo /= diag
-    np.subtract(Sc, loo, out=loo)  # LOO residual prediction (centred)
+    np.subtract(Sc, loo, out=loo)  # prediction about the mean of all volumes
+    Sc *= Kinv.sum(axis=1, keepdims=True) / (diag * max(N - 1, 1))
+    loo -= Sc  # about the mean of the other volumes
     del Sc
-    loo += mu  # add the per-voxel mean back
+    loo += mu
     return loo, hyper
 
 
@@ -206,24 +303,38 @@ def _gp_leave_one_out(S, bvals, bvecs, *, max_fit_voxels=4000, rng_seed=0):
 # ============================================================================
 
 
-def _decompose_affine(aff, pe_axis):
-    """Split a 4x4 voxel-space transform into a rigid part (rotation and translation,
-    used for the motion and to rotate the b-vectors) and one number for the eddy
-    currents (the stretch along PE).
+def _bvec_rotation(A_vox, affine):
+    """Rotation that takes the b-vector of a raw volume to that of the corrected one.
 
-    The 3x3 part is factored as R @ S, with R a rotation and S a symmetric stretch
-    (polar decomposition). The rigid part keeps R and the translation; the eddy number
-    is S[pe, pe] - 1."""
-    A = np.asarray(aff, dtype=np.float64)
-    R, S = polar(A[:3, :3])  # lin = R @ S
+    The head in the raw volume is rotated by the rotation R of ``A_vox``, and
+    a gradient g of the scanner is R.T g for the corrected volume, as in
+    :func:`dipy.core.gradients.reorient_bvecs`. R is the rotation (polar
+    factor) of the motion in millimetres along the voxel axes of ``affine``,
+    which is the frame of ``.bvec`` files. In those files the first component
+    is negated when the determinant of the affine is positive, and so is the
+    rotation here.
+
+    Parameters
+    ----------
+    A_vox : ndarray, shape (4, 4)
+        Voxel-space motion of the correction: ``corrected(x) = raw(A_vox x)``.
+    affine : ndarray, shape (4, 4)
+        Voxel-to-world affine of the series.
+
+    Returns
+    -------
+    rotation : ndarray, shape (3, 3)
+        R.T, in the frame of ``.bvec`` files.
+    """
+    lin = np.asarray(affine, dtype=np.float64)[:3, :3]
+    size = np.linalg.norm(lin, axis=0)
+    R, _ = polar(np.asarray(A_vox)[:3, :3] * size[:, None] / size[None, :])
     if np.linalg.det(R) < 0:  # guard against reflection
         R[:, 0] *= -1.0
-        S[0, :] *= -1.0
-    rigid = np.eye(4)
-    rigid[:3, :3] = R
-    rigid[:3, 3] = A[:3, 3]
-    eddy_lin = float(S[pe_axis, pe_axis] - 1.0)
-    return rigid, eddy_lin
+    if np.linalg.det(lin) > 0:
+        flip = np.array([-1.0, 1.0, 1.0])
+        R = R * flip[:, None] * flip[None, :]
+    return R.T
 
 
 def _accelerate_blas_setter():
@@ -239,50 +350,86 @@ def _accelerate_blas_setter():
     return fn
 
 
-def worker_process_context():
+def _worker_process_context(start_method=None):
     """How the per-volume worker processes are started.
 
-    Forked where that is safe (nothing is imported again, and arrays are shared without
-    copying), spawned otherwise. On macOS, some matrix products of Apple's Accelerate
-    library run through Grand Central Dispatch; once the parent has made one, the same
-    call crashes in a forked child. Forked workers are safe only if they can switch
-    Accelerate to one thread (``worker_blas_single_thread``), which needs macOS 15."""
+    Workers are forked where they can then be held to one BLAS thread: nothing
+    is imported again, and the arrays are shared without a copy. That needs
+    threadpoolctl, because a forked worker has BLAS loaded already and the
+    environment no longer sets its thread count. Without threadpoolctl the
+    workers are spawned in a single-thread environment
+    (``_single_thread_environment``).
+
+    On macOS, some matrix products of Apple's Accelerate library run through
+    Grand Central Dispatch; once the parent has made one, the same call
+    crashes in a forked child. Forked workers are safe only if they can
+    switch Accelerate to one thread (``_worker_blas_single_thread``), which
+    needs macOS 15.
+
+    Parameters
+    ----------
+    start_method : {'fork', 'spawn', 'forkserver'}, optional
+        Use this one. If None, it is chosen as described.
+
+    Returns
+    -------
+    context : multiprocessing context
+    """
+    if start_method is not None:
+        return mp.get_context(start_method)
     try:
         fork = mp.get_context("fork")
     except ValueError:
         return mp.get_context()
     if sys.platform == "darwin" and _accelerate_blas_setter() is None:
         return mp.get_context("spawn")
+    if not have_threadpoolctl:
+        return mp.get_context("spawn")
     return fork
 
 
-def worker_blas_single_thread():
-    """Limit BLAS to one thread inside a pool worker (each worker has its own volume, so
-    more threads would only compete). The environment variables cover OpenBLAS, MKL and
-    OpenMP libraries loaded later. Accelerate is switched directly, which also keeps
-    forked workers on macOS safe (see ``worker_process_context``). Call it only in
-    workers: in the parent it would slow the caller's own BLAS."""
-    for _v in (
-        "OMP_NUM_THREADS",
-        "OPENBLAS_NUM_THREADS",
-        "MKL_NUM_THREADS",
-        "NUMEXPR_NUM_THREADS",
-        "VECLIB_MAXIMUM_THREADS",
-    ):
-        os.environ[_v] = "1"
+_THREAD_VARIABLES = (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+)
+
+
+@contextlib.contextmanager
+def _single_thread_environment():
+    """Context: the environment asks BLAS and OpenMP libraries for one thread.
+
+    A library reads these variables when it is loaded, so they limit the
+    worker processes that are spawned inside the context, and nothing in the
+    calling process, whose libraries are loaded already."""
+    old = {name: os.environ.get(name) for name in _THREAD_VARIABLES}
+    os.environ.update(dict.fromkeys(_THREAD_VARIABLES, "1"))
+    try:
+        yield
+    finally:
+        for name, value in old.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
+def _worker_blas_single_thread():
+    """Limit BLAS to one thread inside a pool worker.
+
+    Each worker has its own volume, so more threads would only compete.
+    threadpoolctl limits the libraries that are loaded; Accelerate is switched
+    directly, which also keeps forked workers on macOS safe (see
+    ``_worker_process_context``). Call it only in workers: in the parent it
+    would slow the caller's own BLAS."""
+    if have_threadpoolctl:
+        # kept for the life of the worker
+        _VOL_CTX["_tpl"] = threadpoolctl.threadpool_limits(limits=1)
     setter = _accelerate_blas_setter()
     if setter is not None:
         setter(1)  # BLAS_THREADING_SINGLE_THREADED
-
-
-def _edges_from_centers(field_centers, n):
-    """(N, n) centre field -> (N, n+1) edge field (SuCor's convention)."""
-    fr = field_centers.reshape(-1, n)
-    ue = np.empty((fr.shape[0], n + 1))
-    ue[:, 1:-1] = 0.5 * (fr[:, :-1] + fr[:, 1:])
-    ue[:, 0] = fr[:, 0]
-    ue[:, -1] = fr[:, -1]
-    return ue
 
 
 # Arrays that depend only on the grid (voxel coordinates, polynomial basis). They are
@@ -293,8 +440,10 @@ _CACHE = {}
 
 
 def _cached_array(kind, key, build):
-    """The array of ``kind`` for ``key`` from ``_CACHE``; ``build()`` makes it when the
-    stored one is for another key."""
+    """The array of ``kind`` for ``key``, from ``_CACHE``.
+
+    ``build()`` makes it when the stored one is for another key.
+    """
     hit = _CACHE.get(kind)
     if hit is None or hit[0] != key:
         hit = _CACHE[kind] = (key, build())
@@ -327,18 +476,37 @@ def _poly_basis_edges(sh, order):
         basis_lines = B.reshape(-1, n, k)
         basis_edges = np.empty((basis_lines.shape[0], n + 1, k))
         basis_edges[:, 1:-1] = 0.5 * (basis_lines[:, :-1] + basis_lines[:, 1:])
-        basis_edges[:, 0] = basis_lines[:, 0]
-        basis_edges[:, -1] = basis_lines[:, -1]
+        if n > 2:  # the end edges as in ``sucor._edges_from_field``
+            basis_edges[:, 0] = basis_edges[:, 1]
+            basis_edges[:, -1] = basis_edges[:, -2]
+        else:
+            basis_edges[:, 0] = basis_lines[:, 0]
+            basis_edges[:, -1] = basis_lines[:, -1]
         return basis_edges.reshape(-1, k)
 
     return _cached_array("basis_edges", (tuple(sh), order), build)
 
 
 def _pullback(cdf, u_centers, *, rows=None):
-    """PE lines resampled through the center field ``u_centers`` (all lines), given
-    the lines' CDF (``sucor._cdf_batch``). ``rows``: the lines to resample, default
-    all. As ``sucor._pullback_batch``, without a search: the voxel edges are at
-    j - 0.5, so the edge to the left of a moved edge is found by rounding."""
+    """PE lines resampled through a displacement field, conserving their sums.
+
+    As ``sucor._pullback_batch`` with the edges of
+    ``sucor._edges_from_field``, without a search: the voxel edges are at
+    j - 0.5, so the edge to the left of a moved edge is found by rounding.
+
+    Parameters
+    ----------
+    cdf : ndarray, shape (N, n + 1)
+        CDF of the lines (``sucor._cdf_batch``).
+    u_centers : ndarray, shape (N, n)
+        Displacement at the voxel centers of all lines, in voxels.
+    rows : ndarray of int, optional
+        The lines to resample. If None, all of them.
+
+    Returns
+    -------
+    out : ndarray, shape (len(rows), n)
+    """
     n = u_centers.shape[1]
     out = np.empty((cdf.shape[0] if rows is None else rows.size, n))
     pullback_field(cdf, u_centers, rows, out)
@@ -351,19 +519,43 @@ def _least_squares(A, b):
 
 
 def _register_low_order_field(a, p, n, edges, order, mask_last, *, n_gn=3, cdf=None):
-    """Estimate a low-order eddy field along PE by registration: find the few polynomial
-    coefficients for which the resampled acquired volume is closest to the prediction. A
-    large displacement makes the fit worse, so the field stays bounded, unlike
-    transport, which turns differences in contrast and noise into large displacements.
+    """Estimate a low-order eddy field along PE by registration.
 
-    Solved by Gauss-Newton steps. The eddy field is small, so pullback(acq, e+u) ~=
-    warped - du . d(warped)/dPE, and each step is a weighted least-squares solve in
-    closed form. This takes about ``n_gn`` resamplings where a general-purpose solver
-    needs about 40, and it is the step that decides the speed.
+    The few polynomial coefficients are found for which the resampled acquired
+    volume is closest to the prediction. A large displacement makes the fit
+    worse, so the field stays bounded, unlike transport, which turns differences
+    in contrast and noise into large displacements.
 
-    ``cdf``: ``sucor._cdf_batch`` of the acquired lines, if the caller has it. Only the
-    PE lines that hold a masked voxel are resampled during the fit, the basis is cached
-    per shape, and the quadratic derivative is formed on the masked voxels only."""
+    Solved by Gauss-Newton steps. The eddy field is small, so pullback(acq, e+u)
+    ~= warped - du . d(warped)/dPE, and each step is a weighted least-squares
+    solve in closed form. This takes about ``n_gn`` resamplings where a
+    general-purpose solver needs about 40, and it is the step that decides the
+    speed. Only the PE lines that hold a masked voxel are resampled during the
+    fit, the basis is cached per shape, and the quadratic derivative is formed on
+    the masked voxels only.
+
+    Parameters
+    ----------
+    a, p : ndarray, shape (..., n)
+        Acquired volume and its prediction, PE last, non-negative.
+    n : int
+        Length of a PE line.
+    edges : ndarray, shape (n + 1,)
+        Voxel edges of a PE line.
+    order : {'linear', 'quadratic'}
+        Form of the field in space.
+    mask_last : ndarray of bool, shape (..., n)
+        Voxels the fit uses.
+    n_gn : int, optional
+        Number of Gauss-Newton steps.
+    cdf : ndarray, shape (N, n + 1), optional
+        ``sucor._cdf_batch`` of the acquired lines. If None, it is computed.
+
+    Returns
+    -------
+    field : ndarray, shape (..., n)
+        Displacement along PE in voxels.
+    """
     sh = a.shape  # (*other, n), PE last
     B = _poly_basis(sh, order)  # (Nvox, k)
     k = B.shape[1]
@@ -406,7 +598,7 @@ def _register_low_order_field(a, p, n, edges, order, mask_last, *, n_gn=3, cdf=N
             if displacement is None:
                 displacement = (B @ coef).reshape(-1, n)
                 updated = pull(displacement)
-            pos_flat = (edge_row + _edges_from_centers(displacement, n)).reshape(-1)
+            pos_flat = (edge_row + _S._edges_from_field(displacement)).reshape(-1)
             rhs_m = p_m - updated.reshape(-1)[m_sub]
             old_error = np.mean(rhs_m**2)
             cols = []
@@ -594,13 +786,20 @@ def _set_context(ctx):
 
 
 def _volume_worker_init(ctx, spec):
-    """Set up a pool worker: one BLAS thread (the workers already use every core, one
-    volume each), then the context. ``spec``: the shared arrays a spawned worker
-    attaches to; None in a forked worker, which has inherited them in ``_POOL``."""
-    worker_blas_single_thread()
-    if have_threadpoolctl:
-        _VOL_CTX["_tpl"] = threadpoolctl.threadpool_limits(limits=1)
+    """Set up a pool worker: the context, then one BLAS thread.
+
+    The workers already use every core, one volume each.
+
+    Parameters
+    ----------
+    ctx : dict
+        Context of the series (``_set_context``).
+    spec : dict or None
+        The shared arrays a spawned worker attaches to. None in a forked worker,
+        which has inherited them in ``_POOL``.
+    """
     _set_context(ctx)
+    _worker_blas_single_thread()
     if spec is not None:
         _POOL.clear()
         _POOL.update(sc0_d=None)
@@ -608,9 +807,11 @@ def _volume_worker_init(ctx, spec):
 
 
 def _context_fields(c):
-    """(susceptibility field, its PE gradient) of a worker context, both C-contiguous
-    float64; computed once per context (the gradient is a central difference along
-    PE)."""
+    """The susceptibility field of a worker context and its PE gradient.
+
+    Both are C-contiguous float64. They are computed once per context; the
+    gradient is a central difference along PE.
+    """
     f = c.get("_fields")
     if f is None:
         susc = np.ascontiguousarray(c["susc_field"], dtype=np.float64)
@@ -622,15 +823,30 @@ def _context_fields(c):
 
 
 def _joint_resample(raw_vol, susc, susc_grad, A, pe_axis):
-    """Correct a raw volume for motion and susceptibility in one trilinear
-    interpolation.
+    """Correct a raw volume for motion and susceptibility in one interpolation.
 
-    Each voxel x of the output grid is moved by the motion ``A`` (voxel space) to x1,
-    then along PE by the susceptibility field at x1. The raw volume is sampled there and
-    multiplied by |1 + d(field)/d(pe)| at x1; samples outside the volume take its edge
-    values. ``A`` None means no motion; the field and its gradient are then used as
-    stored, without interpolating them. ``susc`` and ``susc_grad`` (the field's PE
-    gradient, the same for every volume): C-contiguous float64."""
+    Each voxel x of the output grid is moved by the motion ``A`` to x1, then
+    along PE by the susceptibility field at x1. The raw volume is sampled there
+    (trilinear) and multiplied by |1 + d(field)/d(pe)| at x1; samples outside
+    the volume take its edge values.
+
+    Parameters
+    ----------
+    raw_vol : ndarray, shape (X, Y, Z)
+        Raw volume.
+    susc, susc_grad : ndarray, shape (X, Y, Z)
+        Susceptibility field and its PE gradient, C-contiguous float64. The
+        gradient is the same for every volume.
+    A : ndarray, shape (4, 4), or None
+        Motion, in voxel space. None means no motion; the field and its gradient
+        are then used as stored, without interpolating them.
+    pe_axis : int
+        Phase-encoding axis.
+
+    Returns
+    -------
+    out : ndarray, shape (X, Y, Z), float64
+    """
     raw_vol = np.ascontiguousarray(raw_vol, dtype=np.float64)
     out = np.empty(raw_vol.shape)
     if A is not None:
@@ -647,6 +863,25 @@ def _downsample(vol):
     return zoom(vol, 1.0 / _RIGID_DS, order=1)
 
 
+def _downsampled_shape(shape):
+    """Shape of ``_downsample`` of a volume of ``shape``."""
+    return tuple(int(round(s * (1.0 / _RIGID_DS))) for s in shape)
+
+
+def _downsampled_affine(affine, shape):
+    """Voxel-to-world affine of ``_downsample`` of a volume of ``shape``.
+
+    ``scipy.ndimage.zoom`` puts the first and the last voxel of the coarse
+    grid on those of the fine grid, so the coarse voxels are
+    ``(s - 1) / (s_coarse - 1)`` fine voxels apart along an axis of length s,
+    which is ``_RIGID_DS`` only for some lengths."""
+    coarse = np.array(_downsampled_shape(shape), dtype=np.float64)
+    ratio = (np.array(shape, dtype=np.float64) - 1) / np.maximum(coarse - 1, 1)
+    out = np.array(affine, dtype=np.float64)
+    out[:3, :3] = out[:3, :3] * ratio
+    return out
+
+
 # (Gaussian sigma in voxels, subsampling) of each level of the rigid registration
 _RIGID_LEVELS = ((1.5, 2), (0.0, 1))
 
@@ -660,17 +895,34 @@ def _rigid_about(rotvec, shift, center):
 
 
 def _register_rigid(moving, static, affine, pe_axis, *, max_iter=20, tol=1e-3):
-    """Rigid motion that brings ``moving`` onto ``static``, by Gauss-Newton on the sum
-    of squared differences. A displacement along PE that is linear in position and
-    an intensity scale are fitted with it and discarded
-    (``rigid_eddy_normal_equations``). Without the scale, a volume that is brighter
-    or darker than its prediction, such as the only b0 of a series, is misplaced.
+    """Rigid motion that brings ``moving`` onto ``static``.
 
-    Both volumes are on the grid of ``affine``. Returns the world affine A with
-    ``moving(A x) ~ static(x)``, the convention of
-    :func:`dipy.align.affine_registration`. The fit uses the voxels where ``static``
-    is above 5% of its maximum, and stops when a step moves no point of a 60 mm
-    sphere by more than about ``tol`` mm.
+    Gauss-Newton on the sum of squared differences. A displacement along PE that
+    is linear in position and an intensity scale are fitted with the motion and
+    discarded (``rigid_eddy_normal_equations``). Without the scale, a volume that
+    is brighter or darker than its prediction, such as the only b0 of a series,
+    is misplaced. The fit uses the voxels where ``static`` is above 5% of its
+    maximum.
+
+    Parameters
+    ----------
+    moving, static : ndarray, shape (X, Y, Z)
+        Volumes on the grid of ``affine``.
+    affine : ndarray, shape (4, 4)
+        Voxel-to-world affine of that grid.
+    pe_axis : int
+        Phase-encoding axis.
+    max_iter : int, optional
+        Most steps of a level.
+    tol : float, optional
+        A level stops when a step moves no point of a 60 mm sphere by more than
+        about this many mm.
+
+    Returns
+    -------
+    A : ndarray, shape (4, 4)
+        World affine with ``moving(A x) ~ static(x)``, the convention of
+        :func:`dipy.align.affine_registration`.
     """
     moving = np.ascontiguousarray(moving, dtype=np.float64)
     static = np.ascontiguousarray(static, dtype=np.float64)
@@ -703,14 +955,18 @@ def _register_rigid(moving, static, affine, pe_axis, *, max_iter=20, tol=1e-3):
 
 
 def _correct_volume_susceptibility_only(v):
-    """Correct raw volume v for susceptibility only (no motion, no eddy field). The
-    result does not change between iterations, so it is computed once: it is the first
-    ``corrected`` volume, and its downsampled copy is the image that the rigid
-    registration moves in every iteration. Reads and writes _POOL."""
+    """Correct raw volume ``v`` for susceptibility only.
+
+    The volume is not moved and gets no eddy field; the ``prealign`` of the
+    series is applied. The result does not change between iterations, so it is
+    computed once: it is the first ``corrected`` volume, and its downsampled copy
+    is the image that the rigid registration moves in every iteration. Reads and
+    writes ``_POOL``.
+    """
     sh = _POOL
     susc, grad = _context_fields(_VOL_CTX)
     raw_v = sh["series"][..., v].astype(np.float64)
-    s0 = _joint_resample(raw_v, susc, grad, None, _VOL_CTX["pe_axis"])
+    s0 = _joint_resample(raw_v, susc, grad, _VOL_CTX["prealign"], _VOL_CTX["pe_axis"])
     sh["corrected"][..., v] = s0  # cast to float32 on assignment
     if sh["sc0_d"] is not None:
         sh["sc0_d"][v] = _downsample(s0)
@@ -718,30 +974,47 @@ def _correct_volume_susceptibility_only(v):
 
 
 def _correct_volume(c, raw_v, pred_v, sc0_d):
-    """Rigid motion + eddy PE field of one volume against its GP prediction.
-    ``sc0_d``: the downsampled susceptibility-only volume, or None to compute it.
-    Returns (corrected volume (float64), rotation, mean |eddy field|)."""
-    pe, affine = c["pe_axis"], c["affine"]
+    """Rigid motion and eddy field of one volume against its prediction.
+
+    Parameters
+    ----------
+    c : dict
+        Context of the series (``_set_context``).
+    raw_v, pred_v : ndarray, shape (X, Y, Z)
+        Raw volume and its prediction.
+    sc0_d : ndarray or None
+        The downsampled susceptibility-only volume. None: it is computed.
+
+    Returns
+    -------
+    corrected : ndarray, shape (X, Y, Z), float64
+        Corrected volume.
+    rotation : ndarray, shape (3, 3)
+        Rotation of its b-vector (``_bvec_rotation``).
+    mean_eddy : float
+        Mean absolute eddy displacement, in voxels.
+    """
+    pe, affine, prealign = c["pe_axis"], c["affine"], c["prealign"]
     susc, grad = _context_fields(c)
     raw_v = raw_v.astype(np.float64)
     if c["do_rigid"]:
         if sc0_d is None:
-            sc0_d = _downsample(_joint_resample(raw_v, susc, grad, None, pe))
+            sc0_d = _downsample(_joint_resample(raw_v, susc, grad, prealign, pe))
         # The head motion is one rigid transform in world space, so it is estimated on
         # volumes downsampled by ``_RIGID_DS`` (about 8 times fewer voxels) and applied
         # at full resolution.
-        aff_d = affine.copy()
-        aff_d[:3, :3] = affine[:3, :3] * _RIGID_DS  # coarser voxels
+        aff_d = _downsampled_affine(affine, raw_v.shape)
         try:
             A_world = _register_rigid(sc0_d, _downsample(pred_v), aff_d, pe)
             A_vox = np.linalg.inv(affine) @ A_world @ affine  # world->full-res voxel
         except np.linalg.LinAlgError:  # nothing to fit, such as an empty prediction
             A_vox = np.eye(4)
-        rigid, _ = _decompose_affine(A_vox, pe)
-        R = rigid[:3, :3].copy()
+        if prealign is not None:
+            # the registered volume already went through ``prealign``
+            A_vox = prealign @ A_vox
     else:
-        A_vox = None  # identity
-        R = np.eye(3)
+        A_vox = prealign  # None: identity
+    R = np.eye(3) if A_vox is None else _bvec_rotation(A_vox, affine)
     sc = _joint_resample(raw_v, susc, grad, A_vox, pe)  # rigid+susceptibility
     corrected_v, eddy_field = estimate_volume_eddy_field(
         sc, pred_v, pe, field_model=c["field_model"]
@@ -769,20 +1042,23 @@ def eddy_correct_series(
     pe_axis,
     *,
     affine=None,
+    prealign=None,
     n_iter=2,
     num_processes=None,
     do_rigid=True,
     mask=None,
     b0_threshold=50.0,
     field_model="linear",
+    start_method=None,
     verbose=False,
 ):
     """Eddy-current and motion correction of one diffusion series.
 
     Every volume is predicted from the others, corrected against its
-    prediction, and the two steps are repeated ``n_iter`` times. Each volume
-    is corrected for the susceptibility field, its rigid motion and its eddy
-    field in one resampling.
+    prediction, and the two steps are repeated ``n_iter`` times. Each raw
+    volume is corrected for the susceptibility field and its rigid motion in
+    one interpolation, and then for its eddy field by a sum-conserving
+    resampling along PE.
 
     Parameters
     ----------
@@ -791,30 +1067,45 @@ def eddy_correct_series(
     bvals : array-like, shape (N,)
         b-values.
     bvecs : array-like, shape (3, N) or (N, 3)
-        Gradient directions.
+        Gradient directions in the convention of ``.bvec`` files: along
+        the voxel axes, with the first component negated when the
+        determinant of ``affine`` is positive. The returned directions
+        are in the same convention. A 3 by 3 array is read as (3, N).
     susc_field : ndarray, shape (X, Y, Z)
         Displacement along PE in voxels that corrects the series, as returned
         by :func:`dipy.align.sucor.sucor` for the PE+ series (its negative
         for the PE- series). Zeros correct eddy currents and motion only.
+        It is on the grid of the raw series.
     pe_axis : int
         Phase-encoding axis of the voxel array.
     affine : array, shape (4, 4), optional
         Voxel-to-world affine of the series, used by the rigid registration.
-        Default: the identity.
+        If None, the identity: voxels of 1 mm along the world axes.
+    prealign : array, shape (4, 4), optional
+        Voxel-space rigid transform from the output grid to the grid of the
+        raw series, applied in the same interpolation as the correction: the
+        corrected volume at x comes from the raw series at ``prealign @ x``.
+        The b-vectors are rotated for it too. None: the two grids are the
+        same.
     n_iter : int, optional
-        Number of prediction and correction rounds.
+        Number of prediction and correction rounds, at least 1.
     num_processes : int, optional
-        Worker processes, one volume each. Default: the usable CPUs.
+        Worker processes, one volume each. If None, as many as there are
+        usable CPUs.
     do_rigid : bool, optional
         Estimate the rigid motion of every volume. Without it only the eddy
         field is estimated.
     mask : ndarray of bool, shape (X, Y, Z), optional
-        Voxels used for the prediction. Default: a threshold of the mean b0.
+        Voxels used for the prediction. If None, those above a threshold of
+        the mean b0.
     b0_threshold : float, optional
         Volumes with a b-value below this are the b0 volumes of the default
         mask.
     field_model : {'linear', 'quadratic'}, optional
         Form of the eddy field in space.
+    start_method : {'fork', 'spawn', 'forkserver'}, optional
+        How the worker processes are started. If None, they are forked where
+        that is safe and threadpoolctl is installed, and spawned elsewhere.
     verbose : bool, optional
         Show a progress bar that counts the volumes of every round, and log a
         summary of each round.
@@ -824,7 +1115,9 @@ def eddy_correct_series(
     corrected : ndarray, shape (X, Y, Z, N), float32
         Corrected series.
     bvecs_rot : ndarray, shape (3, N)
-        Gradient directions rotated by the motion of their volume.
+        Gradient directions of the corrected volumes: each one is rotated by
+        the inverse of the rotation that the correction found in its volume,
+        as :func:`dipy.core.gradients.reorient_bvecs` does.
     info : dict
         ``iter_updates`` (mean absolute eddy displacement of every round),
         ``hyper`` (fitted Gaussian-process parameters), ``timing``,
@@ -837,11 +1130,12 @@ def eddy_correct_series(
     n_workers, b0_thresh = num_processes, b0_threshold
     series = np.asarray(series)  # volumes go to float64 one at a time
     X, Y, Z, N = series.shape
-    bvecs = np.asarray(bvecs, dtype=np.float64)
-    if bvecs.shape[0] != 3:
-        bvecs = bvecs.T
-    if affine is None:
-        affine = np.eye(4)
+    bvecs = _bvecs_3xn(bvecs, N)
+    affine = np.eye(4) if affine is None else np.asarray(affine, dtype=np.float64)
+    if n_iter < 1:
+        raise ValueError(f"n_iter must be at least 1, not {n_iter}")
+    if prealign is not None:
+        prealign = np.ascontiguousarray(prealign, dtype=np.float64)
     if field_model not in ("linear", "quadratic"):
         raise ValueError(
             f'field_model must be "linear" or "quadratic", not {field_model!r}'
@@ -850,12 +1144,13 @@ def eddy_correct_series(
 
     n_workers = _S._resolve_num_threads(n_workers)
     n_workers = max(1, min(int(n_workers), N))
-    mpctx = worker_process_context()  # fork unless unsafe (old macOS)
+    mpctx = _worker_process_context(start_method)
     use_fork = n_workers > 1 and mpctx.get_start_method() == "fork"
     ctx = {
         "pe_axis": pe_axis,
         "susc_field": susc,
         "affine": affine,
+        "prealign": prealign,
         "do_rigid": do_rigid,
         "field_model": field_model,
     }
@@ -868,9 +1163,7 @@ def eddy_correct_series(
     if field_model == "quadratic":
         _poly_basis_edges(sh_last, field_model)
 
-    d_shape = tuple(
-        int(round(s * (1.0 / _RIGID_DS))) for s in (X, Y, Z)
-    )  # scipy zoom's
+    d_shape = _downsampled_shape((X, Y, Z))
     blocks = _SharedBlocks(named=not use_fork)
     sc0_d = None
     spec = None
@@ -910,9 +1203,12 @@ def eddy_correct_series(
             return tqdm(volumes, total=N, desc=description, disable=not verbose)
 
         if ex is not None:
-            first_pass = ex.map(
-                _correct_volume_susceptibility_only, range(N), chunksize=1
-            )
+            # the executor starts its workers here: spawned ones take their
+            # BLAS thread count from the environment
+            with _single_thread_environment():
+                first_pass = ex.map(
+                    _correct_volume_susceptibility_only, range(N), chunksize=1
+                )
             list(progress(first_pass, "Susceptibility"))
         else:
             _set_context(ctx)
@@ -925,11 +1221,16 @@ def eddy_correct_series(
         midx = np.flatnonzero(np.asarray(mask, dtype=bool).reshape(-1))
         timing["init"] = time.time() - t0
 
-        bvecs_rot = bvecs.copy()
+        # directions of the corrected volumes: they are what the prediction
+        # relates the volumes by
+        if prealign is None:
+            bvecs_rot = bvecs.copy()
+        else:
+            bvecs_rot = _bvec_rotation(prealign, affine) @ bvecs
         for it in range(n_iter):
             t0 = time.time()
             loo, hyper = _gp_leave_one_out(
-                _masked_signal(corrected, midx), bvals, bvecs
+                _masked_signal(corrected, midx), bvals, bvecs_rot
             )
             for v in range(N):  # zero outside the mask from the start
                 pred[v].reshape(-1)[midx] = loo[v]
@@ -971,6 +1272,7 @@ def eddy_correct_series(
             ex.shutdown()
         _POOL.clear()
         _CACHE.clear()
+        _VOL_CTX.clear()
         pred = sc0_d = None  # let go of the shared memory before freeing it
         blocks.release()
     info["hyper"] = hyper
@@ -995,12 +1297,11 @@ def mean_b0_pair(data_plus, data_minus, bvals_plus, bvals_minus):
     b0_plus, b0_minus : ndarray, shape (X, Y, Z), float64
         Mean b0 of each series, for :func:`dipy.align.sucor.sucor`.
     """
-    plus_full, minus_full = data_plus, data_minus
     bvals_plus, bvals_minus = np.asarray(bvals_plus), np.asarray(bvals_minus)
     thr = float(min(bvals_plus.min(), bvals_minus.min())) + 100.0
     return (
-        np.asarray(plus_full)[..., bvals_plus < thr].mean(-1).astype(np.float64),
-        np.asarray(minus_full)[..., bvals_minus < thr].mean(-1).astype(np.float64),
+        np.asarray(data_plus)[..., bvals_plus < thr].mean(-1).astype(np.float64),
+        np.asarray(data_minus)[..., bvals_minus < thr].mean(-1).astype(np.float64),
     )
 
 
@@ -1013,9 +1314,9 @@ def eddy_correct_pair(
     bvecs_minus,
     field,
     pe_axis,
-    voxel_size,
     *,
     affine=None,
+    voxel_size=None,
     minus_affine=None,
     n_iter=2,
     num_processes=None,
@@ -1023,9 +1324,11 @@ def eddy_correct_pair(
 ):
     """Eddy-current, motion and susceptibility correction of an opposite-PE pair.
 
-    Runs :func:`eddy_correct_series` on each series. The PE- series is first
-    moved onto the PE+ grid by ``minus_affine``, so both corrected series are
-    on the PE+ grid.
+    Runs :func:`eddy_correct_series` on each series. The PE- series is
+    corrected with the field in its own frame, along the PE axis it was
+    acquired with, and the motion between the two acquisitions
+    (``minus_affine``) is part of the same interpolation, so both corrected
+    series are on the PE+ grid.
 
     Parameters
     ----------
@@ -1035,23 +1338,27 @@ def eddy_correct_pair(
     bvals_plus, bvals_minus : array-like
         Their b-values.
     bvecs_plus, bvecs_minus : array-like, shape (3, N) or (N, 3)
-        Their gradient directions.
+        Their gradient directions, in the convention of ``.bvec`` files
+        (see :func:`eddy_correct_series`).
     field : ndarray, shape (X, Y, Z)
         Susceptibility field on the PE+ grid, from
         :func:`dipy.align.sucor.sucor`. The PE- series gets its negative.
     pe_axis : int
         Phase-encoding axis of the voxel array.
-    voxel_size : sequence of 3 floats
-        Voxel sizes in mm.
     affine : array, shape (4, 4), optional
-        Voxel-to-world affine of the PE+ series. Default: the identity.
+        Voxel-to-world affine of the PE+ series. If None, voxels of
+        ``voxel_size`` along the world axes.
+    voxel_size : sequence of 3 floats, optional
+        Voxel sizes in mm that :func:`dipy.align.sucor.sucor` was called
+        with. If None, those of ``affine``, or 1 mm when that is None too.
     minus_affine : array, shape (4, 4), optional
         Rigid motion between the two acquisitions: ``info["minus_affine"]``
         of the :func:`dipy.align.sucor.sucor` call. None if there is none.
     n_iter : int, optional
         Number of prediction and correction rounds.
     num_processes : int, optional
-        Worker processes, one volume each. Default: the usable CPUs.
+        Worker processes, one volume each. If None, as many as there are
+        usable CPUs.
     verbose : bool, optional
         Show a progress bar that counts the volumes of every round, and log a
         summary of each round.
@@ -1061,28 +1368,29 @@ def eddy_correct_pair(
     corrected_plus, corrected_minus : ndarray, float32
         The two corrected series, both on the PE+ grid.
     bvecs_plus_rot, bvecs_minus_rot : ndarray, shape (3, N)
-        Their gradient directions, rotated by the motion of each volume.
+        Their gradient directions, rotated for the motion of each volume
+        and, for the PE- series, for the motion between the acquisitions.
 
     See Also
     --------
     eddy_correct_series, mean_b0_pair, dipy.align.sucor.sucor
     """
     plus_full, minus_full = np.asarray(data_plus), np.asarray(data_minus)
-    minus_series = minus_full
+    field = np.asarray(field)
+    if affine is None:
+        voxel_size = (1.0, 1.0, 1.0) if voxel_size is None else voxel_size
+        affine = np.diag([float(v) for v in voxel_size] + [1.0])
+    else:
+        affine = np.asarray(affine, dtype=np.float64)
+        if voxel_size is None:
+            voxel_size = np.linalg.norm(affine[:3, :3], axis=0)
+    field_minus, prealign = field, None
     if minus_affine is not None:
+        # as ``sucor`` corrects the PE- image: the field in that series' frame
         A = np.asarray(minus_affine, dtype=np.float64)
-        minus_series = np.empty(
-            plus_full.shape[:3] + minus_full.shape[3:], dtype=np.float32
-        )
-
-        def move(k):
-            minus_series[..., k] = _S._apply_world_affine(
-                minus_full[..., k], A, plus_full.shape[:3], voxel_size
-            )
-
-        # one volume per thread: the resampling releases the GIL
-        with _S._threads(num_processes):
-            list(_S._pool()[0].map(move, range(minus_full.shape[-1])))
+        prealign = _S._voxel_affine(A, voxel_size)
+        field_minus = _S._field_in_moving_frame(field, A, voxel_size)
+        field_minus, _ = _S._project_pe_bound(field_minus, pe_axis)
     kw = {
         "affine": affine,
         "n_iter": n_iter,
@@ -1096,8 +1404,14 @@ def eddy_correct_pair(
         plus_full, bvals_plus, bvecs_plus, field, pe_axis, **kw
     )
     if verbose:
-        logger.info(f"PE- series, {minus_series.shape[-1]} volumes")
+        logger.info(f"PE- series, {minus_full.shape[-1]} volumes")
     minus_ec, rot_minus, _ = eddy_correct_series(
-        minus_series, bvals_minus, bvecs_minus, -np.asarray(field), pe_axis, **kw
+        minus_full,
+        bvals_minus,
+        bvecs_minus,
+        -np.asarray(field_minus),
+        pe_axis,
+        prealign=prealign,
+        **kw,
     )
     return plus_ec, minus_ec, rot_plus, rot_minus

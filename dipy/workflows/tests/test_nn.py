@@ -151,12 +151,16 @@ def test_synb0_syn_flow(tmp_path):
     npt.assert_(np.all(np.isfinite(field)))
     npt.assert_(np.any(field != 0))
 
-    # the BIDS phase-encoding direction is checked before anything is loaded
+
+def test_synb0_syn_flow_checks_the_phase_encoding_direction(tmp_path):
+    # before anything is loaded
+    volume = tmp_path / "volume.nii.gz"
+    save_nifti(volume, np.zeros((4, 4, 4), dtype=np.float32), np.eye(4))
     npt.assert_raises(
         ValueError,
         Synb0SynFlow().run,
-        dwi_path,
-        get_fnames(name="stanford_t1"),
+        volume,
+        volume,
         pe_direction="x",
         out_dir=tmp_path,
     )
