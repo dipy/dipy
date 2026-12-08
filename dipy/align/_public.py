@@ -543,17 +543,17 @@ def affine_registration(
 
     """
     pipeline = pipeline or ["center_of_mass", "translation", "rigid", "affine"]
-    if level_iters is None:
-        level_iters = [1000, 500, 100]
-        logger.info(
-            "Default level_iters have been updated to [1000, 500, 100] for "
-            "performance improvement. Identical results are expected. In case "
-            "of any discrepancy, you can revert to the previous default by "
-            "setting level_iters=[10000, 1000, 100]."
-        )
-    sigmas = sigmas or [3, 1, 0.0]
-    factors = factors or [4, 2, 1]
-    optimizer_method = optimizer_method or "L-BFGS-B"
+    affreg, pipeline = _affine_registration_setup(
+        pipeline=pipeline,
+        metric=metric,
+        level_iters=level_iters,
+        sigmas=sigmas,
+        factors=factors,
+        optimizer_options=optimizer_options,
+        optimizer_method=optimizer_method,
+        ret_metric=ret_metric,
+        metric_kwargs=metric_kwargs,
+    )
 
     starting_was_supplied = starting_affine is not None
     static, static_affine, moving, moving_affine, starting_affine = (
@@ -566,7 +566,88 @@ def affine_registration(
         )
     )
 
-    # Define the Affine registration object we'll use with the chosen metric.
+    final_affine, xopt, fopt, _ = _run_affine_pipeline(
+        affreg,
+        pipeline=pipeline,
+        static=static,
+        static_affine=static_affine,
+        moving=moving,
+        moving_affine=moving_affine,
+        starting_affine=starting_affine,
+        starting_was_supplied=starting_was_supplied,
+        static_mask=static_mask,
+        moving_mask=moving_mask,
+    )
+
+    affine_map = AffineMap(
+        final_affine,
+        domain_grid_shape=static.shape,
+        domain_grid2world=static_affine,
+        codomain_grid_shape=moving.shape,
+        codomain_grid2world=moving_affine,
+    )
+    resampled = affine_map.transform(moving)
+
+    if ret_metric:
+        return resampled, final_affine, xopt, fopt
+    return resampled, final_affine
+
+
+def _affine_registration_setup(
+    *,
+    pipeline,
+    metric,
+    level_iters,
+    sigmas,
+    factors,
+    optimizer_options,
+    optimizer_method,
+    ret_metric,
+    metric_kwargs,
+):
+    """Validate the inputs of an affine pipeline and build its registration.
+
+    Parameters
+    ----------
+    pipeline : sequence of str or callable
+        Steps of the pipeline, see :func:`affine_registration`.
+    metric : str
+        Name of the metric, ``'MI'`` or ``'CC'``.
+    level_iters : sequence of int or None
+        Iterations at each level of the scale space.
+    sigmas : sequence of float or None
+        Smoothing parameters of the scale space.
+    factors : sequence of float or None
+        Scale factors of the scale space.
+    optimizer_options : dict or None
+        Options passed to the optimizer.
+    optimizer_method : str or None
+        Optimization method.
+    ret_metric : bool
+        Whether the caller returns the optimization metric.
+    metric_kwargs : dict
+        Arguments forwarded to the metric constructor.
+
+    Returns
+    -------
+    affreg : AffineRegistration
+        The registration object, reusable across calls with the same static
+        image so that the static scale space is only built once.
+    pipeline : list of str
+        The sanitized pipeline.
+    """
+    if level_iters is None:
+        level_iters = [1000, 500, 100]
+        logger.info(
+            "Default level_iters have been updated to [1000, 500, 100] for "
+            "performance improvement. Identical results are expected. In case "
+            "of any discrepancy, you can revert to the previous default by "
+            "setting level_iters=[10000, 1000, 100]."
+        )
+    sigmas = sigmas or [3, 1, 0.0]
+    factors = factors or [4, 2, 1]
+    optimizer_method = optimizer_method or "L-BFGS-B"
+
     if not isinstance(metric, str):
         raise TypeError("metric must be a string")
     metric = metric.upper()
@@ -587,7 +668,6 @@ def affine_registration(
         verbosity=0,
     )
 
-    # Convert pipeline to sanitized list of str
     pipeline = list(pipeline)
     for fi, func in enumerate(pipeline):
         if callable(func):
@@ -604,16 +684,65 @@ def affine_registration(
         raise ValueError(
             "center of mass registration cannot return any quality metric."
         )
+    return affreg, pipeline
 
-    # Go through the selected transformation:
+
+def _run_affine_pipeline(
+    affreg,
+    *,
+    pipeline,
+    static,
+    static_affine,
+    moving,
+    moving_affine,
+    starting_affine,
+    starting_was_supplied,
+    static_mask,
+    moving_mask,
+    static_levels=None,
+):
+    """Run the steps of an affine pipeline.
+
+    Parameters
+    ----------
+    affreg : AffineRegistration
+        Registration object used by every optimization step.
+    pipeline : list of str
+        Sanitized pipeline steps.
+    static, moving : array
+        Static and moving images.
+    static_affine, moving_affine : array, shape (4, 4)
+        Grid-to-world transforms of the static and moving images.
+    starting_affine : array, shape (4, 4)
+        Initial transform.
+    starting_was_supplied : bool
+        Whether the user supplied ``starting_affine``.
+    static_mask, moving_mask : array or None
+        Masks of the static and moving images.
+    static_levels : list of tuple, optional
+        Output of ``affreg.prepare_static`` for ``static``. If None, it is
+        built at the first optimization step and reused by the next ones.
+
+    Returns
+    -------
+    final_affine : array, shape (4, 4)
+        The estimated transform.
+    xopt : array or None
+        Optimal parameters of the last optimization step.
+    fopt : float or None
+        Metric value of the last optimization step.
+    static_levels : list of tuple or None
+        The static levels used, to pass to the next call with the same
+        ``affreg`` and ``static``. None if no optimization step ran.
+    """
+    xopt = fopt = None
     for func in pipeline:
         logger.info(f"➞ Running {func} step from affine registration...")
         if func == "center_of_mass":
             if starting_affine is not None and starting_was_supplied:
                 wm = "starting_affine overwritten by center_of_mass transform"
-                warn(wm, UserWarning, stacklevel=2)
+                warn(wm, UserWarning, stacklevel=3)
 
-            # multiply images by masks for transform_centers_of_mass
             static_masked, moving_masked = static, moving
             if static_mask is not None:
                 static_masked = static * static_mask
@@ -626,6 +755,10 @@ def affine_registration(
             starting_affine = transform.affine
 
         else:
+            if static_levels is None:
+                static_levels = affreg.prepare_static(
+                    static, static_grid2world=static_affine, static_mask=static_mask
+                )
             transform = _METHOD_DICT[func][1]()
             xform, xopt, fopt = affreg.optimize(
                 static,
@@ -638,27 +771,11 @@ def affine_registration(
                 ret_metric=True,
                 static_mask=static_mask,
                 moving_mask=moving_mask,
+                static_levels=static_levels,
             )
             starting_affine = xform.affine
 
-    # Copy the final affine into a final variable
-    final_affine = starting_affine.copy()
-
-    # After doing all that, resample once at the end:
-    affine_map = AffineMap(
-        final_affine,
-        domain_grid_shape=static.shape,
-        domain_grid2world=static_affine,
-        codomain_grid_shape=moving.shape,
-        codomain_grid2world=moving_affine,
-    )
-
-    resampled = affine_map.transform(moving)
-
-    # Return the optimization metric only if requested
-    if ret_metric:
-        return resampled, final_affine, xopt, fopt
-    return resampled, final_affine
+    return starting_affine.copy(), xopt, fopt, static_levels
 
 
 center_of_mass = partial(affine_registration, pipeline=["center_of_mass"])
@@ -779,6 +896,18 @@ def register_series(
                 " or the index of one or more volumes",
             )
 
+    affreg, pipeline = _affine_registration_setup(
+        pipeline=pipeline,
+        metric=metric,
+        level_iters=level_iters,
+        sigmas=None,
+        factors=None,
+        optimizer_options=optimizer_options,
+        optimizer_method=None,
+        ret_metric=False,
+        metric_kwargs=metric_kwargs,
+    )
+    static_levels = None
     xformed = np.zeros(series.shape)
     affines = np.zeros((4, 4, series.shape[-1]))
     for ii in range(series.shape[-1]):
@@ -789,19 +918,26 @@ def register_series(
             xformed[..., ii] = this_moving
             affines[..., ii] = np.eye(4)
         else:
-            transformed, reg_affine = affine_registration(
-                this_moving,
-                ref,
-                moving_affine=series_affine,
-                static_affine=ref_affine,
+            reg_affine, _, _, static_levels = _run_affine_pipeline(
+                affreg,
                 pipeline=pipeline,
+                static=ref,
+                static_affine=ref_affine,
+                moving=this_moving,
+                moving_affine=series_affine,
+                starting_affine=np.eye(4),
+                starting_was_supplied=False,
                 static_mask=static_mask,
-                level_iters=level_iters,
-                optimizer_options=optimizer_options,
-                metric=metric,
-                **metric_kwargs,
+                moving_mask=None,
+                static_levels=static_levels,
             )
-            xformed[..., ii] = transformed
+            xformed[..., ii] = AffineMap(
+                reg_affine,
+                domain_grid_shape=ref.shape,
+                domain_grid2world=ref_affine,
+                codomain_grid_shape=this_moving.shape,
+                codomain_grid2world=series_affine,
+            ).transform(this_moving)
             affines[..., ii] = reg_affine
 
     return xformed, affines
@@ -844,9 +980,17 @@ def register_dwi_series(
     b0_ref : int, optional.
         Which b0 volume to use as reference. Default: 0
 
-    pipeline : list of callables, optional.
-        The transformations to perform in sequence (from left to right):
-        Default: ``[center_of_mass, translation, rigid, affine]``
+    pipeline : list of str or callables, optional.
+        The transformations to perform in sequence (from left to right),
+        starting from the identity. If None, only a rigid transform is
+        estimated: all volumes share the scanner grid, so head motion is
+        rigid and the identity is a close starting point. A center of mass
+        initialization is not recommended, the center of mass of a
+        diffusion-weighted volume is biased by its contrast.
+
+        .. versionchanged:: 1.13
+           Defaults to ``["rigid"]`` instead of
+           ``["center_of_mass", "translation", "rigid", "affine"]``.
 
     static_mask : array, shape (S, R, C) or (R, C), optional
         static image mask that defines which pixels in the static image
@@ -875,7 +1019,7 @@ def register_dwi_series(
     transforms associated with each of the
 
     """
-    pipeline = pipeline or ["center_of_mass", "translation", "rigid", "affine"]
+    pipeline = pipeline or ["rigid"]
     if not optimizer_options:
         optimizer_options = {"gtol": 1e-4, "ftol": 1e-3}
         logger.warning(
@@ -941,9 +1085,7 @@ def register_dwi_series(
     return nib.Nifti1Image(data_array, affine), affine_array
 
 
-motion_correction = partial(
-    register_dwi_series, pipeline=["center_of_mass", "translation", "rigid", "affine"]
-)
+motion_correction = partial(register_dwi_series, pipeline=["rigid"])
 motion_correction.__doc__ = re.sub(
     "Register.*?volume",
     "Apply a motion correction to a DWI dataset (Between-Volumes Motion correction)",

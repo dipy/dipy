@@ -42,6 +42,24 @@ DIPY 1.13.0 changes
 
       reslice(data, affine, zooms, new_zooms=(2, 2, 2))
 
+- ``dipy.align.motion_correction`` and ``dipy.align.register_dwi_series`` (and so
+  ``dipy_correct_motion``) now estimate a rigid transform starting from the
+  identity, instead of running ``["center_of_mass", "translation", "rigid",
+  "affine"]``. Head motion is rigid, the volumes share the scanner grid, and the
+  center of mass of a diffusion-weighted volume is biased by its contrast. Pass
+  the previous pipeline to keep the old behavior::
+
+      motion_correction(data, gtab, affine=affine,
+                        pipeline=["center_of_mass", "translation", "rigid", "affine"])
+
+  ``dipy.align.register_series`` keeps the four-step pipeline as its default.
+
+- ``dipy.align.imaffine.AffineRegistration`` no longer sets the ``static_ss``
+  attribute during ``optimize``. The static scale space is built by the new
+  ``AffineRegistration.prepare_static``, whose output can be passed to
+  ``optimize`` as ``static_levels`` to register several images to the same
+  static image.
+
 **Denoise**
 
 - ``genpca``, ``localpca`` and ``mppca`` take a new ``num_threads`` keyword. The

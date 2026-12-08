@@ -1295,19 +1295,17 @@ class AffineRegistration:
         if self.levels == 0:
             raise ValueError("The iterations sequence cannot be empty")
 
-        self.options = options
+        self.options = None if options is None else dict(options)
         self.method = method
-        if ss_sigma_factor is not None:
-            self.use_isotropic = False
-            self.ss_sigma_factor = ss_sigma_factor
-        else:
-            self.use_isotropic = True
+        self.ss_sigma_factor = ss_sigma_factor
+        self.use_isotropic = ss_sigma_factor is None
+        if self.use_isotropic:
             if factors is None:
                 factors = [4, 2, 1]
             if sigmas is None:
                 sigmas = [3, 1, 0]
-            self.factors = factors
-            self.sigmas = sigmas
+        self.factors = factors
+        self.sigmas = sigmas
 
         self.verbosity = verbosity
 
@@ -1339,6 +1337,7 @@ class AffineRegistration:
         starting_affine,
         static_mask,
         moving_mask,
+        static_levels,
     ):
         r"""Initialize the registration optimizer.
 
@@ -1379,6 +1378,14 @@ class AffineRegistration:
         moving_mask : array, shape (S', R', C') or (R', C'), optional
             moving image mask that defines which pixels in the moving image
             are used to calculate the similarity metric.
+        static_levels : list of tuple or None
+            the output of :meth:`prepare_static` for ``static``. If None, it
+            is computed.
+
+        Returns
+        -------
+        static_levels : list of tuple
+            the per-level static images, see :meth:`prepare_static`.
 
         """
         self.dim = len(static.shape)
@@ -1442,65 +1449,113 @@ class AffineRegistration:
             raise ValueError("Invalid starting_affine matrix")
 
         # Extract information from affine matrices to create the scale space
-        static_direction, static_spacing = get_direction_and_spacings(
-            static_grid2world, self.dim
-        )
         moving_direction, moving_spacing = get_direction_and_spacings(
             moving_grid2world, self.dim
         )
 
-        # Scale the images by min and max values (where mask == 1)
-        if static_mask is not None:
-            smin = np.min(static[static_mask == 1])
-            smax = np.max(static[static_mask == 1])
+        self.moving_ss = _scale_space(
+            moving,
+            grid2world=moving_grid2world,
+            spacing=moving_spacing,
+            mask=moving_mask,
+            use_isotropic=self.use_isotropic,
+            factors=self.factors,
+            sigmas=self.sigmas,
+            levels=self.levels,
+            ss_sigma_factor=self.ss_sigma_factor,
+        )
+        if static_levels is None:
+            static_levels = self.prepare_static(
+                static, static_grid2world=static_grid2world, static_mask=static_mask
+            )
         else:
-            smin, smax = np.min(static), np.max(static)
-        static = (static.astype(np.float64) - smin) / (smax - smin)
-        if moving_mask is not None:
-            mmin = np.min(moving[moving_mask == 1])
-            mmax = np.max(moving[moving_mask == 1])
-        else:
-            mmin, mmax = np.min(moving), np.max(moving)
-        moving = (moving.astype(np.float64) - mmin) / (mmax - mmin)
+            identity = np.eye(self.dim + 1)
+            grid2world = identity if static_grid2world is None else static_grid2world
+            image0, grid2world0, mask0 = static_levels[0]
+            grid2world0 = identity if grid2world0 is None else grid2world0
+            if (
+                len(static_levels) != self.levels
+                or image0.shape != static.shape
+                or (mask0 is None) != (static_mask is None)
+                or not np.allclose(grid2world0, grid2world)
+            ):
+                raise ValueError(
+                    "static_levels does not match the static image, its mask, "
+                    "its grid2world or the number of levels; build it with "
+                    "prepare_static."
+                )
+        return static_levels
 
-        # Build the scale space of the input images
-        if self.use_isotropic:
-            self.moving_ss = IsotropicScaleSpace(
-                moving,
-                self.factors,
-                self.sigmas,
-                image_grid2world=moving_grid2world,
-                input_spacing=moving_spacing,
-                mask0=False,
-            )
+    def prepare_static(self, static, *, static_grid2world=None, static_mask=None):
+        """Build the per-level static images used by :meth:`optimize`.
 
-            self.static_ss = IsotropicScaleSpace(
-                static,
-                self.factors,
-                self.sigmas,
-                image_grid2world=static_grid2world,
-                input_spacing=static_spacing,
-                mask0=False,
-            )
+        :meth:`optimize` calls this for every registration. When many moving
+        images are registered to the same static image, call it once and pass
+        the result to :meth:`optimize` as ``static_levels``. The result is a
+        snapshot: it does not follow later changes to ``static`` or
+        ``static_mask``. It depends on ``factors``, ``sigmas``,
+        ``ss_sigma_factor`` and the number of levels, so it can only be reused
+        with an :class:`AffineRegistration` built with the same settings.
 
-        else:
-            self.moving_ss = ScaleSpace(
-                moving,
-                self.levels,
-                image_grid2world=moving_grid2world,
-                input_spacing=moving_spacing,
-                sigma_factor=self.ss_sigma_factor,
-                mask0=False,
-            )
+        Parameters
+        ----------
+        static : array, shape (S, R, C) or (R, C)
+            the static image.
+        static_grid2world : array, shape (dim+1, dim+1), optional
+            the voxel-to-space transformation associated with the static
+            image. If None, the identity.
+        static_mask : array, shape (S, R, C) or (R, C), optional
+            static image mask that defines which pixels in the static image
+            are used to calculate the similarity metric.
 
-            self.static_ss = ScaleSpace(
-                static,
-                self.levels,
-                image_grid2world=static_grid2world,
-                input_spacing=static_spacing,
-                sigma_factor=self.ss_sigma_factor,
-                mask0=False,
+        Returns
+        -------
+        static_levels : list of tuple
+            for each level of the scale space, from finest (0) to coarsest,
+            ``(image, grid2world, mask)``: the normalized and smoothed static
+            image sampled on that level's grid, the level's voxel-to-space
+            transformation, and the static mask on the same grid (or None).
+        """
+        if static_mask is not None and np.all(static_mask == 0):
+            warn(
+                "static_mask is all zeros, setting to None (which means "
+                "the entire volume will be used)",
+                UserWarning,
+                stacklevel=2,
             )
+            static_mask = None
+        _, spacing = get_direction_and_spacings(static_grid2world, static.ndim)
+        static_ss = _scale_space(
+            static,
+            grid2world=static_grid2world,
+            spacing=spacing,
+            mask=static_mask,
+            use_isotropic=self.use_isotropic,
+            factors=self.factors,
+            sigmas=self.sigmas,
+            levels=self.levels,
+            ss_sigma_factor=self.ss_sigma_factor,
+        )
+        original_shape = static_ss.get_image(0).shape
+        original_grid2world = static_ss.get_affine(0)
+        static_levels = []
+        for level in range(self.levels):
+            level_grid2world = static_ss.get_affine(level)
+            level_map = AffineMap(
+                None,
+                domain_grid_shape=static_ss.get_domain_shape(level),
+                domain_grid2world=level_grid2world,
+                codomain_grid_shape=original_shape,
+                codomain_grid2world=original_grid2world,
+            )
+            image = level_map.transform(static_ss.get_image(level))
+            level_mask = None
+            if static_mask is not None:
+                level_mask = level_map.transform(
+                    static_mask, interpolation="nearest"
+                ).astype(np.int32)
+            static_levels.append((image, level_grid2world, level_mask))
+        return static_levels
 
     @warning_for_keywords()
     def optimize(
@@ -1516,6 +1571,7 @@ class AffineRegistration:
         ret_metric=False,
         static_mask=None,
         moving_mask=None,
+        static_levels=None,
     ):
         r"""Start the optimization process.
 
@@ -1565,6 +1621,10 @@ class AffineRegistration:
         moving_mask : array, shape (S', R', C') or (R', C'), optional
             moving image mask that defines which pixels in the moving image
             are used to calculate the similarity metric.
+        static_levels : list of tuple, optional
+            the output of :meth:`prepare_static` for ``static``,
+            ``static_grid2world`` and ``static_mask``, to reuse it across
+            registrations to the same static image. If None, it is computed.
 
         Returns
         -------
@@ -1576,7 +1636,7 @@ class AffineRegistration:
             the value of the function at the optimal parameters.
 
         """
-        self._init_optimizer(
+        static_levels = self._init_optimizer(
             static,
             moving,
             transform,
@@ -1586,14 +1646,15 @@ class AffineRegistration:
             starting_affine,
             static_mask,
             moving_mask,
+            static_levels,
         )
         del starting_affine  # Now we must refer to self.starting_affine
         del static_mask  # Now we must refer to self.static_mask
         del moving_mask  # Now we must refer to self.moving_mask
 
         # Multi-resolution iterations
-        original_static_shape = self.static_ss.get_image(0).shape
-        original_static_grid2world = self.static_ss.get_affine(0)
+        original_static_shape = static_levels[0][0].shape
+        original_static_grid2world = static_levels[0][1]
         original_moving_shape = self.moving_ss.get_image(0).shape
         original_moving_grid2world = self.moving_ss.get_affine(0)
         affine_map = AffineMap(
@@ -1610,23 +1671,9 @@ class AffineRegistration:
             if self.verbosity >= VerbosityLevels.STATUS:
                 logger.info(f"Optimizing level {level} [max iter: {max_iter}]")
 
-            # Resample the smooth static image to the shape of this level
-            smooth_static = self.static_ss.get_image(level)
-            current_static_shape = self.static_ss.get_domain_shape(level)
-            current_static_grid2world = self.static_ss.get_affine(level)
-            current_affine_map = AffineMap(
-                None,
-                domain_grid_shape=current_static_shape,
-                domain_grid2world=current_static_grid2world,
-                codomain_grid_shape=original_static_shape,
-                codomain_grid2world=original_static_grid2world,
+            current_static, current_static_grid2world, current_static_mask = (
+                static_levels[level]
             )
-            current_static = current_affine_map.transform(smooth_static)
-            current_static_mask = None
-            if self.static_mask is not None:
-                current_static_mask = current_affine_map.transform(
-                    self.static_mask, interpolation="nearest"
-                ).astype(np.int32)
 
             # The moving image is full resolution
             current_moving_grid2world = original_moving_grid2world
@@ -1675,6 +1722,69 @@ class AffineRegistration:
         if ret_metric:
             return affine_map, opt.xopt, opt.fopt
         return affine_map
+
+
+def _scale_space(
+    image,
+    *,
+    grid2world,
+    spacing,
+    mask,
+    use_isotropic,
+    factors,
+    sigmas,
+    levels,
+    ss_sigma_factor,
+):
+    """Normalize an image to [0, 1] and build its scale space.
+
+    Parameters
+    ----------
+    image : array, shape (S, R, C) or (R, C)
+        the image.
+    grid2world : array, shape (dim+1, dim+1)
+        the voxel-to-space transformation associated with the image.
+    spacing : array, shape (dim,)
+        the voxel size of the image.
+    mask : array, shape (S, R, C) or (R, C), or None
+        if given, the normalization range is computed where ``mask == 1``.
+    use_isotropic : bool
+        build an :class:`IsotropicScaleSpace` from ``factors`` and ``sigmas``
+        if True, an anisotropic :class:`ScaleSpace` otherwise.
+    factors : sequence of floats or None
+        scale factors of the isotropic scale space.
+    sigmas : sequence of floats or None
+        smoothing parameters of the isotropic scale space.
+    levels : int
+        number of levels of the anisotropic scale space.
+    ss_sigma_factor : float or None
+        sigma factor of the anisotropic scale space.
+
+    Returns
+    -------
+    scale_space : IsotropicScaleSpace or ScaleSpace
+        the scale space of the normalized image.
+    """
+    values = image[mask == 1] if mask is not None else image
+    vmin, vmax = np.min(values), np.max(values)
+    image = (image.astype(np.float64) - vmin) / (vmax - vmin)
+    if use_isotropic:
+        return IsotropicScaleSpace(
+            image,
+            factors,
+            sigmas,
+            image_grid2world=grid2world,
+            input_spacing=spacing,
+            mask0=False,
+        )
+    return ScaleSpace(
+        image,
+        levels,
+        image_grid2world=grid2world,
+        input_spacing=spacing,
+        sigma_factor=ss_sigma_factor,
+        mask0=False,
+    )
 
 
 def transform_centers_of_mass(static, static_grid2world, moving, moving_grid2world):
