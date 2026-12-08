@@ -1,3 +1,4 @@
+import ctypes
 import logging
 import os
 import re
@@ -13,6 +14,7 @@ if not has_fury:
     pytest.skip("Requires fury>=2.1.0", allow_module_level=True)
 else:
     from fury import window
+    import glfw
 
     from dipy.viz.skyline.render.image import Image3D
     from dipy.viz.skyline.render.renderer import (
@@ -21,6 +23,7 @@ else:
         affine_voxel_sizes,
         create_window,
         format_affine_info,
+        set_drop_callback,
         slice_slider_bounds,
         slice_slider_values_from_state,
         slice_state_from_slider_values,
@@ -231,6 +234,26 @@ def test_create_window_uses_native_snapshot_dimensions():
     finally:
         direct.close()
         skyline.close()
+
+
+@pytest.mark.skipif(not has_imgui, reason="Requires imgui_bundle>=1.93.0")
+def test_set_drop_callback_passes_the_dropped_paths():
+    if not glfw.init():
+        pytest.skip("Requires a display")
+    show_manager = create_window(
+        visualizer_type="standalone", size=(64, 48), title="drop"
+    )
+    try:
+        dropped = []
+        set_drop_callback(show_manager, dropped.append)
+        handle = show_manager.window._window
+        send_drop = glfw.set_drop_callback(handle, None)
+
+        send_drop(handle, 2, (ctypes.c_char_p * 2)(b"a.nii", b"b.nii"))
+
+        assert dropped == [["a.nii", "b.nii"]]
+    finally:
+        show_manager.close()
 
 
 @pytest.mark.skipif(not has_imgui, reason="Requires imgui_bundle>=1.93.0")

@@ -234,8 +234,8 @@ def open_confirmation_dialog(
         Body text shown inside the modal.
     okay_text : str, optional
         Label for the confirm button.
-    cancel_text : str, optional
-        Label for the dismiss button.
+    cancel_text : str or None, optional
+        Label for the dismiss button; None shows only the confirm button.
 
     Returns
     -------
@@ -252,11 +252,9 @@ def open_confirmation_dialog(
     if opened:
         imgui.text(message)
         style = imgui.get_style()
-        button_width = (
-            imgui.calc_text_size(okay_text).x
-            + imgui.calc_text_size(cancel_text).x
-            + (style.frame_padding.x * 2.0)
-        )
+        button_width = imgui.calc_text_size(okay_text).x + (style.frame_padding.x * 2.0)
+        if cancel_text is not None:
+            button_width += imgui.calc_text_size(cancel_text).x
         window_width = imgui.get_window_width()
         imgui.push_style_color(imgui.Col_.button, imgui.get_color_u32(THEME["primary"]))
         imgui.push_style_color(
@@ -267,10 +265,11 @@ def open_confirmation_dialog(
         if imgui.button(okay_text):
             state = "okay"
             imgui.close_current_popup()
-        imgui.same_line(0, 8)
-        if imgui.button(cancel_text):
-            state = "cancel"
-            imgui.close_current_popup()
+        if cancel_text is not None:
+            imgui.same_line(0, 8)
+            if imgui.button(cancel_text):
+                state = "cancel"
+                imgui.close_current_popup()
         imgui.pop_style_color(2)
         imgui.end_popup()
     imgui.pop_style_color(1)

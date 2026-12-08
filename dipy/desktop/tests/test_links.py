@@ -140,6 +140,14 @@ def test_checked_file_refuses_urls(text):
         checked_file(text)
 
 
+@pytest.mark.parametrize("name", ["FA.NII", "fa.Nii.Gz"])
+def test_checked_file_refuses_an_uppercase_extension(tmp_path, name):
+    volume = _touch(tmp_path / name)
+
+    with pytest.raises(ValueError, match="lower case"):
+        checked_file(str(volume))
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="UNC paths only exist on Windows")
 @pytest.mark.parametrize(
     "path", ["//attacker.example/share/fa.nii", "\\\\attacker.example\\share\\fa.nii"]

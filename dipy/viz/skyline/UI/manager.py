@@ -9,6 +9,7 @@ from dipy.viz.skyline.UI.elements import (
     colors_equal,
     dropdown,
     loading,
+    open_confirmation_dialog,
     render_file_dialog,
     render_section_header,
     thin_slider,
@@ -38,6 +39,27 @@ _SH_BASIS_LABELS = (
     "Tournier07 (MRtrix 0.2)",
     "Tournier19 (MRtrix3)",
 )
+_ERROR_TITLE = "Cannot Open Files"
+_MAX_ERROR_LINES = 8
+
+
+def _error_dialog_text(messages):
+    """Join the first error lines of the dialog and count the others.
+
+    Parameters
+    ----------
+    messages : list of str
+        All error lines.
+
+    Returns
+    -------
+    str
+        At most ``_MAX_ERROR_LINES`` lines, then how many were left out.
+    """
+    lines = messages[:_MAX_ERROR_LINES]
+    if len(messages) > len(lines):
+        lines.append(f"... and {len(messages) - len(lines)} more, see the log")
+    return "\n".join(lines)
 
 
 class UIManager:
@@ -166,6 +188,7 @@ class UIWindow:
         self.logo_size = (32, 32)
         self._title_text = "DIPY SKYLINE"
         self._show_loader = False
+        self._error_messages = []
         self._loading_message = "Loading..."
         self.render_callback = render_callback
         if render_callback is None or not isinstance(render_callback, Callable):
@@ -294,8 +317,9 @@ class UIWindow:
         imgui.invisible_button("add_visualization", file_icon_size)
         if imgui.is_item_hovered():
             imgui.set_item_tooltip("Add Visualization")
-        if imgui.is_item_clicked(imgui.MouseButton_.left) or self.request_file_dialog:
-            if self.request_file_dialog:
+        auto_open = self.request_file_dialog and not self._error_messages
+        if imgui.is_item_clicked(imgui.MouseButton_.left) or auto_open:
+            if auto_open:
                 imgui.set_next_window_pos((self.size[0], 0))
             imgui.open_popup("my_popup")
 
@@ -507,6 +531,17 @@ class UIWindow:
         if self._show_loader and not imgui.is_popup_open("LoadingOverlay"):
             imgui.open_popup("LoadingOverlay")
         loading("LoadingOverlay", self._loading_message, self._show_loader)
+        if self._error_messages and not self._show_loader:
+            if not imgui.is_popup_open(_ERROR_TITLE):
+                imgui.open_popup(_ERROR_TITLE)
+            state = open_confirmation_dialog(
+                _ERROR_TITLE,
+                _error_dialog_text(self._error_messages),
+                okay_text="Okay",
+                cancel_text=None,
+            )
+            if state == "okay":
+                self._error_messages = []
 
     def _render_global_slice_controls(self):
         """Draw global axis controls outside the scrolling dataset list."""
@@ -645,6 +680,16 @@ class UIWindow:
         else:
             return
         self.snapshot_callback(snapshot_path)
+
+    def show_error(self, messages):
+        """Queue lines for the modal error dialog.
+
+        Parameters
+        ----------
+        messages : list of str
+            Lines added to those the dialog already holds.
+        """
+        self._error_messages.extend(messages)
 
     def update_loader(self, *, show, message=None):
         """Toggle the modal loading overlay.

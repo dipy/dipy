@@ -259,6 +259,8 @@ filterwarnings = [
     "ignore:.*You do not have FURY installed.*:UserWarning",
     "ignore:.*'where' used without 'out'.*:UserWarning:fury.colormap",
     "ignore:.*Python 3.14 will, by default, filter extracted tar archives.*:DeprecationWarning",
+    # glfw.set_window_icon uses Pillow's deprecated Image.getdata
+    "ignore:Image.Image.getdata is deprecated.*:DeprecationWarning:glfw",
     # pkg_resources (via Ray)
     "ignore:Implementing implicit namespace packages.*:DeprecationWarning",
     "ignore:Deprecated call to `pkg_resources.*:DeprecationWarning",
