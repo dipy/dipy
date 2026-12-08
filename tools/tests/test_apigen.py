@@ -7,8 +7,10 @@ The fixtures below build a throwaway package on disk rather than using
 import importlib
 import importlib.util
 from pathlib import Path
+import re
 import sys
 import textwrap
+import types
 
 import pytest
 
@@ -82,22 +84,30 @@ def fakepkg(tmp_path, monkeypatch):
         """
         from fractions import Fraction as Ratio
 
-        from fakepkg.edge._extra import caller
+        from fakepkg.edge._extra import cached, caller
         from fakepkg.edge.fast import fast_path
         from fakepkg.hidden.tools import hidden_tool
 
-        __all__ = ["Ratio", "caller", "fast_path", "hidden_tool"]
+        __all__ = ["Ratio", "cached", "caller", "fast_path", "hidden_tool"]
         """,
     )
     write(
         root / "edge" / "_extra.py",
         """
+        from functools import lru_cache
+
+
         class _Caller:
             def __call__(self):
                 pass
 
 
         caller = _Caller()
+
+
+        @lru_cache(maxsize=None)
+        def cached():
+            pass
         """,
     )
     write(
@@ -237,6 +247,38 @@ def test_all_fallback_does_not_treat_callable_instances_as_functions(writer):
     functions, _, _ = writer._parse_module_with_import("fakepkg.edge")
 
     assert "caller" not in functions
+
+
+def test_all_fallback_files_wrapped_routines_as_functions(writer):
+    """``lru_cache`` returns a routine that is not a ``FunctionType``."""
+    functions, _, constants = writer._parse_module_with_import("fakepkg.edge")
+
+    assert "cached" in functions
+    assert "cached" not in constants
+
+
+def test_all_fallback_files_cython_functions_as_functions():
+    """Cython functions are neither ``FunctionType`` nor ``BuiltinFunctionType``.
+
+    Needs the compiled ``dipy``, so it is skipped where only ``pytest`` is
+    installed.
+    """
+    distances = pytest.importorskip("dipy.tracking.distances")
+    func = distances.add_3vecs
+    if type(func).__name__ != "cython_function_or_method":
+        pytest.skip(f"add_3vecs is a {type(func).__name__} in this build")
+
+    mod = types.ModuleType("dipy.reexport")
+    mod.__all__ = ["add_3vecs"]
+    mod.add_3vecs = func
+    writer = apigen.ApiDocWriter("dipy", object_skip_patterns=NO_SKIP)
+    writer.module_skip_patterns.append("\\.tracking\\.distances$")
+    assert "dipy.tracking.distances" not in writer.discover_modules()
+
+    functions, classes, constants = writer._parse_all(mod, re.compile("^$"))
+
+    assert functions == ["add_3vecs"]
+    assert classes == constants == []
 
 
 def test_all_fallback_keeps_names_their_home_page_does_not_document(writer):

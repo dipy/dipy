@@ -20,7 +20,7 @@ is an MIT-licensed project.
 import ast
 from functools import partial
 from importlib import import_module
-from inspect import getmodule, ismethod
+from inspect import getmodule, ismethod, isroutine
 import os
 import re
 from types import BuiltinFunctionType, FunctionType, ModuleType
@@ -465,7 +465,7 @@ class ApiDocWriter:
                         continue
                 if isinstance(obj, type):
                     classes.append(name)
-                elif isinstance(obj, (FunctionType, BuiltinFunctionType, partial)):
+                elif isroutine(obj) or isinstance(obj, partial):
                     functions.append(name)
                 else:
                     constants.append(name)
