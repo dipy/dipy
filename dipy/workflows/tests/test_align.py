@@ -1473,3 +1473,151 @@ def test_sucor_flow_observability_and_uncertainty(tmp_path):
         pe_axis=0,
         uncertainty_samples=1,
     )
+    npt.assert_raises(
+        ValueError,
+        SuCorFlow().run,
+        str(fplus),
+        str(fminus),
+        pe_axis=0,
+        pileup_threshold=0.0,
+    )
+    npt.assert_raises(
+        ValueError,
+        SuCorFlow().run,
+        str(fplus),
+        str(fminus),
+        pe_axis=0,
+        bold_pe_direction="invalid",
+    )
+
+
+def test_sucor_flow_eddy_and_validation(tmp_path):
+    npt.assert_equal(SuCorFlow.get_short_name(), "sucor")
+
+    rng = np.random.default_rng(19)
+    shape = (18, 18, 14)
+    base = ndimage.gaussian_filter(rng.standard_normal(shape), 2.5) + 5.0
+    bvals = np.array([0.0, 0.0] + [1000.0] * 6)
+    bvecs = rng.standard_normal((3, 8))
+    bvecs /= np.linalg.norm(bvecs, axis=0)
+    bvecs[:, :2] = 0.0
+    series = np.stack(
+        [base * (1.0 - 0.2 * (b > 0)) + rng.normal(0.0, 0.05, shape) for b in bvals],
+        axis=-1,
+    ).astype(np.float32)
+
+    affine = np.diag([2.0, 2.0, 2.0, 1.0])
+    fplus = tmp_path / "dwi_plus.nii.gz"
+    fminus = tmp_path / "dwi_minus.nii.gz"
+    save_nifti(fplus, series, affine)
+    save_nifti(fminus, series, affine)
+    # Write slightly differing sidecar readout times to cover warning branch
+    (tmp_path / "dwi_plus.json").write_text('{"TotalReadoutTime": 0.05}')
+    (tmp_path / "dwi_minus.json").write_text('{"TotalReadoutTime": 0.06}')
+
+    bval_p = tmp_path / "plus.bval"
+    bvec_p = tmp_path / "plus.bvec"
+    bval_m = tmp_path / "minus.bval"
+    bvec_m = tmp_path / "minus.bvec"
+    np.savetxt(bval_p, bvals[None], fmt="%.1f")
+    np.savetxt(bvec_p, bvecs, fmt="%.6f")
+    np.savetxt(bval_m, bvals[None], fmt="%.1f")
+    np.savetxt(bvec_m, bvecs, fmt="%.6f")
+
+    # Validation errors for eddy options
+    npt.assert_raises(
+        ValueError,
+        SuCorFlow().run,
+        str(fplus),
+        str(fminus),
+        pe_axis=0,
+        eddy=True,
+        bold_file=str(fplus),
+    )
+    npt.assert_raises(
+        ValueError,
+        SuCorFlow().run,
+        str(fplus),
+        str(fminus),
+        pe_axis=0,
+        eddy=True,
+    )
+    npt.assert_raises(
+        ValueError,
+        SuCorFlow().run,
+        str(fplus),
+        str(fminus),
+        pe_axis=0,
+        eddy=True,
+        eddy_iters=0,
+        bvalues_files_plus=str(bval_p),
+        bvectors_files_plus=str(bvec_p),
+        bvalues_files_minus=str(bval_m),
+        bvectors_files_minus=str(bvec_m),
+    )
+
+    # Full SuCorFlow eddy run (with observability enabled)
+    flow = SuCorFlow()
+    flow._force_overwrite = True
+    flow.run(
+        str(fplus),
+        str(fminus),
+        pe_axis=0,
+        skip_refine=True,
+        skip_align_arms=True,
+        skip_harmonize_gain=True,
+        eddy=True,
+        eddy_iters=1,
+        num_threads=1,
+        observability=True,
+        bvalues_files_plus=str(bval_p),
+        bvectors_files_plus=str(bvec_p),
+        bvalues_files_minus=str(bval_m),
+        bvectors_files_minus=str(bvec_m),
+        out_dir=tmp_path / "eddy_out",
+    )
+    out = flow.last_generated_outputs
+    npt.assert_equal(load_nifti_data(out["out_eddy_plus"]).shape, series.shape)
+    npt.assert_equal(load_nifti_data(out["out_eddy_minus"]).shape, series.shape)
+    npt.assert_equal(np.loadtxt(out["out_bvecs_plus"]).shape, (3, 8))
+    npt.assert_equal(np.loadtxt(out["out_bvecs_minus"]).shape, (3, 8))
+    npt.assert_equal(load_nifti_data(out["out_compression"]).shape, shape)
+
+    # 3-D input with eddy=True raises ValueError
+    f3d = tmp_path / "vol3d.nii.gz"
+    save_nifti(f3d, base.astype(np.float32), affine)
+    npt.assert_raises(
+        ValueError,
+        SuCorFlow().run,
+        str(f3d),
+        str(f3d),
+        pe_axis=0,
+        eddy=True,
+        eddy_iters=1,
+        num_threads=1,
+        bvalues_files_plus=str(bval_p),
+        bvectors_files_plus=str(bvec_p),
+        bvalues_files_minus=str(bval_m),
+        bvectors_files_minus=str(bvec_m),
+        out_dir=tmp_path / "eddy_3d",
+    )
+
+    # Grid shape mismatch raises ValueError
+    f_small = tmp_path / "small.nii.gz"
+    save_nifti(f_small, base[:10, :10, :10].astype(np.float32), affine)
+    npt.assert_raises(
+        ValueError,
+        SuCorFlow().run,
+        str(f3d),
+        str(f_small),
+        pe_axis=0,
+    )
+
+    # handle_b0_idx edge cases (no b0s warning, out-of-range fallback)
+    no_b0 = tmp_path / "no_b0.bval"
+    np.savetxt(no_b0, np.array([[1000.0, 1000.0, 1000.0]]))
+    npt.assert_equal(handle_b0_idx(0, no_b0), 0)
+    b0_late = tmp_path / "late_b0.bval"
+    np.savetxt(b0_late, np.array([[1000.0, 0.0, 1000.0]]))
+    npt.assert_equal(handle_b0_idx(0, b0_late), 1)
+    npt.assert_equal(handle_b0_idx(1, None), 1)

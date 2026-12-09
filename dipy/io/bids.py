@@ -513,9 +513,12 @@ def _read_json(*, path):
 def read_sidecar(*, root, path):
     """Read the JSON metadata that applies to a file.
 
-    The inheritance chain is merged from the most distant file to the
+    The BIDS inheritance chain is merged from the most distant file to the
     nearest one, so that nearer keys win. Within one directory level, the
-    file matching the most entities is merged last and wins.
+    file matching the most entities is merged last and wins. If a same-stem
+    ``.json`` file exists next to ``path``, it is merged last so that
+    non-BIDS filenames (such as ``AP_dwi.nii.gz`` beside ``PA_dwi.nii.gz``)
+    still pick up their own sidecar.
 
     Parameters
     ----------
@@ -530,13 +533,29 @@ def read_sidecar(*, root, path):
         Absolute path of the nearest JSON file, None when there is none.
     metadata : dict
         Merged metadata, empty when there is no JSON file.
+
+    See Also
+    --------
+    inherited_files : Return files matching BIDS inheritance for a target path.
+    phase_encoding_info : Collect acquisition metadata for distortion correction.
     """
     suffix = parse_entities(filename=path).get("suffix", "")
     chain = inherited_files(root=root, path=path, suffix=suffix, extension=".json")
 
     metadata = {}
     for candidate in reversed(chain):
-        metadata.update(_read_json(path=candidate))
+        data = _read_json(path=candidate)
+        if isinstance(data, dict):
+            metadata.update(data)
+
+    target = Path(path).resolve()
+    stem, _ = split_extension(filename=target.name)
+    own = target.with_name(f"{stem}.json")
+    if own != target and own.is_file():
+        own_metadata = _read_json(path=own)
+        if isinstance(own_metadata, dict):
+            metadata.update(own_metadata)
+        return str(own), metadata
 
     return (chain[0] if chain else None), metadata
 
@@ -820,7 +839,10 @@ def find_opposite_pe_fmap(*, root, dwi_path, dwi_metadata, entities):
 
 
 def phase_encoding_axis(*, direction):
-    """Voxel axis of a BIDS ``PhaseEncodingDirection``.
+    """Return the voxel axis index of a BIDS ``PhaseEncodingDirection``.
+
+    Parses a BIDS phase-encoding direction string and maps ``'i'``, ``'j'``,
+    or ``'k'`` (with an optional trailing ``'-'``) to its 0-based voxel axis.
 
     Parameters
     ----------
@@ -836,6 +858,10 @@ def phase_encoding_axis(*, direction):
     ------
     ValueError
         If ``direction`` is not a BIDS phase-encoding direction.
+
+    See Also
+    --------
+    phase_encoding_info : Collect acquisition metadata for distortion correction.
     """
     match = re.fullmatch(r"([ijk])-?", str(direction).strip())
     if match is None:
@@ -849,6 +875,10 @@ def phase_encoding_axis(*, direction):
 def phase_encoding_info(*, run):
     """Collect the acquisition metadata a distortion correction would need.
 
+    Extracts keys listed in ``METADATA_KEYS`` from ``run.metadata`` and logs
+    warnings if an opposite-PE fieldmap is present without required sidecar
+    fields.
+
     Parameters
     ----------
     run : DWIRun
@@ -858,6 +888,11 @@ def phase_encoding_info(*, run):
     -------
     dict
         The subset of ``METADATA_KEYS`` present in the run metadata.
+
+    See Also
+    --------
+    phase_encoding_axis : Map a BIDS ``PhaseEncodingDirection`` to an axis index.
+    read_sidecar : Read merged BIDS JSON metadata for a file.
     """
     info = {key: run.metadata[key] for key in METADATA_KEYS if key in run.metadata}
 

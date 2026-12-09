@@ -663,3 +663,87 @@ def test_estimate_uncertainty_observability_and_sampling():
         [2, 2, 2],
         pileup_threshold=0.0,
     )
+
+    # Pre-computed field with explicit noise_sigma and without corr_plus/corr_minus
+    _, _, f_est, info_est = sc.sucor(
+        plus_n, minus_n, [2.0, 2.0, 2.0], return_info=True, **kw
+    )
+    obs_pre = sc.estimate_uncertainty(
+        plus_n,
+        minus_n,
+        [2.0, 2.0, 2.0],
+        field=f_est,
+        info=info_est,
+        n_samples=2,
+        noise_sigma=1.0,
+        seed=5,
+        **kw,
+    )
+    assert obs_pre["noise_sigma"] == 1.0
+    assert obs_pre["field_sd"].shape == plus.shape
+
+    # Edge cases: length-1 PE axis compression and tiny volume noise estimate
+    assert_array_equal(sc.field_compression(np.ones((1, 4, 4)), pe_axis=0), 0.0)
+    assert (
+        sc._noise_sigma_second_diff(np.ones((4, 4, 2)), np.ones((4, 4, 2), bool)) == 0.0
+    )
+    assert (
+        sc._noise_sigma_second_diff(np.ones((4, 4, 4)), np.zeros((4, 4, 4), bool))
+        == 0.0
+    )
+
+
+def test_device_resolution_and_webgpu_error_paths(monkeypatch):
+    assert_raises(ValueError, sc._resolve_device, "tpu")
+    monkeypatch.setattr(sucor_webgpu, "unavailable_reason", lambda: "no gpu")
+    assert_equal(sc._resolve_device("auto"), "cpu")
+    assert_raises(RuntimeError, sc._resolve_device, "webgpu")
+    monkeypatch.setattr(sucor_webgpu, "unavailable_reason", lambda: None)
+    assert_equal(sc._resolve_device("auto"), "webgpu")
+    monkeypatch.undo()
+
+    # WebGPU setup failure modes
+    monkeypatch.setattr(sucor_webgpu, "_STATE", {})
+    monkeypatch.setattr(sucor_webgpu, "have_wgpu", False)
+    assert "not installed" in sucor_webgpu.unavailable_reason()
+
+    class _FakeAdapter:
+        def __init__(self, adapter_type):
+            self.info = {"adapter_type": adapter_type, "device": "FakeCPU"}
+
+    class _FakeGPU:
+        def __init__(self, adapter):
+            self._adapter = adapter
+
+        def request_adapter_sync(self, **kwargs):
+            return self._adapter
+
+    class _FakeWGPU:
+        def __init__(self, adapter):
+            self.gpu = _FakeGPU(adapter)
+
+    monkeypatch.setattr(sucor_webgpu, "have_wgpu", True)
+    monkeypatch.setattr(sucor_webgpu, "wgpu", _FakeWGPU(None))
+    assert "no WebGPU adapter" in sucor_webgpu.unavailable_reason()
+
+    monkeypatch.setattr(sucor_webgpu, "wgpu", _FakeWGPU(_FakeAdapter("cpu")))
+    assert "software" in sucor_webgpu.unavailable_reason()
+
+    assert_raises(
+        ValueError,
+        sucor_webgpu.run_level,
+        np.zeros((2, 5), np.float32),
+        np.zeros((2, 5), np.float32),
+        np.zeros((1, 2, 4), np.float32),
+        sigmas=(1.0, 1.0, 1.0),
+        order=(0, 1, 2),
+        denoise_axes=(0, 1),
+        delta=0.1,
+        max_step=0.1,
+        max_steps=1,
+        momentum=0.9,
+        patience=1,
+        tol=1e-3,
+        denoise_every=1,
+        denoise_iters=3,
+    )

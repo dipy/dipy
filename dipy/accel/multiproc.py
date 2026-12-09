@@ -4,18 +4,20 @@ from multiprocessing import cpu_count
 import os
 import subprocess
 import sys
-from warnings import warn
 
 
 def determine_num_processes(num_processes):
     """Determine the effective number of processes for parallelization.
 
-    - For ``num_processes = None``, return the number of cores from
-      ``cpu_count()``.
+    Uses :func:`get_usable_cpu_affinity` so that CPU affinity limits set by
+    containers, cgroups, or job schedulers (such as SLURM) are respected.
+
+    - For ``num_processes = None``, return the number of usable CPU cores.
     - For ``num_processes > 0``, return this value.
-    - For ``num_processes < 0``, return ``cpu_count() + num_processes + 1``, so
-      ``num_processes = -1`` uses all cores.
-    - For ``num_processes = 0``, raise a ValueError.
+    - For ``num_processes < 0``, return the number of usable CPU cores minus
+      ``abs(num_processes) - 1`` (clamped to at least 1). In particular,
+      ``num_processes = -1`` uses all usable cores.
+    - For ``num_processes = 0``, raise a ``ValueError``.
 
     Parameters
     ----------
@@ -25,7 +27,18 @@ def determine_num_processes(num_processes):
     Returns
     -------
     int
-        Number of processes to use.
+        Effective number of processes to spawn.
+
+    Raises
+    ------
+    TypeError
+        If ``num_processes`` is neither an ``int`` nor ``None``.
+    ValueError
+        If ``num_processes`` is ``0``.
+
+    See Also
+    --------
+    get_usable_cpu_affinity : Return the CPU core IDs available to this process.
     """
     if not isinstance(num_processes, int) and num_processes is not None:
         raise TypeError("num_processes must be an int or None")
@@ -33,15 +46,11 @@ def determine_num_processes(num_processes):
     if num_processes == 0:
         raise ValueError("num_processes cannot be 0")
 
-    try:
-        if num_processes is None:
-            return cpu_count()
+    if num_processes is None:
+        return len(get_usable_cpu_affinity())
 
-        if num_processes < 0:
-            return max(1, cpu_count() + num_processes + 1)
-    except NotImplementedError:
-        warn("Cannot determine number of cores. Using only 1.", stacklevel=2)
-        return 1
+    if num_processes < 0:
+        return max(1, len(get_usable_cpu_affinity()) + num_processes + 1)
 
     return num_processes
 
@@ -57,8 +66,12 @@ def get_usable_cpu_affinity():
 
     Returns
     -------
-    cpus : set of int
-        Usable core IDs. Never empty.
+    set of int
+        Usable CPU core IDs (never empty).
+
+    See Also
+    --------
+    determine_num_processes : Resolve an effective process count.
     """
     # Native Unix/Linux affinity, honours cgroups and taskset.
     if hasattr(os, "sched_getaffinity"):

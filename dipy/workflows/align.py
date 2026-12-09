@@ -1,4 +1,3 @@
-import json
 from pathlib import Path
 from warnings import warn
 
@@ -1240,30 +1239,22 @@ class BundleWarpFlow(Workflow):
         np.save(Path(out_dir) / out_matched_pairs, mp)
 
 
-def _sidecar_metadata(*, nifti_path):
-    """Metadata of the JSON sidecars that apply to ``nifti_path``.
+def _readout_time(*, nifti_path):
+    """Read TotalReadoutTime (s) from the BIDS JSON sidecar of a NIfTI file.
 
-    The BIDS inheritance within the folder of the file, with the JSON file of
-    the same name read last: for names that are not BIDS, such as
-    ``AP_dwi.nii.gz`` next to ``PA_dwi.nii.gz``, the inheritance alone cannot
-    tell the two sidecars apart."""
+    Parameters
+    ----------
+    nifti_path : str or Path
+        Path to the NIfTI image.
+
+    Returns
+    -------
+    float or None
+        Total readout time in seconds, or None if no sidecar or numeric value
+        is present.
+    """
     path = Path(nifti_path).resolve()
     _, metadata = read_sidecar(root=path.parent, path=path)
-    own = path.with_name(path.name.split(".nii")[0] + ".json")
-    if own.is_file():
-        try:
-            own_metadata = json.loads(own.read_text())
-        except (OSError, ValueError):
-            own_metadata = None
-        if isinstance(own_metadata, dict):
-            metadata.update(own_metadata)
-    return metadata
-
-
-def _readout_time(*, nifti_path):
-    """TotalReadoutTime (s) from the BIDS JSON sidecar of ``nifti_path``, or
-    None if there is no sidecar or it has no numeric value."""
-    metadata = _sidecar_metadata(nifti_path=nifti_path)
     try:
         return float(metadata["TotalReadoutTime"])
     except (KeyError, TypeError, ValueError):
@@ -1271,9 +1262,20 @@ def _readout_time(*, nifti_path):
 
 
 def _sidecar_pe_axis(*, nifti_path):
-    """Phase-encoding axis in the BIDS JSON sidecar of ``nifti_path``, or None
-    if there is no sidecar or it does not give one."""
-    metadata = _sidecar_metadata(nifti_path=nifti_path)
+    """Read the phase-encoding axis from the BIDS JSON sidecar of a NIfTI file.
+
+    Parameters
+    ----------
+    nifti_path : str or Path
+        Path to the NIfTI image.
+
+    Returns
+    -------
+    int or None
+        Voxel axis index (0, 1, or 2), or None if no sidecar gives one.
+    """
+    path = Path(nifti_path).resolve()
+    _, metadata = read_sidecar(root=path.parent, path=path)
     # dcm2niix writes PhaseEncodingAxis when it cannot tell the polarity
     for key in ("PhaseEncodingDirection", "PhaseEncodingAxis"):
         if metadata.get(key):
@@ -1282,8 +1284,18 @@ def _sidecar_pe_axis(*, nifti_path):
 
 
 def _header_pe_axis(*, nifti_path):
-    """Phase-encoding axis in the header of ``nifti_path`` (the phase
-    dimension of the NIfTI ``dim_info`` field), or None if it is not set."""
+    """Read the phase-encoding axis from the NIfTI header ``dim_info`` field.
+
+    Parameters
+    ----------
+    nifti_path : str or Path
+        Path to the NIfTI image.
+
+    Returns
+    -------
+    int or None
+        Phase-encoding dimension index (0, 1, or 2), or None if unset.
+    """
     get_dim_info = getattr(nib.load(nifti_path).header, "get_dim_info", None)
     return None if get_dim_info is None else get_dim_info()[1]
 
@@ -1349,7 +1361,23 @@ def _check_same_grid(img, other, *, tol_mm=0.1):
 
     SuCor pairs voxels by index, so the grid corners must agree within
     ``tol_mm``, which absorbs header rounding but not a real shift. Affines
-    are taken in mm, so other declared spatial units are refused."""
+    are taken in mm, so other declared spatial units are refused.
+
+    Parameters
+    ----------
+    img : nibabel.spatialimages.SpatialImage
+        Reference NIfTI image.
+    other : nibabel.spatialimages.SpatialImage
+        Image to validate against ``img``.
+    tol_mm : float, optional
+        Maximum allowed corner distance in millimetres.
+
+    Raises
+    ------
+    ValueError
+        If spatial units are not millimetres, spatial shapes differ, or voxel
+        grid corners differ by more than ``tol_mm``.
+    """
     for im in (img, other):
         unit = im.header.get_xyzt_units()[0]
         if unit not in ("mm", "unknown"):
@@ -1372,12 +1400,30 @@ def _check_same_grid(img, other, *, tol_mm=0.1):
 
 
 def _readout_scale(*, t_estimate, t_apply):
-    """Factor between a SuCor field and the same field for data with another
-    EPI total readout time.
+    """Return the readout-time scale factor between two EPI acquisitions.
 
     The displacement in voxels scales linearly with the readout time, so a
     field estimated on one acquisition and applied to another is multiplied
-    by ``t_apply / t_estimate``. Both None gives 1 (no rescaling)."""
+    by ``t_apply / t_estimate``. Both None gives 1.0 (no rescaling).
+
+    Parameters
+    ----------
+    t_estimate : float or None
+        Total readout time (s) of the pair used to estimate the field.
+    t_apply : float or None
+        Total readout time (s) of the data the field is applied to.
+
+    Returns
+    -------
+    float
+        Multiplicative scale factor ``t_apply / t_estimate``, or ``1.0`` when
+        both inputs are None.
+
+    Raises
+    ------
+    ValueError
+        If only one readout time is known or either value is non-positive.
+    """
     if t_estimate is None and t_apply is None:
         return 1.0
     if t_estimate is None or t_apply is None:
@@ -1397,8 +1443,33 @@ def _readout_scale(*, t_estimate, t_apply):
 
 
 class SuCorFlow(Workflow):
+    """Workflow for SuCor susceptibility and eddy-current distortion correction.
+
+    Wraps :func:`dipy.align.sucor.sucor` and
+    :func:`dipy.align.sucor_eddy.eddy_correct_pair` for CLI execution via
+    ``dipy_correct_sucor``.
+
+    See Also
+    --------
+    dipy.align.sucor.sucor : Core susceptibility distortion correction.
+    dipy.align.sucor_eddy.eddy_correct_pair : Paired eddy and motion correction.
+    """
+
     @classmethod
     def get_short_name(cls):
+        """Return the short workflow identifier.
+
+        Used by DIPY's workflow runner to construct default output names.
+
+        Returns
+        -------
+        str
+            Short name ``'sucor'``.
+
+        See Also
+        --------
+        SuCorFlow.run : Execute the SuCor workflow.
+        """
         return "sucor"
 
     def run(
@@ -1461,33 +1532,33 @@ class SuCorFlow(Workflow):
 
         Parameters
         ----------
-        input_files_plus : string or Path
+        input_files_plus : str or Path
             Path to the PE+ (blip-up) series or fieldmap. This path may
             contain wildcards to process multiple inputs at once.
-        input_files_minus : string or Path
+        input_files_minus : str or Path
             Path to the PE- (blip-down) series or fieldmap, one per PE+ input,
             on the PE+ grid within 0.1 mm, with affines in mm.
-        bold_file : string or Path, optional
-            fMRI only: path to the BOLD series to correct, on the fieldmap
-            grid. If given, only the BOLD series is corrected. It is a single
-            file, used with every input pair.
-        bold_pe_direction : string, optional
-            fMRI only: PE polarity of the BOLD series, 'plus' (as
+        bold_file : str or Path, optional
+            Path to the fMRI BOLD series to correct, on the fieldmap grid.
+            If given, only the BOLD series is corrected. It is a single file,
+            used with every input pair.
+        bold_pe_direction : str, optional
+            Phase-encoding polarity of the fMRI BOLD series, 'plus' (as
             ``input_files_plus``) or 'minus'. The series is taken to lie in
             the head pose of the input of that polarity.
         bold_jacobian : bool, optional
-            fMRI only: keep the Jacobian factor when the BOLD series is
-            resampled, which conserves the signal sum along PE. This suits a
-            spin-echo BOLD series. By default the factor is left out, because
-            gradient-echo signal is not conserved under the distortion.
+            If True, keep the Jacobian factor when the BOLD series is
+            resampled, which conserves the signal sum along PE (appropriate
+            for spin-echo BOLD). By default the factor is omitted because
+            gradient-echo signal is not conserved under distortion.
         pe_axis : int, optional
             Phase-encoding axis of the voxel array (0, 1 or 2). If neither
             ``pe_axis`` nor ``pe_direction`` is given, the axis is read from
             the BIDS JSON sidecars of the pair (``PhaseEncodingDirection``,
             ``PhaseEncodingAxis``) and, without them, from the NIfTI headers
-            (the phase dimension of
-            ``dim_info``). It is an error if none of these gives it.
-        pe_direction : string, optional
+            (the phase dimension of ``dim_info``). It is an error if none of
+            these gives it.
+        pe_direction : str, optional
             Phase-encoding direction as BIDS writes it in
             ``PhaseEncodingDirection``: 'i', 'j' or 'k', with or without a
             trailing '-'. If given, it sets the phase-encoding axis in place
@@ -1511,7 +1582,7 @@ class SuCorFlow(Workflow):
         tau : float, optional
             Edge knee of the field regularization, in units of the field
             noise across PE. Lower gives a sharper, noisier field.
-        interpolation : string, optional
+        interpolation : str, optional
             Interpolation of the correction along PE: 'linear', or 'cubic'
             (monotone cubic, sharper). Both conserve the signal sum along
             each PE line.
@@ -1535,17 +1606,17 @@ class SuCorFlow(Workflow):
         eddy_iters : int, optional
             With ``eddy``: number of rounds in which every volume is predicted
             from the others and corrected against its prediction.
-        bvalues_files_plus : string or Path, optional
-            b-values file of ``input_files_plus``. ``eddy`` needs it; without
-            ``eddy`` it is used to check ``b0_ref``.
-        bvectors_files_plus : string or Path, optional
-            With ``eddy``: b-vectors file of ``input_files_plus``.
-        bvalues_files_minus : string or Path, optional
-            b-values file of ``input_files_minus``. ``eddy`` needs it; without
-            ``eddy`` it is used to check ``b0_ref``.
-        bvectors_files_minus : string or Path, optional
-            With ``eddy``: b-vectors file of ``input_files_minus``.
-        device : string, optional
+        bvalues_files_plus : str or Path, optional
+            Path to the b-values file of ``input_files_plus``. Required for
+            ``eddy``; without ``eddy`` it is used to check ``b0_ref``.
+        bvectors_files_plus : str or Path, optional
+            With ``eddy``: path to the b-vectors file of ``input_files_plus``.
+        bvalues_files_minus : str or Path, optional
+            Path to the b-values file of ``input_files_minus``. Required for
+            ``eddy``; without ``eddy`` it is used to check ``b0_ref``.
+        bvectors_files_minus : str or Path, optional
+            With ``eddy``: path to the b-vectors file of ``input_files_minus``.
+        device : str, optional
             Where the field refinement runs: 'cpu', 'webgpu' (a GPU, with
             the wgpu package) or 'auto' (the GPU where one is found).
         num_threads : int, optional
@@ -1563,44 +1634,49 @@ class SuCorFlow(Workflow):
             ``out_pileup_mask`` (default 0.85).
         uncertainty_seed : int, optional
             Random seed for noise perturbations when ``uncertainty_samples >= 2``.
-        out_dir : string or Path, optional
+        out_dir : str or Path, optional
             Output directory.
-        out_plus : string, optional
+        out_plus : str, optional
             Name of the corrected PE+ series. Corrected series keep the header
             (e.g. TR) of their input.
-        out_minus : string, optional
+        out_minus : str, optional
             Name of the corrected PE- series. It stays in the PE- run's frame.
-        out_bold : string, optional
+        out_bold : str, optional
             Name of the corrected BOLD series (fMRI).
-        out_field : string, optional
+        out_field : str, optional
             Name of the displacement field (voxels along PE) applied to the
             PE+ data, or to the BOLD series.
-        out_jacobian : string, optional
+        out_jacobian : str, optional
             Name of the Jacobian map ``1 + du/dx_PE`` (``1 - du/dx_PE`` for a
             'minus' BOLD series); values <= 0 mark folding.
-        out_eddy_plus : string, optional
+        out_eddy_plus : str, optional
             With ``eddy``: name of the corrected PE+ series.
-        out_eddy_minus : string, optional
+        out_eddy_minus : str, optional
             With ``eddy``: name of the corrected PE- series, on the PE+ grid.
-        out_bvecs_plus : string, optional
+        out_bvecs_plus : str, optional
             With ``eddy``: name of the b-vectors of the PE+ series, rotated by
             the motion of each volume.
-        out_bvecs_minus : string, optional
+        out_bvecs_minus : str, optional
             With ``eddy``: name of the rotated b-vectors of the PE- series.
-        out_compression : string, optional
+        out_compression : str, optional
             With ``observability`` or ``uncertainty_samples >= 2``: name of the
             one-sided maximum PE compression map of the applied field.
-        out_pileup_mask : string, optional
+        out_pileup_mask : str, optional
             With ``observability`` or ``uncertainty_samples >= 2``: name of the
             binary pile-up mask where compression >= ``pileup_threshold``.
-        out_misfit : string, optional
+        out_misfit : str, optional
             With ``observability`` or ``uncertainty_samples >= 2``: name of the
             smoothed relative residual between corrected opposite-PE b0 images,
             in the frame of ``input_files_plus``.
-        out_field_sd : string, optional
+        out_field_sd : str, optional
             With ``uncertainty_samples >= 2``: name of the per-voxel field
             standard deviation map (voxels), in the frame of
             ``input_files_plus``.
+
+        See Also
+        --------
+        dipy.align.sucor.sucor : Core susceptibility distortion correction.
+        dipy.align.sucor_eddy.eddy_correct_pair : Paired eddy and motion correction.
         """
         if bold_pe_direction not in ("plus", "minus"):
             raise ValueError(
@@ -1843,6 +1919,53 @@ class SuCorFlow(Workflow):
         num_threads,
         applied_field=None,
     ):
+        """Compute and save observability and field-uncertainty maps if requested.
+
+        Parameters
+        ----------
+        data_plus, data_minus : ndarray
+            Input PE+ and PE- volumes or series.
+        voxel_size : sequence of 3 floats
+            Voxel sizes in millimetres.
+        affine : ndarray, shape (4, 4)
+            Voxel-to-world affine for saved maps.
+        field : ndarray, shape (X, Y, Z)
+            Estimated displacement field in the PE+ frame.
+        corr_plus, corr_minus : ndarray or None
+            Corrected PE+ and PE- images when already computed.
+        info : dict
+            Diagnostics dictionary returned by :func:`dipy.align.sucor.sucor`.
+        pe_axis : int
+            Phase-encoding axis of the voxel array.
+        b0_ref : int or tuple of int, optional
+            Reference volume index or pair of indices.
+        observability : bool
+            Whether to save compression, pile-up mask and misfit maps.
+        uncertainty_samples : int
+            Number of noise-perturbed solves (0 to skip, or >= 2).
+        pileup_threshold : float
+            Compression threshold in ``(0, 1]`` for the binary pile-up mask.
+        uncertainty_seed : int
+            Random seed for noise perturbations.
+        unc_out : tuple of 4 paths
+            Output paths ``(out_compression, out_pileup_mask, out_misfit,
+            out_field_sd)``.
+        tau : float
+            Edge knee passed to :func:`dipy.align.sucor.estimate_uncertainty`.
+        refine, align_arms, harmonize_gain : bool
+            Stage flags passed to :func:`dipy.align.sucor.estimate_uncertainty`.
+        field_scale : float
+            Readout-time scale factor.
+        interpolation : str
+            Pullback interpolation order ('linear' or 'cubic').
+        device : str
+            Execution device ('cpu', 'webgpu', or 'auto').
+        num_threads : int or None
+            Number of CPU threads.
+        applied_field : ndarray, shape (X, Y, Z), optional
+            Field actually applied (e.g., PE- frame field for a minus BOLD
+            series), used to compute compression and pile-up maps.
+        """
         if not (observability or uncertainty_samples >= 2):
             return
         ocomp, opileup, omisfit, ofield_sd = unc_out
@@ -1931,11 +2054,17 @@ class SuCorFlow(Workflow):
             CPU threads of SuCor and worker processes of the eddy correction.
         sucor_kwargs : dict
             Other arguments of :func:`dipy.align.sucor.sucor`.
-        observability, uncertainty_samples, pileup_threshold, uncertainty_seed
-            As in :meth:`run`.
-        unc_out : tuple of str or None
+        observability : bool, optional
+            Whether to save observability maps.
+        uncertainty_samples : int, optional
+            Number of noise-perturbed solves (0 or >= 2).
+        pileup_threshold : float, optional
+            Compression threshold for the binary pile-up mask.
+        uncertainty_seed : int, optional
+            Random seed for noise perturbations.
+        unc_out : tuple of str or None, optional
             Output names of the observability and uncertainty maps.
-        hdrs : tuple of nifti header
+        hdrs : tuple of Nifti1Header
             Headers of the PE+ and PE- series, which keep their timing in the
             corrected series; both are saved on the PE+ grid.
         """

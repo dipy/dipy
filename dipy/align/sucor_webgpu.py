@@ -56,10 +56,24 @@ _STATE = {}  # the device and its compiled kernels, made at the first use
 
 
 def _setup():
-    """The WebGPU device and the pipeline of each kernel.
+    """Create and cache the WebGPU device and compute pipelines.
 
-    They are kept once made. A failure is not kept: an adapter that could not
-    be reached once may be there at the next call."""
+    Pipelines are cached once created. Failures are not cached so a later
+    call can succeed if a GPU adapter becomes available.
+
+    Returns
+    -------
+    device : wgpu.GPUDevice
+        Initialized WebGPU logical device.
+    pipelines : dict of str to wgpu.GPUComputePipeline
+        Compiled compute pipeline for each entry point in ``PASSES``.
+
+    Raises
+    ------
+    RuntimeError
+        If ``wgpu`` is not installed, no hardware adapter is found, or shader
+        compilation fails.
+    """
     if "device" in _STATE:
         return _STATE["device"], _STATE["pipelines"]
     if not have_wgpu:
@@ -98,13 +112,20 @@ def _setup():
 
 
 def unavailable_reason():
-    """Why SuCor cannot run on WebGPU here, or None if it can.
+    """Return why SuCor cannot run on WebGPU here, or None if available.
+
+    Attempts to initialize a hardware WebGPU adapter and compile SuCor's
+    compute shaders, returning a human-readable error message on failure.
 
     Returns
     -------
-    reason : str or None
+    str or None
         None when a hardware WebGPU adapter was found and the kernels
-        compiled.
+        compiled; otherwise the reason WebGPU cannot be used.
+
+    See Also
+    --------
+    run_level : Execute one Stage-4 fluid-refinement level on WebGPU.
     """
     try:
         _setup()
@@ -114,15 +135,38 @@ def unavailable_reason():
 
 
 def _gaussian_taps(sigma):
-    """Center and one side of the Gaussian weights of
-    ``scipy.ndimage.gaussian_filter1d`` (truncated at 4 sigma)."""
+    """Compute one-sided normalized 1-D Gaussian filter taps.
+
+    Matches the kernel of ``scipy.ndimage.gaussian_filter1d`` truncated at
+    four standard deviations.
+
+    Parameters
+    ----------
+    sigma : float
+        Standard deviation of the Gaussian kernel in voxels.
+
+    Returns
+    -------
+    ndarray, shape (radius + 1,), float32
+        Center tap followed by the positive-offset taps.
+    """
     r = int(4.0 * sigma + 0.5)
     k = np.exp(-0.5 / (sigma * sigma) * np.arange(-r, r + 1, dtype=np.float64) ** 2)
     return (k / k.sum())[r:].astype(np.float32)
 
 
 class _Level:
-    """Buffers and passes of one level on the GPU."""
+    """GPU buffers and compute passes for one Stage-4 refinement level.
+
+    Parameters
+    ----------
+    device : wgpu.GPUDevice
+        Active WebGPU logical device.
+    pipelines : dict of str to wgpu.GPUComputePipeline
+        Compiled compute pipelines keyed by WGSL entry point.
+    shape : tuple of 3 ints
+        PE-last volume shape ``(s0, s1, n)``.
+    """
 
     def __init__(self, device, pipelines, shape):
         self.device, self.pipelines = device, pipelines
@@ -132,6 +176,22 @@ class _Level:
         self.buffers = []
 
     def buffer(self, *, data=None, nbytes=None, usage="STORAGE | COPY_SRC | COPY_DST"):
+        """Allocate a GPU buffer, optionally initialized from host data.
+
+        Parameters
+        ----------
+        data : array-like, optional
+            Host array whose bytes are uploaded to the new buffer.
+        nbytes : int, optional
+            Size in bytes when ``data`` is None (clamped to at least 4).
+        usage : str or int, optional
+            WebGPU buffer usage flags.
+
+        Returns
+        -------
+        wgpu.GPUBuffer
+            Allocated GPU buffer tracked for cleanup by :meth:`close`.
+        """
         if data is None:
             buf = self.device.create_buffer(size=max(int(nbytes), 4), usage=usage)
         else:
@@ -142,15 +202,41 @@ class _Level:
         return buf
 
     def grid(self, count):
-        """2-D dispatch size for ``count`` invocations, and the invocations
-        per row of it."""
+        """Compute a 2-D workgroup dispatch grid for ``count`` invocations.
+
+        Parameters
+        ----------
+        count : int
+            Total number of shader invocations required.
+
+        Returns
+        -------
+        dispatch : tuple of 3 ints
+            Workgroup counts ``(x, y, 1)`` respecting the 65535 per-axis limit.
+        row : int
+            Number of invocations per row (``x * WORKGROUP``).
+        """
         groups = -(-count // WORKGROUP)
         x = min(max(groups, 1), 65535)
         return (x, -(-groups // x), 1), x * WORKGROUP
 
     def params(self, count, **values):
-        """Uniform buffer of a pass over ``count`` invocations, and its
-        dispatch size."""
+        """Create a uniform parameter buffer and dispatch grid for a pass.
+
+        Parameters
+        ----------
+        count : int
+            Number of shader invocations for the pass.
+        **values : dict
+            Field overrides written into the ``PARAMS`` structured array.
+
+        Returns
+        -------
+        buf : wgpu.GPUBuffer
+            Uniform buffer holding the packed ``PARAMS`` struct.
+        grid : tuple of 3 ints
+            Workgroup dispatch dimensions ``(x, y, 1)``.
+        """
         grid, row = self.grid(count)
         p = np.zeros((), dtype=PARAMS)
         p["s0"], p["s1"], p["n"] = self.shape
@@ -160,9 +246,25 @@ class _Level:
         return self.buffer(data=p, usage="UNIFORM | COPY_DST"), grid
 
     def bind(self, name, resources):
-        """(pipeline, bind group, dispatch size) of the pass ``name`` with the
-        buffers ``resources``; ``resources["params"]`` is ``params``'s
-        result."""
+        """Bind buffers to a named compute pipeline.
+
+        Parameters
+        ----------
+        name : str
+            Entry-point name in ``PASSES``.
+        resources : dict
+            Mapping from binding names to GPU buffers; ``resources["params"]``
+            is the ``(buffer, grid)`` tuple returned by :meth:`params`.
+
+        Returns
+        -------
+        pipeline : wgpu.GPUComputePipeline
+            Compiled compute pipeline.
+        group : wgpu.GPUBindGroup
+            Bind group attaching ``resources`` at group index 0.
+        grid : tuple of 3 ints
+            Workgroup dispatch dimensions ``(x, y, 1)``.
+        """
         pipeline = self.pipelines[name]
         params, grid = resources["params"]
         entries = [
@@ -178,6 +280,14 @@ class _Level:
         return pipeline, group, grid
 
     def run(self, passes):
+        """Encode and submit a sequence of compute passes to the GPU queue.
+
+        Parameters
+        ----------
+        passes : sequence of tuple
+            Sequence of ``(pipeline, bind_group, grid)`` tuples from
+            :meth:`bind`.
+        """
         encoder = self.device.create_command_encoder()
         for pipeline, group, grid in passes:
             cpass = encoder.begin_compute_pass()
@@ -188,10 +298,25 @@ class _Level:
         self.device.queue.submit([encoder.finish()])
 
     def read(self, buf, count):
+        """Read ``count`` float32 elements back from a GPU buffer.
+
+        Parameters
+        ----------
+        buf : wgpu.GPUBuffer
+            Source GPU buffer with ``COPY_SRC`` usage.
+        count : int
+            Number of float32 elements to read.
+
+        Returns
+        -------
+        ndarray, shape (count,), float32
+            Host view of the buffer contents.
+        """
         data = self.device.queue.read_buffer(buf, size=4 * count)
         return np.frombuffer(data, dtype=np.float32)
 
     def close(self):
+        """Destroy all GPU buffers allocated by this level."""
         for buf in self.buffers:
             buf.destroy()
 
@@ -214,7 +339,11 @@ def run_level(
     denoise_iters,
     denoise_dt=0.2,
 ):
-    """Fluid-regularized descent of one level on the GPU.
+    """Run fluid-regularized descent for one Stage-4 level on the GPU.
+
+    Executes the CDF-SSD residual, field gradient, Gaussian step smoothing,
+    heavy-ball momentum update, and periodic Perona-Malik denoising passes in
+    float32 on WebGPU until early stopping or ``max_steps``.
 
     Parameters
     ----------
@@ -256,6 +385,10 @@ def run_level(
         Mean squared difference at the start and at the last step.
     nit : int
         Steps run.
+
+    See Also
+    --------
+    unavailable_reason : Check whether WebGPU is available for SuCor.
     """
     if denoise_iters % 2:
         raise ValueError("denoise_iters must be even")

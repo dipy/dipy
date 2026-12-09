@@ -157,3 +157,26 @@ def test_threadpool_controller():
     with controller.limit(limits=1, user_api="blas"):
         for lib in controller.select(user_api="blas").lib_controllers:
             assert lib.num_threads == 1
+
+
+def test_blas_single_thread():
+    from concurrent.futures import ThreadPoolExecutor
+
+    controller = para.threadpool_controller()
+    before = [
+        lib.num_threads for lib in controller.select(user_api="blas").lib_controllers
+    ]
+
+    def worker(_):
+        with para.blas_single_thread(), para.blas_single_thread():
+            for lib in controller.select(user_api="blas").lib_controllers:
+                assert lib.num_threads == 1
+        return True
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert all(pool.map(worker, range(8)))
+
+    after = [
+        lib.num_threads for lib in controller.select(user_api="blas").lib_controllers
+    ]
+    assert after == before
