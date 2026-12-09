@@ -436,6 +436,19 @@ def test_bvecs_follow_the_rotation_of_their_volume():
     )  # fmt: skip
 
 
+def test_lone_b0_is_not_moved():
+    # predicted from the DWIs alone, a lone b0 was warped to their contrast
+    shape = (24, 24, 16)
+    bvals = np.array([0.0] + [1000.0] * 6)
+    rng = np.random.default_rng(5)
+    bvecs = rng.standard_normal((3, 7))
+    series = _dwi_series(shape, bvals)
+    corrected, _, _ = sucor_eddy.eddy_correct_series(
+        series, bvals, bvecs, np.zeros(shape), 0, n_iter=1, num_processes=1
+    )
+    assert_allclose(corrected[..., 0], series[..., 0], atol=1e-3)
+
+
 def test_pair_puts_the_minus_series_on_the_plus_grid():
     shape, vox = (24, 24, 16), [1.25, 1.25, 1.25]
     bvals = np.array([0.0, 0.0] + [1000.0] * 4)
@@ -715,7 +728,7 @@ def test_eddy_series_and_pair_inprocess_options():
         "field_model": "linear",
     }
     vol_c, R, mean_u = sucor_eddy._correct_volume(
-        ctx, series[..., 2], series[..., 2], None
+        ctx, series[..., 2], series[..., 2], None, False
     )
     assert_equal(vol_c.shape, base.shape)
     assert_equal(R.shape, (3, 3))
