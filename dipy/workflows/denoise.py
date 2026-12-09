@@ -751,10 +751,10 @@ class GibbsRingingFlow(Workflow):
         n_points : int, optional
             Number of neighbour points to access local TV (see note).
         num_processes : int or None, optional
-            Split the calculation to a pool of children processes. Only
-            applies to 3D or 4D `data` arrays. Default is 1. If < 0 the maximal
-            number of cores minus ``num_processes + 1`` is used (enter -1 to
-            use as many cores as possible). 0 raises an error.
+            Number of threads that process stacks of slices. Only applies to
+            3D or 4D `data` arrays. If < 0 the maximal number of cores minus
+            ``num_processes + 1`` is used (enter -1 to use as many cores as
+            possible). 0 raises an error.
         out_dir : string or Path, optional
             Output directory.
         out_unring : string, optional

@@ -64,6 +64,20 @@ DIPY 1.13.0 changes
 - ``threadpoolctl>=3.5.0`` is a new required dependency. It limits BLAS to one
   thread inside the multithreaded kernel.
 
+- ``gibbs_removal`` processes stacks of slices at once, and ``num_processes``
+  now sets a number of threads instead of child processes. Results do not depend
+  on ``num_processes``; with some SciPy builds they differ from previous releases
+  by floating-point round-off. It no longer sets the global ``multiprocessing``
+  start method to ``'spawn'``.
+
+- ``gibbs_removal`` corrects unsigned integer data (e.g. ``uint16``) in floating
+  point. Previous releases computed its differences in unsigned arithmetic, which
+  wrapped around and returned corrupted values.
+
+- ``gibbs_removal`` raises ``ValueError`` when an image is smaller than
+  ``n_points + 1`` along an in-plane axis. Previous releases failed with an
+  ``IndexError`` or, for 2-pixel images, ran without error.
+
 **Workflows**
 
 - ``dipy_denoise_mppca``, ``dipy_denoise_lpca`` and ``dipy_denoise`` take

@@ -1,5 +1,12 @@
 import numpy as np
-from numpy.testing import assert_, assert_array_almost_equal, assert_raises
+from numpy.testing import (
+    assert_,
+    assert_allclose,
+    assert_array_almost_equal,
+    assert_array_equal,
+    assert_raises,
+)
+import pytest
 
 from dipy.denoise.gibbs import (
     _gibbs_removal_1d,
@@ -7,6 +14,7 @@ from dipy.denoise.gibbs import (
     _image_tv,
     gibbs_removal,
 )
+from dipy.testing.decorators import set_random_number_generator
 
 
 def setup_module():
@@ -105,6 +113,32 @@ def test_gibbs_2d():
     assert_array_almost_equal(image_cor2, image_cor)
 
 
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_gibbs_stack_matches_slices(dtype):
+    stack = np.stack([image_gibbs, image_gibbs.T[::-1], 2.0 * image_gibbs[:, ::-1]])
+    stack = stack.astype(dtype)
+    expected = np.stack([_gibbs_removal_2d(s) for s in stack])
+    # batched FFTs may round differently from single ones (pocketfft SIMD paths)
+    assert_allclose(_gibbs_removal_2d(stack), expected, rtol=1e-5, atol=1e-6)
+
+
+@set_random_number_generator()
+def test_gibbs_threads_do_not_change_results(rng):
+    vol = rng.random((64, 64, 70), dtype=np.float32)  # two stacks of slices
+    assert_array_equal(
+        gibbs_removal(vol, inplace=False, num_processes=2),
+        gibbs_removal(vol, inplace=False, num_processes=3),
+    )
+
+
+def test_gibbs_unsigned_input():
+    data = (100 * np.stack([image_gibbs, image_gibbs.T], axis=2)).astype(np.uint16)
+    assert_array_equal(
+        gibbs_removal(data, inplace=False),
+        gibbs_removal(data.astype(np.float32), inplace=False).astype(np.uint16),
+    )
+
+
 def test_gibbs_3d():
     image3d = np.zeros((6 * Nre, 6 * Nre, 2))
     image3d[:, :, 0] = image_gibbs
@@ -185,6 +219,9 @@ def test_gibbs_errors():
     # Test for valid input dimensionality
     assert_raises(ValueError, gibbs_removal, np.ones(2))  # 1D
     assert_raises(ValueError, gibbs_removal, np.ones((2, 2, 2, 2, 2)))  # 5D
+    # Images smaller than n_points + 1 along an in-plane axis
+    assert_raises(ValueError, gibbs_removal, np.ones((3, 8)), n_points=3)
+    assert_raises(ValueError, gibbs_removal, np.ones((8, 8, 3)), slice_axis=0)
 
 
 def test_gibbs_subfunction():
