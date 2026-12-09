@@ -3,6 +3,7 @@ from pathlib import Path
 import nibabel as nib
 import numpy as np
 import numpy.testing as npt
+import pytest
 
 from dipy.core.gradients import gradient_table
 from dipy.core.subdivide_octahedron import create_unit_sphere
@@ -17,7 +18,7 @@ from dipy.io.peaks import (
     save_sh_coeffs,
     tensor_to_pam,
 )
-import dipy.reconst.dti as dti
+from dipy.reconst import dti
 from dipy.testing.decorators import set_random_number_generator
 
 
@@ -212,17 +213,22 @@ def test_tensor_to_pam(tmp_path):
     del pam
 
 
+@pytest.mark.parametrize(
+    "kwargs, basis",
+    [({}, "descoteaux07_legacy"), ({"sh_basis": "tournier19"}, "tournier19")],
+)
 @set_random_number_generator()
-def test_save_sh_coeffs(tmp_path, rng=None):
+def test_save_sh_coeffs(tmp_path, kwargs, basis, rng=None):
     sh_coeff = rng.random((2, 3, 4, 15))
     affine = np.diag([2.0, 2.0, 2.0, 1.0])
-    fname = tmp_path / "sh_coeffs.nii.gz"
-    save_sh_coeffs(fname, sh_coeff, affine)
+    fname = tmp_path / "shm.nii.gz"
+    save_sh_coeffs(fname, sh_coeff, affine, **kwargs)
 
     img = nib.load(fname)
     npt.assert_equal(img.header["intent_name"], b"dipy_odf_sh")
     npt.assert_equal(
-        img.header["descrip"], b"DIPY ODF spherical harmonics coefficients"
+        img.header["descrip"],
+        f"DIPY ODF spherical harmonics coefficients; basis={basis}".encode(),
     )
     npt.assert_equal(img.get_data_dtype(), np.float32)
     npt.assert_allclose(img.get_fdata(), sh_coeff, rtol=1e-6)
@@ -230,16 +236,25 @@ def test_save_sh_coeffs(tmp_path, rng=None):
 
 
 @set_random_number_generator()
-def test_pam_to_niftis_sh_coeffs(tmp_path, monkeypatch, rng=None):
-    monkeypatch.chdir(tmp_path)
+def test_pam_to_niftis_sh_coeffs(tmp_path, rng=None):
     pam = generate_default_pam(rng)
     pam.shm_coeff = rng.random((10, 10, 10, 45))
+    fnames = {
+        "fname_peaks_dir": tmp_path / "peaks_dirs.nii.gz",
+        "fname_peaks_values": tmp_path / "peaks_values.nii.gz",
+        "fname_peaks_indices": tmp_path / "peaks_indices.nii.gz",
+        "fname_gfa": tmp_path / "gfa.nii.gz",
+        "fname_sphere": tmp_path / "sphere.txt",
+        "fname_b": tmp_path / "B.nii.gz",
+        "fname_qa": tmp_path / "qa.nii.gz",
+    }
+    fname_shm = tmp_path / "shm.nii.gz"
 
-    pam_to_niftis(pam, fname_shm=None)
-    npt.assert_(Path("peaks_dirs.nii.gz").is_file())
-    npt.assert_(not Path("shm.nii.gz").exists())
+    pam_to_niftis(pam, fname_shm=None, **fnames)
+    npt.assert_(fnames["fname_peaks_dir"].is_file())
+    npt.assert_(not fname_shm.exists())
 
-    pam_to_niftis(pam)
-    img = nib.load("shm.nii.gz")
+    pam_to_niftis(pam, fname_shm=fname_shm, **fnames)
+    img = nib.load(fname_shm)
     npt.assert_equal(img.header["intent_name"], b"dipy_odf_sh")
     npt.assert_allclose(img.get_fdata(), pam.shm_coeff, rtol=1e-6)

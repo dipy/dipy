@@ -254,6 +254,17 @@ DIPY 1.13.0 changes
   ``dipy_evac_plus``, and on the CPU unless ``--use_cuda`` was given with
   ``dipy_brain_mask``.
 
+- ODF reconstruction workflows (``dipy_fit_csa``, ``dipy_fit_csd``, ``dipy_fit_dsi``,
+  ``dipy_fit_forecast``, ``dipy_fit_force``, ``dipy_fit_gqi``, ``dipy_fit_mapmri``,
+  ``dipy_fit_odffp``, ``dipy_fit_opdt``, ``dipy_fit_qball``, ``dipy_fit_sdt``,
+  ``dipy_fit_sfm`` and ``ReconstRUMBAFlow``) now always save their SH coefficients
+  (``--out_shm``, ``shm.nii.gz`` by default), without ``--extract_pam_values``,
+  which no longer writes them. The NIfTI header carries
+  ``intent_name = dipy_odf_sh`` and the SH basis in ``descrip``.
+  ``dipy_fit_mapmri`` and ``dipy_fit_force`` gain the
+  ``--out_shm`` option, and ``dipy_fit_mapmri`` gains ``--sh_order_max`` (default 8)
+  for the order of the saved coefficients.
+
 **Neural Networks**
 
 - ``dipy.nn.synb0`` no longer depends on a deep learning framework: ``Synb0``

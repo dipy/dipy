@@ -200,11 +200,11 @@ def save_pam(fname, pam, *, affine=None, verbose=False):
     return pam
 
 
-def save_sh_coeffs(fname, sh_coeff, affine):
+def save_sh_coeffs(fname, sh_coeff, affine, *, sh_basis="descoteaux07_legacy"):
     """Save ODF spherical harmonics coefficients to a Nifti tagged as such.
 
-    The header ``intent_name`` is ``dipy_odf_sh`` and ``descrip`` states that
-    the volume holds ODF SH coefficients.
+    The header ``intent_name`` is ``dipy_odf_sh`` and ``descrip`` states the
+    SH basis as ``basis=<sh_basis>``.
 
     Parameters
     ----------
@@ -214,11 +214,13 @@ def save_sh_coeffs(fname, sh_coeff, affine):
         SH coefficients, shape (X, Y, Z, N). Saved as float32.
     affine : ndarray
         The 4x4 matrix transforming the data from native to world coordinates.
+    sh_basis : str, optional
+        Name of the SH basis of ``sh_coeff``, as in ``dipy_skyline --sh_basis``.
 
     """
     hdr = nib.Nifti1Header()
     hdr.set_intent("none", name="dipy_odf_sh")
-    hdr["descrip"] = "DIPY ODF spherical harmonics coefficients"
+    hdr["descrip"] = f"DIPY ODF spherical harmonics coefficients; basis={sh_basis}"
     save_nifti(fname, sh_coeff, affine, hdr=hdr, dtype=np.float32)
 
 

@@ -104,6 +104,7 @@ class ReconstMAPMRIFlow(Workflow):
         min_separation_angle=25,
         npeaks=5,
         normalize_peaks=False,
+        sh_order_max=8,
         extract_pam_values=False,
         out_dir="",
         out_rtop="rtop.nii.gz",
@@ -116,7 +117,7 @@ class ReconstMAPMRIFlow(Workflow):
         out_perng="perng.nii.gz",
         out_parng="parng.nii.gz",
         out_pam="mapmri_peaks.pam5",
-        out_shm="sh_coeffs.nii.gz",
+        out_shm="shm.nii.gz",
         out_peaks_dir="mapmri_peaks_dirs.nii.gz",
         out_peaks_values="mapmri_peaks_values.nii.gz",
         out_peaks_indices="mapmri_peaks_indices.nii.gz",
@@ -178,6 +179,8 @@ class ReconstMAPMRIFlow(Workflow):
             Maximum number of peaks found.
         normalize_peaks : bool, optional
             If true, all peak values are calculated relative to `max(odf)`.
+        sh_order_max : int, optional
+            Spherical harmonics order (l) of the saved ODF coefficients.
         extract_pam_values : bool, optional
             Save or not to save pam volumes as single nifti files.
         out_dir : string or Path, optional
@@ -337,7 +340,9 @@ class ReconstMAPMRIFlow(Workflow):
                 affine, peak_dirs, peak_values, peak_indices, odf=odf, sphere=sphere
             )
             save_pam(opam, pam)
-            save_sh_coeffs(oshm, sf_to_sh(odf, sphere, sh_order_max=8), affine)
+            save_sh_coeffs(
+                oshm, sf_to_sh(odf, sphere, sh_order_max=sh_order_max), affine
+            )
 
             if extract_pam_values:
                 pam_to_niftis(
@@ -848,7 +853,7 @@ class ReconstDsiFlow(Workflow):
         num_processes=None,
         out_dir="",
         out_pam="peaks.pam5",
-        out_shm="sh_coeffs.nii.gz",
+        out_shm="shm.nii.gz",
         out_peaks_dir="peaks_dirs.nii.gz",
         out_peaks_values="peaks_values.nii.gz",
         out_peaks_indices="peaks_indices.nii.gz",
@@ -1054,7 +1059,7 @@ class ReconstCSDFlow(Workflow):
         num_processes=None,
         out_dir="",
         out_pam="peaks.pam5",
-        out_shm="sh_coeffs.nii.gz",
+        out_shm="shm.nii.gz",
         out_peaks_dir="peaks_dirs.nii.gz",
         out_peaks_values="peaks_values.nii.gz",
         out_peaks_indices="peaks_indices.nii.gz",
@@ -1446,7 +1451,7 @@ class ReconstQBallBaseFlow(Workflow):
         num_processes=None,
         out_dir="",
         out_pam="peaks.pam5",
-        out_shm="sh_coeffs.nii.gz",
+        out_shm="shm.nii.gz",
         out_peaks_dir="peaks_dirs.nii.gz",
         out_peaks_values="peaks_values.nii.gz",
         out_peaks_indices="peaks_indices.nii.gz",
@@ -2115,7 +2120,7 @@ class ReconstRUMBAFlow(Workflow):
         min_separation_angle=25,
         out_dir="",
         out_pam="peaks.pam5",
-        out_shm="sh_coeffs.nii.gz",
+        out_shm="shm.nii.gz",
         out_peaks_dir="peaks_dirs.nii.gz",
         out_peaks_values="peaks_values.nii.gz",
         out_peaks_indices="peaks_indices.nii.gz",
@@ -2370,7 +2375,7 @@ class ReconstSDTFlow(Workflow):
         num_processes=None,
         out_dir="",
         out_pam="peaks.pam5",
-        out_shm="sh_coeffs.nii.gz",
+        out_shm="shm.nii.gz",
         out_peaks_dir="peaks_dirs.nii.gz",
         out_peaks_values="peaks_values.nii.gz",
         out_peaks_indices="peaks_indices.nii.gz",
@@ -2597,7 +2602,7 @@ class ReconstSFMFlow(Workflow):
         num_processes=None,
         out_dir="",
         out_pam="peaks.pam5",
-        out_shm="sh_coeffs.nii.gz",
+        out_shm="shm.nii.gz",
         out_peaks_dir="peaks_dirs.nii.gz",
         out_peaks_values="peaks_values.nii.gz",
         out_peaks_indices="peaks_indices.nii.gz",
@@ -2812,7 +2817,7 @@ class ReconstGQIFlow(Workflow):
         num_processes=None,
         out_dir="",
         out_pam="peaks.pam5",
-        out_shm="sh_coeffs.nii.gz",
+        out_shm="shm.nii.gz",
         out_peaks_dir="peaks_dirs.nii.gz",
         out_peaks_values="peaks_values.nii.gz",
         out_peaks_indices="peaks_indices.nii.gz",
@@ -3016,7 +3021,7 @@ class ReconstForecastFlow(Workflow):
         num_processes=None,
         out_dir="",
         out_pam="peaks.pam5",
-        out_shm="sh_coeffs.nii.gz",
+        out_shm="shm.nii.gz",
         out_peaks_dir="peaks_dirs.nii.gz",
         out_peaks_values="peaks_values.nii.gz",
         out_peaks_indices="peaks_indices.nii.gz",
@@ -3534,7 +3539,7 @@ class ReconstForceFlow(Workflow):
         out_entropy="entropy.nii.gz",
         out_predicted_signal="predicted_signal.nii.gz",
         out_pam="peaks.pam5",
-        out_shm="sh_coeffs.nii.gz",
+        out_shm="shm.nii.gz",
         out_micro_uncertainty_dir="microstructure_uncertainty",
         out_micro_ambiguity_dir="microstructure_ambiguity",
     ):
@@ -3975,7 +3980,7 @@ class ReconstOdffpFlow(Workflow):
         out_num_fibers="num_fibers.nii.gz",
         out_free_water="free_water.nii.gz",
         out_predicted_signal="predicted_signal.nii.gz",
-        out_shm="sh_coeffs.nii.gz",
+        out_shm="shm.nii.gz",
         out_peaks_dir="peaks_dirs.nii.gz",
         out_peaks_values="peaks_values.nii.gz",
         out_peaks_indices="peaks_indices.nii.gz",

@@ -11,7 +11,7 @@ from dipy.io.gradients import read_bvals_bvecs
 from dipy.io.image import load_nifti_data
 from dipy.io.peaks import load_pam
 from dipy.reconst import mapmri
-from dipy.reconst.shm import sh_to_sf
+from dipy.reconst.shm import descoteaux07_legacy_msg, sh_to_sf
 from dipy.testing import assert_warns
 from dipy.workflows.reconst import ReconstMAPMRIFlow
 
@@ -21,7 +21,7 @@ def test_reconst_mmri_laplacian(tmp_path):
 
 
 def test_reconst_mmri_none(tmp_path):
-    reconst_mmri_core(tmp_path, ReconstMAPMRIFlow, lap=False, pos=False)
+    reconst_mmri_core(tmp_path, ReconstMAPMRIFlow, lap=False, pos=False, sh_order_max=4)
 
 
 @pytest.mark.skipif(not mapmri.have_cvxpy, reason="Requires CVXPY")
@@ -34,7 +34,7 @@ def test_reconst_mmri_positivity(tmp_path):
     reconst_mmri_core(tmp_path, ReconstMAPMRIFlow, lap=True, pos=False)
 
 
-def reconst_mmri_core(tmp_path, flow, lap, pos):
+def reconst_mmri_core(tmp_path, flow, lap, pos, *, sh_order_max=8):
     data_path, bval_path, bvec_path = get_fnames(name="small_25")
     volume = load_nifti_data(data_path)
 
@@ -51,6 +51,11 @@ def reconst_mmri_core(tmp_path, flow, lap, pos):
             message="Solution may be inaccurate.*",
             category=UserWarning,
         )
+        warnings.filterwarnings(
+            "ignore",
+            message=descoteaux07_legacy_msg,
+            category=PendingDeprecationWarning,
+        )
         mmri_flow.run(
             data_files=data_path,
             bvals_files=bval_path,
@@ -59,6 +64,7 @@ def reconst_mmri_core(tmp_path, flow, lap, pos):
             big_delta=0.0218,
             laplacian=lap,
             positivity=pos,
+            sh_order_max=sh_order_max,
             out_dir=tmp_path,
         )
 
@@ -78,11 +84,21 @@ def reconst_mmri_core(tmp_path, flow, lap, pos):
         npt.assert_equal(out_data.shape, volume.shape[:-1])
 
     sh_img = nib.load(mmri_flow.last_generated_outputs["out_shm"])
-    npt.assert_equal(sh_img.shape, volume.shape[:-1] + (45,))
+    npt.assert_equal(
+        sh_img.shape,
+        volume.shape[:-1] + ((sh_order_max + 1) * (sh_order_max + 2) // 2,),
+    )
     npt.assert_equal(sh_img.header["intent_name"], b"dipy_odf_sh")
-    pam = load_pam(mmri_flow.last_generated_outputs["out_pam"])
-    odf = sh_to_sf(sh_img.get_fdata(), pam.sphere, sh_order_max=8)
-    npt.assert_allclose(odf, pam.odf, atol=1e-3 * np.abs(pam.odf).max())
+    if sh_order_max == 8:
+        pam = load_pam(mmri_flow.last_generated_outputs["out_pam"])
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                message=descoteaux07_legacy_msg,
+                category=PendingDeprecationWarning,
+            )
+            odf = sh_to_sf(sh_img.get_fdata(), pam.sphere, sh_order_max=sh_order_max)
+        npt.assert_allclose(odf, pam.odf, atol=1e-3 * np.abs(pam.odf).max())
 
     bvals, bvecs = read_bvals_bvecs(bval_path, bvec_path)
     bvals[0] = 5.0
