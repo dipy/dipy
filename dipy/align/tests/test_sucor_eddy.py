@@ -560,11 +560,11 @@ s3 = run(3)
 # concurrent serial calls, as for subjects in a thread pool, keep apart
 with ThreadPoolExecutor(2) as tp:
     t1 = list(tp.map(lambda _: run(1), range(2)))
-same = all(np.array_equal(s1[0], s[0]) and np.array_equal(s1[1], s[1]) for s in [s3, *t1])
-print("OK" if same else "NO")
+# pooled image, pooled bvecs, then those of the two threaded runs
+print(*(int(np.array_equal(s1[k], s[k])) for s in (s3, *t1) for k in (0, 1)))
 """
     )
-    assert_equal(out, "OK")
+    assert_equal(out, "1 1 1 1 1 1")
 
 
 def test_spawned_worker_processes(tmp_path):
