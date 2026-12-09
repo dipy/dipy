@@ -120,8 +120,9 @@ Functional MRI
 
 In fMRI, the field is usually estimated from a spin-echo fieldmap pair and
 applied to a BOLD series acquired with one PE polarity, on the same grid.
-Give the fieldmap pair and the BOLD series, and the PE polarity of the BOLD
-series (``plus`` if it matches the first input)::
+Give the fieldmap pair and the BOLD series. The PE polarity of the BOLD series
+(``plus`` if it matches the first input) is read from the sidecars, ``plus``
+without them, unless given::
 
     dipy_correct_sucor fmap_AP.nii.gz fmap_PA.nii.gz --bold_file bold_AP.nii.gz \
         --bold_pe_direction plus --pe_axis 1 --out_dir sucor_output

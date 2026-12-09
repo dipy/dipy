@@ -31,6 +31,7 @@ from dipy.workflows.align import (
     SlrWithQbxFlow,
     SuCorFlow,
     SynRegistrationFlow,
+    _bold_polarity,
     _phase_encoding_axis,
     _readout_scale,
     _readout_time,
@@ -1320,6 +1321,15 @@ def test_sucor_sidecars_of_names_that_are_not_bids(tmp_path):
     # nor a BIDS sidecar of the suffix alone
     (tmp_path / "dwi.json").write_text('{"TotalReadoutTime": 0.09}')
     npt.assert_equal(_readout_time(nifti_path=tmp_path / "XX_dwi.nii.gz"), None)
+    # a BOLD opposite the plus arm is minus, without a direction for the minus
+    (tmp_path / "PA_dwi.json").write_text("{}")
+    (tmp_path / "bold.json").write_text('{"PhaseEncodingDirection": "j"}')
+    pair = (tmp_path / "AP_dwi.nii.gz", tmp_path / "PA_dwi.nii.gz")
+    bold = tmp_path / "bold.nii.gz"
+    npt.assert_equal(_bold_polarity(bold_file=bold, pair=pair, pe_axis=1), "minus")
+    # a sidecar on another axis (stale, overridden by pe_axis) says nothing
+    (tmp_path / "AP_dwi.json").write_text('{"PhaseEncodingDirection": "i"}')
+    npt.assert_equal(_bold_polarity(bold_file=bold, pair=pair, pe_axis=1), "plus")
 
 
 def test_sucor_flow_fmri_rescales_by_readout(tmp_path):

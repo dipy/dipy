@@ -1370,6 +1370,22 @@ def _phase_encoding_axis(*, pe_axis, pe_direction, nifti_paths):
     )
 
 
+def _bold_polarity(*, bold_file, pair, pe_axis):
+    """'minus' if the sidecars put ``bold_file`` at the polarity of the second
+    image of ``pair``, or opposite the first; else 'plus'. Only directions
+    along ``pe_axis`` count."""
+    bold_dir, plus_dir, minus_dir = (
+        d
+        if (d := _sidecar_metadata(nifti_path=p).get("PhaseEncodingDirection"))
+        and phase_encoding_axis(direction=d) == pe_axis
+        else None
+        for p in (bold_file, *pair)
+    )
+    if bold_dir and (bold_dir == minus_dir or (plus_dir and bold_dir != plus_dir)):
+        return "minus"
+    return "plus"
+
+
 def _check_same_grid(img, other, *, tol_mm=0.1):
     """Raise unless two images sample the same voxel grid.
 
@@ -1561,7 +1577,8 @@ class SuCorFlow(Workflow):
             ``input_files_plus``) or 'minus'. The series is taken to lie in
             the head pose of the input of that polarity. By default, 'minus'
             if its sidecar ``PhaseEncodingDirection`` is that of
-            ``input_files_minus``, else 'plus'.
+            ``input_files_minus`` or opposite that of ``input_files_plus``,
+            else 'plus'.
         bold_jacobian : bool, optional
             If True, keep the Jacobian factor when the BOLD series is
             resampled, which conserves the signal sum along PE (appropriate
@@ -1848,11 +1865,9 @@ class SuCorFlow(Workflow):
             saved_field = field
             bold_pe = bold_pe_direction
             if bold_file and bold_pe is None:
-                bold_dir, minus_dir = (
-                    _sidecar_metadata(nifti_path=p).get("PhaseEncodingDirection")
-                    for p in (bold_file, fminus)
+                bold_pe = _bold_polarity(
+                    bold_file=bold_file, pair=(fplus, fminus), pe_axis=pe_axis
                 )
-                bold_pe = "minus" if bold_dir and bold_dir == minus_dir else "plus"
             minus_bold = bold_file and bold_pe == "minus"
             if bold_file:
                 # a BOLD series lies in the pose of the arm of its polarity
