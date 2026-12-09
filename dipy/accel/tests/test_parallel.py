@@ -159,7 +159,7 @@ def test_threadpool_controller():
             assert lib.num_threads == 1
 
 
-def test_blas_single_thread():
+def test_blas_single_thread(monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
 
     controller = para.threadpool_controller()
@@ -167,20 +167,55 @@ def test_blas_single_thread():
         lib.num_threads for lib in controller.select(user_api="blas").lib_controllers
     ]
 
-    def worker(_):
-        with para.blas_single_thread():
-            pass
-
     with para.blas_single_thread():
         for lib in controller.select(user_api="blas").lib_controllers:
             assert lib.num_threads == 1
-        # threads leave the limit alone: restoring it from them leaks it
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            list(pool.map(worker, range(8)))
-        for lib in controller.select(user_api="blas").lib_controllers:
-            assert lib.num_threads == 1
+
+    def worker(_):
+        with para.blas_single_thread(), para.blas_single_thread():
+            for lib in controller.select(user_api="blas").lib_controllers:
+                assert lib.num_threads == 1
+        return True
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert all(pool.map(worker, range(8)))
 
     after = [
         lib.num_threads for lib in controller.select(user_api="blas").lib_controllers
     ]
     assert after == before
+
+    # Verify per-thread OpenMP BLAS libraries restore independently per thread
+    class _FakeOmpBlas:
+        threading_layer = "openmp"
+
+        def __init__(self):
+            self._local = para.threading.local()
+
+        @property
+        def num_threads(self):
+            return getattr(self._local, "n", 4)
+
+        def set_num_threads(self, n):
+            self._local.n = n
+
+    fake_lib = _FakeOmpBlas()
+
+    class _FakeController:
+        lib_controllers = [fake_lib]
+
+        def select(self, user_api=None):
+            return self
+
+    monkeypatch.setattr(para, "threadpool_controller", lambda: _FakeController())
+
+    def omp_worker(_):
+        assert fake_lib.num_threads == 4
+        with para.blas_single_thread():
+            assert fake_lib.num_threads == 1
+        assert fake_lib.num_threads == 4
+        return True
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert all(pool.map(omp_worker, range(8)))
+    assert fake_lib.num_threads == 4
