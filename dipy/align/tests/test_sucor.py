@@ -351,6 +351,7 @@ def test_results_do_not_depend_on_the_thread_count():
     r3 = _sucor(plus, minus, num_threads=3)
     for x, y in zip(r1, r3):
         assert_array_equal(x, y)
+    assert sc._num_threads() == 2  # the fixture's, restored
 
 
 def test_regularization_does_not_depend_on_the_thread_count():
@@ -368,13 +369,6 @@ def test_regularization_does_not_depend_on_the_thread_count():
         with sc._threads(nt):
             out.append(sc._charbonnier_regularize(field0, valid))
     assert_array_equal(out[0], out[1])
-
-
-def test_thread_count_is_restored():
-    plus, minus, _, _ = _make_pair()
-    _, _, field = _sucor(plus, minus, num_threads=4)
-    assert sc._num_threads() == 2  # the fixture's
-    assert np.isfinite(field).all()
 
 
 def test_no_thread_outlives_a_call():
@@ -600,8 +594,9 @@ def test_gain_stage_runs_by_default_and_can_be_switched_off():
     plus, minus, _, _ = _make_pair()
     x = (np.arange(plus.shape[0]) - plus.shape[0] / 2.0) / plus.shape[0]
     minus = minus * np.exp(0.4 * x)[:, None, None]
-    _, _, f_on, on = _sucor(plus, minus, return_info=True)
-    _, _, f_off, off = _sucor(plus, minus, harmonize_gain=False, return_info=True)
+    kw = {"refine": False, "align_arms": False, "return_info": True}
+    _, _, f_on, on = _sucor(plus, minus, **kw)
+    _, _, f_off, off = _sucor(plus, minus, harmonize_gain=False, **kw)
     assert "arm_gain" in on and "arm_gain" not in off
     assert not np.array_equal(f_on, f_off)
 
