@@ -1806,6 +1806,15 @@ class SuCorFlow(Workflow):
                 "uncertainty_seed": uncertainty_seed,
                 "unc_out": unc_out,
             }
+            sucor_kwargs = {
+                "tau": tau,
+                "refine": not skip_refine,
+                "align_arms": not skip_align_arms,
+                "harmonize_gain": not skip_harmonize_gain,
+                "interpolation": interpolation,
+                "device": device,
+                "num_threads": num_threads,
+            }
 
             if eddy:
                 self._run_eddy(
@@ -1818,16 +1827,7 @@ class SuCorFlow(Workflow):
                     hdrs=(img_plus.header, img_minus.header),
                     pe_axis=pe_axis,
                     eddy_iters=eddy_iters,
-                    num_threads=num_threads,
-                    sucor_kwargs={
-                        "tau": tau,
-                        "refine": not skip_refine,
-                        "align_arms": not skip_align_arms,
-                        "harmonize_gain": not skip_harmonize_gain,
-                        "interpolation": interpolation,
-                        "device": device,
-                        "field_scale": scale,
-                    },
+                    sucor_kwargs={**sucor_kwargs, "field_scale": scale},
                     **unc_kwargs,
                 )
                 continue
@@ -1849,18 +1849,12 @@ class SuCorFlow(Workflow):
                 vox_plus,
                 pe_axis=pe_axis,
                 b0_ref=b0_ref_pair,
-                tau=tau,
-                refine=not skip_refine,
-                align_arms=not skip_align_arms,
-                harmonize_gain=not skip_harmonize_gain,
                 # the BOLD series gets the rescaled field below; the fieldmap
                 # pair, which is not saved, keeps its own
                 field_scale=1.0 if bold_file else scale,
-                interpolation=interpolation,
-                device=device,
-                num_threads=num_threads,
                 return_info=True,
                 verbose=True,
+                **sucor_kwargs,
             )
             saved_field = field
             bold_pe = bold_pe_direction
@@ -1922,16 +1916,10 @@ class SuCorFlow(Workflow):
                 info,
                 pe_axis=pe_axis,
                 b0_ref=b0_ref_pair,
-                tau=tau,
-                refine=not skip_refine,
-                align_arms=not skip_align_arms,
-                harmonize_gain=not skip_harmonize_gain,
                 field_scale=scale,
-                interpolation=interpolation,
-                device=device,
-                num_threads=num_threads,
                 applied_field=saved_field,
                 **unc_kwargs,
+                **sucor_kwargs,
             )
 
     def _save_uncertainty(
@@ -1952,15 +1940,9 @@ class SuCorFlow(Workflow):
         pileup_threshold,
         uncertainty_seed,
         unc_out,
-        tau,
-        refine,
-        align_arms,
-        harmonize_gain,
         field_scale,
-        interpolation,
-        device,
-        num_threads,
         applied_field=None,
+        **sucor_kwargs,
     ):
         """Compute and save observability and field-uncertainty maps if requested.
 
@@ -1993,21 +1975,13 @@ class SuCorFlow(Workflow):
         unc_out : tuple of 4 paths
             Output paths ``(out_compression, out_pileup_mask, out_misfit,
             out_field_sd)``.
-        tau : float
-            Edge knee passed to :func:`dipy.align.sucor.estimate_uncertainty`.
-        refine, align_arms, harmonize_gain : bool
-            Stage flags passed to :func:`dipy.align.sucor.estimate_uncertainty`.
         field_scale : float
             Readout-time scale factor.
-        interpolation : str
-            Pullback interpolation order ('linear' or 'cubic').
-        device : str
-            Execution device ('cpu', 'webgpu', or 'auto').
-        num_threads : int or None
-            Number of CPU threads.
         applied_field : ndarray, shape (X, Y, Z), optional
             Field actually applied (e.g., PE- frame field for a minus BOLD
             series), used to compute compression and pile-up maps.
+        **sucor_kwargs
+            Arguments of :func:`dipy.align.sucor.sucor`.
         """
         if not (observability or uncertainty_samples >= 2):
             return
@@ -2025,14 +1999,8 @@ class SuCorFlow(Workflow):
             n_samples=uncertainty_samples,
             pileup_threshold=pileup_threshold,
             seed=uncertainty_seed,
-            tau=tau,
-            refine=refine,
-            align_arms=align_arms,
-            harmonize_gain=harmonize_gain,
             field_scale=field_scale,
-            interpolation=interpolation,
-            device=device,
-            num_threads=num_threads,
+            **sucor_kwargs,
         )
         if applied_field is not None:
             # a minus BOLD series gets the PE- frame field: map what was applied
@@ -2057,13 +2025,12 @@ class SuCorFlow(Workflow):
         *,
         pe_axis,
         eddy_iters,
-        num_threads,
         sucor_kwargs,
-        observability=False,
-        uncertainty_samples=0,
-        pileup_threshold=0.85,
-        uncertainty_seed=0,
-        unc_out=None,
+        observability,
+        uncertainty_samples,
+        pileup_threshold,
+        uncertainty_seed,
+        unc_out,
         hdrs,
     ):
         """Susceptibility, eddy-current and motion correction of two series.
@@ -2093,19 +2060,13 @@ class SuCorFlow(Workflow):
             Phase-encoding axis of the voxel array.
         eddy_iters : int
             Number of prediction and correction rounds.
-        num_threads : int or None
-            CPU threads of SuCor and worker processes of the eddy correction.
         sucor_kwargs : dict
-            Other arguments of :func:`dipy.align.sucor.sucor`.
-        observability : bool, optional
-            Whether to save observability maps.
-        uncertainty_samples : int, optional
-            Number of noise-perturbed solves (0 or >= 2).
-        pileup_threshold : float, optional
-            Compression threshold for the binary pile-up mask.
-        uncertainty_seed : int, optional
-            Random seed for noise perturbations.
-        unc_out : tuple of str or None, optional
+            Other arguments of :func:`dipy.align.sucor.sucor`; its
+            ``num_threads`` also sets the worker processes of the eddy
+            correction.
+        observability, uncertainty_samples, pileup_threshold, uncertainty_seed
+            As in :meth:`run`.
+        unc_out : tuple of str
             Output names of the observability and uncertainty maps.
         hdrs : tuple of Nifti1Header
             Headers of the PE+ and PE- series, which keep their timing in the
@@ -2133,7 +2094,6 @@ class SuCorFlow(Workflow):
             b0_minus,
             voxel_size,
             pe_axis=pe_axis,
-            num_threads=num_threads,
             return_info=True,
             verbose=True,
             **sucor_kwargs,
@@ -2146,25 +2106,23 @@ class SuCorFlow(Workflow):
         )
         logger.info(f"Corrected mean b0 images saved as {oplus} and {ominus}")
         logger.info(f"Field and Jacobian saved as {ofield} and {ojac}")
-        if unc_out is not None:
-            self._save_uncertainty(
-                b0_plus,
-                b0_minus,
-                voxel_size,
-                affine,
-                field,
-                c_plus,
-                c_minus,
-                info,
-                pe_axis=pe_axis,
-                observability=observability,
-                uncertainty_samples=uncertainty_samples,
-                pileup_threshold=pileup_threshold,
-                uncertainty_seed=uncertainty_seed,
-                unc_out=unc_out,
-                num_threads=num_threads,
-                **sucor_kwargs,
-            )
+        self._save_uncertainty(
+            b0_plus,
+            b0_minus,
+            voxel_size,
+            affine,
+            field,
+            c_plus,
+            c_minus,
+            info,
+            pe_axis=pe_axis,
+            observability=observability,
+            uncertainty_samples=uncertainty_samples,
+            pileup_threshold=pileup_threshold,
+            uncertainty_seed=uncertainty_seed,
+            unc_out=unc_out,
+            **sucor_kwargs,
+        )
 
         logger.info(f"Eddy-current and motion correction, {eddy_iters} rounds")
         eddy_plus, eddy_minus, rot_plus, rot_minus = eddy_correct_pair(
@@ -2180,7 +2138,7 @@ class SuCorFlow(Workflow):
             voxel_size=voxel_size,
             minus_affine=info.get("minus_affine"),
             n_iter=eddy_iters,
-            num_processes=num_threads,
+            num_processes=sucor_kwargs["num_threads"],
             verbose=True,
         )
         save_nifti(oeddy_plus, eddy_plus, affine, hdr=hdrs[0], dtype=np.float32)
