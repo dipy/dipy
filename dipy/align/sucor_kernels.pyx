@@ -488,37 +488,46 @@ cdef inline double _sample_extended(const double* v, Py_ssize_t X, Py_ssize_t Y,
 
 def joint_resample(const double[:, :, ::1] raw, const double[:, :, ::1] field,
                    const double[:, :, ::1] field_grad, const double[:, ::1] motion,
-                   int pe_axis, double[:, :, ::1] out):
-    """Correct a raw volume for motion and a PE displacement field in one
+                   int pe_axis, double[:, :, ::1] out,
+                   const double[:, :, ::1] eddy=None,
+                   const double[:, :, ::1] eddy_grad=None):
+    """Correct a raw volume for eddy, motion and susceptibility in one
     trilinear interpolation.
 
-    Each voxel x of the output is moved by ``motion`` to x1, then along the
-    PE axis by the field at x1; the raw volume is sampled there and
-    multiplied by ``|1 + field_grad|`` at x1.
+    Each voxel x of the output is moved along PE by ``eddy`` (if given) to x',
+    then by ``motion`` (if given) to x1, then along the PE axis by ``field``
+    at x1; the raw volume is sampled there and multiplied by
+    ``|1 + field_grad(x1)| * |1 + eddy_grad(x)|``.
 
     Parameters
     ----------
     raw : array, shape (X, Y, Z)
         Raw volume.
     field, field_grad : array, shape (X, Y, Z)
-        Displacement along PE in voxels, and its derivative along PE.
+        Susceptibility displacement along PE in voxels, and its PE derivative.
     motion : array, shape (4, 4), or None
-        Voxel-space affine. None: no motion; the field and its derivative
-        are then read at the voxel, without interpolation.
+        Voxel-space affine. None: no motion; when ``eddy`` is also None, the
+        field and its derivative are read directly at the voxel.
     pe_axis : int
         Phase-encoding axis.
     out : array, shape (X, Y, Z)
         Output.
+    eddy, eddy_grad : array, shape (X, Y, Z), optional
+        Eddy displacement along PE in voxels, and its PE derivative.
     """
     cdef Py_ssize_t X = raw.shape[0], Y = raw.shape[1], Z = raw.shape[2]
-    cdef Py_ssize_t i, j, k
+    cdef Py_ssize_t i, j, k, idx
     cdef bint moved = motion is not None
+    cdef bint has_eddy = eddy is not None
+    cdef bint has_eddy_grad = eddy_grad is not None
     cdef double m[12]
     cdef double x[3]
-    cdef double f, g, bx, by, bz
+    cdef double f, g, e, jac, bx, by, bz, mpe0, mpe1, mpe2
     cdef const double* pr
     cdef const double* pf
     cdef const double* pg
+    cdef const double* pe_ptr = NULL
+    cdef const double* peg_ptr = NULL
     _require(0 <= pe_axis <= 2, "pe_axis must be 0, 1 or 2")
     _require(X >= 1 and Y >= 1 and Z >= 1, "raw must not be empty")
     for i in range(3):
@@ -526,15 +535,29 @@ def joint_resample(const double[:, :, ::1] raw, const double[:, :, ::1] field,
                  and field_grad.shape[i] == raw.shape[i]
                  and out.shape[i] == raw.shape[i],
                  "raw, field, field_grad and out must have the same shape")
+        if has_eddy:
+            _require(eddy.shape[i] == raw.shape[i],
+                     "eddy must have the same shape as raw")
+        if has_eddy_grad:
+            _require(eddy_grad.shape[i] == raw.shape[i],
+                     "eddy_grad must have the same shape as raw")
     _require(not moved or (motion.shape[0] == 4 and motion.shape[1] == 4),
              "motion must have shape (4, 4)")
     pr = &raw[0, 0, 0]
     pf = &field[0, 0, 0]
     pg = &field_grad[0, 0, 0]
+    if has_eddy:
+        pe_ptr = &eddy[0, 0, 0]
+    if has_eddy_grad:
+        peg_ptr = &eddy_grad[0, 0, 0]
+    mpe0 = mpe1 = mpe2 = 0.0
     if moved:
         for i in range(3):
             for j in range(4):
                 m[4 * i + j] = motion[i, j]
+        mpe0 = m[pe_axis]
+        mpe1 = m[4 + pe_axis]
+        mpe2 = m[8 + pe_axis]
     with nogil:
         for i in range(X):
             for j in range(Y):
@@ -543,23 +566,46 @@ def joint_resample(const double[:, :, ::1] raw, const double[:, :, ::1] field,
                     by = m[4] * i + m[5] * j + m[7]
                     bz = m[8] * i + m[9] * j + m[11]
                 for k in range(Z):
-                    if moved:
-                        x[0] = bx + m[2] * k
-                        x[1] = by + m[6] * k
-                        x[2] = bz + m[10] * k
+                    if has_eddy:
+                        idx = (i * Y + j) * Z + k
+                        e = pe_ptr[idx]
+                        if moved:
+                            x[0] = bx + m[2] * k + e * mpe0
+                            x[1] = by + m[6] * k + e * mpe1
+                            x[2] = bz + m[10] * k + e * mpe2
+                        else:
+                            x[0] = <double> i
+                            x[1] = <double> j
+                            x[2] = <double> k
+                            x[pe_axis] += e
                         f = _sample_extended(pf, X, Y, Z, x[0], x[1], x[2])
                         g = _sample_extended(pg, X, Y, Z, x[0], x[1], x[2])
+                        jac = fabs(1.0 + g)
+                        if has_eddy_grad:
+                            jac *= fabs(1.0 + peg_ptr[idx])
+                        x[pe_axis] += f
+                        out[i, j, k] = (
+                            _sample_extended(pr, X, Y, Z, x[0], x[1], x[2])
+                            * jac
+                        )
                     else:
-                        x[0] = <double> i
-                        x[1] = <double> j
-                        x[2] = <double> k
-                        f = field[i, j, k]
-                        g = field_grad[i, j, k]
-                    x[pe_axis] += f
-                    out[i, j, k] = (
-                        _sample_extended(pr, X, Y, Z, x[0], x[1], x[2])
-                        * fabs(1.0 + g)
-                    )
+                        if moved:
+                            x[0] = bx + m[2] * k
+                            x[1] = by + m[6] * k
+                            x[2] = bz + m[10] * k
+                            f = _sample_extended(pf, X, Y, Z, x[0], x[1], x[2])
+                            g = _sample_extended(pg, X, Y, Z, x[0], x[1], x[2])
+                        else:
+                            x[0] = <double> i
+                            x[1] = <double> j
+                            x[2] = <double> k
+                            f = field[i, j, k]
+                            g = field_grad[i, j, k]
+                        x[pe_axis] += f
+                        out[i, j, k] = (
+                            _sample_extended(pr, X, Y, Z, x[0], x[1], x[2])
+                            * fabs(1.0 + g)
+                        )
 
 
 def pullback_field(const double[:, ::1] cdf, const double[:, ::1] u,
