@@ -1202,7 +1202,7 @@ def _correct_volume_susceptibility_only(v, *, sh=_POOL, ctx=_VOL_CTX):
     return v
 
 
-def _correct_volume(c, raw_v, pred_v, sc0_d):
+def _correct_volume(c, raw_v, pred_v, sc0_d, b0):
     """Rigid motion and eddy field of one volume against its prediction.
 
     Parameters
@@ -1213,6 +1213,8 @@ def _correct_volume(c, raw_v, pred_v, sc0_d):
         Raw volume and its prediction.
     sc0_d : ndarray or None
         The downsampled susceptibility-only volume. None: it is computed.
+    b0 : bool
+        The volume is a b0: it gets no eddy field.
 
     Returns
     -------
@@ -1226,7 +1228,8 @@ def _correct_volume(c, raw_v, pred_v, sc0_d):
     pe, affine, prealign = c["pe_axis"], c["affine"], c["prealign"]
     susc, grad = _context_fields(c)
     raw_v = raw_v.astype(np.float64)
-    if c["do_rigid"]:
+    # a lone b0 has no volume of its contrast to be registered to
+    if c["do_rigid"] and not (b0 and c["n_b0"] == 1):
         if sc0_d is None:
             sc0_d = _downsample(_joint_resample(raw_v, susc, grad, prealign, pe))
         # The head motion is one rigid transform in world space, so it is estimated on
@@ -1244,6 +1247,8 @@ def _correct_volume(c, raw_v, pred_v, sc0_d):
     else:
         A_vox = prealign  # None: identity
     R = np.eye(3) if A_vox is None else _bvec_rotation(A_vox, affine)
+    if b0:  # no diffusion gradient, no eddy field
+        return _joint_resample(raw_v, susc, grad, A_vox, pe), R, 0.0
     sc = _joint_resample(
         raw_v, susc, grad, A_vox, pe
     )  # rigid+susceptibility for eddy fit
@@ -1283,7 +1288,7 @@ def _correct_volume_in_worker(v, *, sh=_POOL, ctx=_VOL_CTX):
     """
     sc0_d = None if sh["sc0_d"] is None else sh["sc0_d"][v]
     corrected_v, R, mean_u = _correct_volume(
-        ctx, sh["series"][..., v], sh["pred"][v], sc0_d
+        ctx, sh["series"][..., v], sh["pred"][v], sc0_d, ctx["is_b0"][v]
     )
     sh["corrected"][..., v] = corrected_v  # cast to float32 on assignment
     return v, R, mean_u
@@ -1353,8 +1358,8 @@ def eddy_correct_series(
         Voxels used for the prediction. If None, those above a threshold of
         the mean b0.
     b0_threshold : float, optional
-        Volumes with a b-value below this are the b0 volumes of the default
-        mask.
+        Volumes with a b-value of at most this are b0 volumes: they get no
+        eddy field, and a lone b0 is not moved.
     field_model : {'linear', 'quadratic'}, optional
         Form of the eddy field in space.
     start_method : {'fork', 'spawn', 'forkserver'}, optional
@@ -1382,9 +1387,10 @@ def eddy_correct_series(
     eddy_correct_pair : Correct an opposite-PE pair of diffusion series.
     dipy.align.sucor.sucor : Estimate the susceptibility displacement field.
     """
-    n_workers, b0_thresh = num_processes, b0_threshold
+    n_workers = num_processes
     series = np.asarray(series)  # volumes go to float64 one at a time
     X, Y, Z, N = series.shape
+    pe_axis %= 3
     bvecs = _bvecs_3xn(bvecs, N)
     affine = np.eye(4) if affine is None else np.asarray(affine, dtype=np.float64)
     if n_iter < 1:
@@ -1401,7 +1407,10 @@ def eddy_correct_series(
     n_workers = max(1, min(int(n_workers), N))
     mpctx = _worker_process_context(start_method=start_method)
     use_fork = n_workers > 1 and mpctx.get_start_method() == "fork"
+    is_b0 = np.asarray(bvals) <= b0_threshold
     ctx = {
+        "is_b0": is_b0,
+        "n_b0": int(is_b0.sum()),
         "pe_axis": pe_axis,
         "susc_field": susc,
         "affine": affine,
@@ -1472,10 +1481,9 @@ def eddy_correct_series(
             for v in progress(range(N), "Susceptibility"):
                 _correct_volume_susceptibility_only(v, sh=state, ctx=ctx)
         if mask is None:
-            b0_mask = np.asarray(bvals) < b0_thresh
             ref = (
-                extract_b0(corrected, b0_mask, strategy="mean")
-                if b0_mask.any()
+                extract_b0(corrected, is_b0, strategy="mean")
+                if is_b0.any()
                 else corrected.mean(-1)
             )
             mask = ref > 0.08 * ref.max()
