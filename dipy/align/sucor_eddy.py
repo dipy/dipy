@@ -835,7 +835,7 @@ def _context_fields(c):
     return f
 
 
-def _joint_resample(raw_vol, susc, susc_grad, A, pe_axis, eddy=None, eddy_grad=None):
+def _joint_resample(raw_vol, susc, susc_grad, A, pe_axis, *, eddy=None, eddy_grad=None):
     """Correct a raw volume for eddy, motion and susceptibility in one interpolation.
 
     Each voxel x of the output grid is moved along PE by ``eddy`` (if given) to x',
