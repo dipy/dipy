@@ -202,6 +202,11 @@ def test_inherited_files():
         ]
         npt.assert_equal(names, ["sub-02_dwi.json", "dwi.json"])
 
+        # a file whose name is not BIDS is no one's parent
+        Path(dwi).with_name("rest2_dwi.json").write_text("{}")
+        chain = inherited_files(root=root, path=dwi, suffix="dwi", extension=".json")
+        npt.assert_equal(len(chain), 2)
+
 
 def test_read_sidecar_inheritance():
     with TemporaryDirectory() as tmp:
