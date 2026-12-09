@@ -54,6 +54,9 @@ def test_leave_one_out_prediction_leaves_the_volume_out():
             K[np.ix_(others, others)], S[others] - mean
         )
         assert_allclose(loo[v], expected, rtol=1e-9, atol=1e-9)
+    # a covariance, with b0s among the volumes
+    K = sucor_eddy._qspace_kernel(theta, bvals, is_dir, 0.1, 1e6, 1.0)
+    assert np.linalg.eigvalsh(K).min() > -1e-12
 
 
 def test_downsampled_affine_is_the_grid_of_the_downsampled_volume():

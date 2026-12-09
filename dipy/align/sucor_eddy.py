@@ -129,8 +129,7 @@ def _qspace_kernel(theta, bvals, is_dir, l_ang, l_b, mix):
         Diffusion b-values for each volume.
     is_dir : ndarray of bool, shape (N,)
         Volumes that have a direction. The angular term applies only when
-        both volumes have one; pairs that involve a b0 are related by b-value
-        alone.
+        both volumes have one; a b0 and a DWI share only the ``1 - mix`` term.
     l_ang, l_b : float
         Length scales of the angle (radians) and of the b-value.
     mix : float
@@ -144,9 +143,8 @@ def _qspace_kernel(theta, bvals, is_dir, l_ang, l_b, mix):
     db = (b[:, None] - b[None, :]) / max(l_b, 1e-6)
     bterm = np.exp(-0.5 * db * db)
     ang = np.exp(-0.5 * (theta / max(l_ang, 1e-6)) ** 2)
-    # the angular term applies only when both volumes have a gradient direction
     dd = is_dir[:, None] & is_dir[None, :]
-    ater = np.where(dd, (1.0 - mix) + mix * ang, 1.0)
+    ater = (1.0 - mix) + mix * np.where(dd, ang, ~is_dir[:, None] & ~is_dir[None, :])
     return ater * bterm
 
 
@@ -1500,7 +1498,7 @@ def eddy_correct_series(
             t0 = time.time()
             with blas_single_thread():
                 loo, hyper = _gp_leave_one_out(
-                    _masked_signal(corrected, midx), bvals, bvecs_rot
+                    _masked_signal(corrected, midx), bvals, bvecs_rot * ~is_b0
                 )
             for v in range(N):  # zero outside the mask from the start
                 pred[v].reshape(-1)[midx] = loo[v]
