@@ -9,18 +9,35 @@ from dipy.utils.multiproc import determine_num_processes
 
 _fft = scipy.fft
 
-# Voxels per stack of slices processed together: large enough for the
-# operations to outweigh thread overhead, small enough to bound the memory
-# of a chunk (about 20 arrays of its size).
-_CHUNK_VOXELS = 2**18
+# Bytes of float data per stack of slices processed together: large enough
+# for the operations to outweigh thread overhead, small enough to bound the
+# memory of a chunk (about 20 arrays of its size) and to give several chunks
+# per volume. float64 stacks hold half the voxels of float32 ones.
+_CHUNK_BYTES = 2**20
 
 
 def _tv_last_axis(x, ptv, ntv, *, pad, diff):
-    """Write into ``ptv`` and ``ntv`` the TV of ``x`` from its right and left
-    neighbours along the last axis, with circular boundaries.
+    """Compute the TV of ``x`` along its last axis, from right and left
+    neighbours, with circular boundaries.
 
-    ``pad`` (last axis ``N + 2 * (n_points + 1)``) and ``diff`` (one shorter)
-    are work buffers; ``n_points`` is read from their shapes.
+    Parameters
+    ----------
+    x : ndarray (..., N)
+        Images whose TV is computed along the last axis.
+    ptv : ndarray (..., N)
+        Output: TV from the right neighbours of each point.
+    ntv : ndarray (..., N)
+        Output: TV from the left neighbours of each point.
+    pad : ndarray (..., N + 2 * (n_points + 1))
+        Work buffer holding ``x`` padded circularly on both sides. Its length
+        sets ``n_points``, the number of neighbours in the TV.
+    diff : ndarray (..., N + 2 * n_points + 1)
+        Work buffer for the absolute differences of neighbours in ``pad``.
+
+    Notes
+    -----
+    ``ptv`` and ``ntv`` are overwritten; the buffers let the 90 calls in
+    :func:`_gibbs_removal_1d` reuse memory.
     """
     n = x.shape[-1]
     p = (pad.shape[-1] - n) // 2
@@ -340,7 +357,8 @@ def gibbs_removal(vol, *, slice_axis=2, n_points=3, inplace=True, num_processes=
         vol[:, :] = _gibbs_removal_2d(vol, n_points=n_points, G0=G0, G1=G1)
     else:
         n_slices = shap[0]
-        size = max(1, _CHUNK_VOXELS // vol[0].size)
+        itemsize = np.promote_types(vol.real.dtype, np.float32).itemsize
+        size = max(1, _CHUNK_BYTES // (vol[0].size * itemsize))
         chunks = [slice(i, i + size) for i in range(0, n_slices, size)]
 
         run = partial(_gibbs_removal_chunk, vol=vol, n_points=n_points, G0=G0, G1=G1)
