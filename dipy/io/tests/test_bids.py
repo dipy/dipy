@@ -691,5 +691,23 @@ def test_write_dataset_description_links():
         npt.assert_equal("DatasetLinks" in content, False)
 
 
+def test_read_sidecar_non_bids_same_stem():
+    with TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        ap = root / "AP_dwi.nii.gz"
+        pa = root / "PA_dwi.nii.gz"
+        _write_nifti(ap)
+        _write_nifti(pa)
+        _write_json(root / "AP_dwi.json", {"PhaseEncodingDirection": "j-"})
+        _write_json(root / "PA_dwi.json", {"PhaseEncodingDirection": "j"})
+
+        sidecar_ap, meta_ap = read_sidecar(root=root, path=ap)
+        sidecar_pa, meta_pa = read_sidecar(root=root, path=pa)
+        npt.assert_equal(Path(sidecar_ap).name, "AP_dwi.json")
+        npt.assert_equal(meta_ap["PhaseEncodingDirection"], "j-")
+        npt.assert_equal(Path(sidecar_pa).name, "PA_dwi.json")
+        npt.assert_equal(meta_pa["PhaseEncodingDirection"], "j")
+
+
 if __name__ == "__main__":
     pytest.main([__file__])

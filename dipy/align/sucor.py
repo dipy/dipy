@@ -59,20 +59,17 @@ from dipy.align.sucor_kernels import (
     upsample_trilinear,
 )
 from dipy.utils.logging import logger
-from dipy.utils.multiproc import determine_num_processes, get_usable_cpu_affinity
-from dipy.utils.optpkg import optional_package
+from dipy.utils.multiproc import determine_num_processes
 from dipy.utils.parallel import available_ram
 
-threadpoolctl, have_threadpoolctl, _ = optional_package("threadpoolctl")
-
 __all__ = [
-    "sucor",
     "apply_field",
-    "rescale_field",
-    "field_jacobian",
-    "field_compression",
     "estimate_uncertainty",
+    "field_compression",
+    "field_jacobian",
     "minus_to_plus",
+    "rescale_field",
+    "sucor",
 ]
 
 # ============================================================================
@@ -137,51 +134,30 @@ _BLOCK_LINES = 1024  # PE lines per block of the line kernels
 # ============================================================================
 
 
-_BLAS_LOCK = threading.Lock()
-_BLAS_DEPTH = 0
-_BLAS_LIMITS = None
-
-
-@contextlib.contextmanager
-def _blas_single_thread_ctx():
-    """Reference-counted single-thread BLAS guard safe across threads."""
-    global _BLAS_DEPTH, _BLAS_LIMITS
-    if not have_threadpoolctl:
-        yield
-        return
-    with _BLAS_LOCK:
-        if _BLAS_DEPTH == 0:
-            _BLAS_LIMITS = threadpoolctl.threadpool_limits(limits=1, user_api="blas")
-        _BLAS_DEPTH += 1
-    try:
-        yield
-    finally:
-        with _BLAS_LOCK:
-            _BLAS_DEPTH -= 1
-            if _BLAS_DEPTH == 0 and _BLAS_LIMITS is not None:
-                _BLAS_LIMITS.restore_original_limits()
-                _BLAS_LIMITS = None
-
-
-def _blas_single_thread(fn):
-    """Run ``fn`` with the loaded BLAS libraries on one thread.
-
-    For code that runs in SuCor's own threads and makes many small BLAS
-    calls: each call wakes a multithreaded BLAS pool whose threads then spin
-    on the cores SuCor's threads need. Safe across concurrent threads via
-    reference counting. A no-op without threadpoolctl."""
-
-    @functools.wraps(fn)
-    def wrapper(*args, **kwargs):
-        with _blas_single_thread_ctx():
-            return fn(*args, **kwargs)
-
-    return wrapper
-
-
 def _resolve_device(device):
-    """``device`` as "cpu" or "webgpu"; "auto": WebGPU where a GPU is found,
-    else the CPU."""
+    """Resolve ``device`` to ``'cpu'`` or ``'webgpu'``.
+
+    When ``device`` is ``'auto'``, selects ``'webgpu'`` if a hardware WebGPU
+    adapter is available and falls back to ``'cpu'`` otherwise.
+
+    Parameters
+    ----------
+    device : {'cpu', 'webgpu', 'auto'} or None
+        Requested execution device (None maps to ``'cpu'``).
+
+    Returns
+    -------
+    str
+        Resolved device string, either ``'cpu'`` or ``'webgpu'``.
+
+    Raises
+    ------
+    ValueError
+        If ``device`` is not one of ``'cpu'``, ``'webgpu'``, or ``'auto'``.
+    RuntimeError
+        If ``'webgpu'`` was explicitly requested but no hardware WebGPU
+        adapter is available.
+    """
     device = "cpu" if device is None else str(device)
     if device not in ("cpu", "webgpu", "auto"):
         raise ValueError(f"device must be 'cpu', 'webgpu' or 'auto', not {device!r}")
@@ -211,7 +187,13 @@ _SERIAL = _SerialPool()
 
 
 def _num_threads():
-    """SuCor's thread count in the calling thread."""
+    """Return SuCor's active thread count in the calling thread.
+
+    Returns
+    -------
+    int
+        Number of threads configured by :func:`_threads` (defaults to 1).
+    """
     return getattr(_STATE, "n", 1)
 
 
@@ -237,8 +219,17 @@ def _pool():
 
 
 def _on_slabs(job, n):
-    """Run ``job(slice)`` over consecutive slices that cover ``range(n)``, one
-    per thread, on the thread pool."""
+    """Run ``job(slice)`` over consecutive slices covering ``range(n)``.
+
+    Splits ``range(n)`` into one slice per thread on SuCor's thread pool.
+
+    Parameters
+    ----------
+    job : callable
+        Function taking a single ``slice`` object.
+    n : int
+        Total length of the axis to partition.
+    """
     pool, nt = _pool()
     if nt == 1 or n < 2 * nt:
         job(slice(0, n))
@@ -248,9 +239,20 @@ def _on_slabs(job, n):
 
 
 def _on_blocks(job, n, *, size=_BLOCK_LINES):
-    """Run ``job(start, stop)`` over consecutive blocks of ``size`` that cover
-    ``range(n)``, on the thread pool. The blocks are smaller than a thread's
-    share, so that threads on faster cores take more of them."""
+    """Run ``job(start, stop)`` over consecutive blocks covering ``range(n)``.
+
+    Blocks are smaller than a single thread's share so faster cores dynamically
+    pick up more work on SuCor's thread pool.
+
+    Parameters
+    ----------
+    job : callable
+        Function taking ``(start, stop)`` integer bounds.
+    n : int
+        Total number of items.
+    size : int, optional
+        Number of items per block.
+    """
     pool, nt = _pool()
     if nt == 1 or n <= size:
         job(0, n)
@@ -259,14 +261,43 @@ def _on_blocks(job, n, *, size=_BLOCK_LINES):
 
 
 def _cuts(m, k):
-    """Boundaries of ``k`` nearly equal consecutive parts of ``range(m)``."""
+    """Compute boundaries partitioning ``range(m)`` into ``k`` nearly equal parts.
+
+    Parameters
+    ----------
+    m : int
+        Length of the range to partition.
+    k : int
+        Number of parts.
+
+    Returns
+    -------
+    list of int
+        ``k + 1`` monotonically non-decreasing boundary indices from 0 to ``m``.
+    """
     return [int(round(i * m / k)) for i in range(k + 1)]
 
 
 def _slabs(shape, ax, k):
-    """Index tuples of up to ``k`` slabs that cover an array of ``shape``,
-    cut along its longest axis other than ``ax``: an operation along ``ax``
-    can run on each slab on its own."""
+    """Build index tuples partitioning an array into up to ``k`` slabs.
+
+    Cuts along the longest axis other than ``ax`` so operations along ``ax``
+    can run independently on each slab.
+
+    Parameters
+    ----------
+    shape : tuple of int
+        Array shape.
+    ax : int
+        Axis that must remain intact within each slab.
+    k : int
+        Maximum number of slabs.
+
+    Returns
+    -------
+    list of tuple of slice
+        Non-empty index tuples covering ``shape``.
+    """
     cax = max((d for d in range(len(shape)) if d != ax), key=shape.__getitem__)
     cuts = _cuts(shape[cax], k)
     sl = [slice(None)] * len(shape)
@@ -278,25 +309,28 @@ def _slabs(shape, ax, k):
     return out
 
 
-def _resolve_num_threads(num_threads):
-    """``num_threads`` as a count: the usable CPUs for ``None``, otherwise as
-    :func:`dipy.utils.multiproc.determine_num_processes` reads it."""
-    if num_threads is None:
-        return len(get_usable_cpu_affinity())
-    return determine_num_processes(num_threads)
-
-
 @contextlib.contextmanager
 def _threads(num_threads):
-    """Context: SuCor on ``num_threads`` threads (None: the usable CPUs).
+    """Context manager configuring SuCor's thread pool for the calling thread.
 
-    The threads are SuCor's own pool (``_pool``), which works through slabs
-    of a volume or blocks of lines with NumPy, SciPy and Cython calls that
-    release the GIL. The results do not depend on the thread count. A nested
-    context with the same count shares the pool; the pool a context made is
-    shut down when the context ends, so no thread outlives it."""
+    The pool works through slabs of a volume or blocks of lines with NumPy,
+    SciPy and Cython calls that release the GIL. Results are independent of
+    the thread count. Nested contexts with the same count share the pool; any
+    pool created by a context is shut down on exit.
+
+    Parameters
+    ----------
+    num_threads : int or None
+        Number of threads (None selects all usable CPUs via
+        :func:`dipy.utils.multiproc.determine_num_processes`).
+
+    Yields
+    ------
+    None
+        Control returns to the caller while the thread count is active.
+    """
     old_n, old_pool = _num_threads(), getattr(_STATE, "pool", None)
-    _STATE.n = _resolve_num_threads(num_threads)
+    _STATE.n = determine_num_processes(num_threads)
     if _STATE.n != old_n:
         _STATE.pool = None
     try:
@@ -309,7 +343,18 @@ def _threads(num_threads):
 
 
 def _threaded(fn):
-    """Run ``fn`` inside ``_threads``, set from its ``num_threads`` argument."""
+    """Decorate ``fn`` so it executes inside :func:`_threads`.
+
+    Parameters
+    ----------
+    fn : callable
+        Function accepting a ``num_threads`` keyword argument.
+
+    Returns
+    -------
+    callable
+        Wrapped function whose body runs with ``_threads(num_threads)`` active.
+    """
 
     @functools.wraps(fn)
     def wrapper(*args, num_threads=None, **kwargs):
@@ -325,13 +370,34 @@ def _threaded(fn):
 
 
 def _pe_edges(n):
-    """Voxel edges of a PE line of ``n`` voxels, in voxel coordinates."""
+    """Return voxel-edge coordinates for a PE line of ``n`` voxels.
+
+    Parameters
+    ----------
+    n : int
+        Number of voxels along the PE axis.
+
+    Returns
+    -------
+    ndarray, shape (n + 1,), float64
+        Edge coordinates ``[-0.5, 0.5, ..., n - 0.5]``.
+    """
     return np.arange(n + 1, dtype=np.float64) - 0.5
 
 
 def _cdf_batch(rho):
-    """CDF of the non-negative part of each line, in float64 (``cdf_lines``).
-    rho: (N, n) -> cdf: (N, n + 1)."""
+    """Compute the cumulative sum of the non-negative part of each PE line.
+
+    Parameters
+    ----------
+    rho : ndarray, shape (N, n)
+        Batch of ``N`` PE lines of length ``n``.
+
+    Returns
+    -------
+    ndarray, shape (N, n + 1), float64
+        Line CDFs starting at 0.
+    """
     rho = np.ascontiguousarray(rho, dtype=np.float64)
     cdf = np.empty((rho.shape[0], rho.shape[1] + 1), dtype=np.float64)
     cdf_lines(rho, cdf)
@@ -339,8 +405,18 @@ def _cdf_batch(rho):
 
 
 def _row_offsets(cdf_last):
-    """Offsets that make the rows' CDFs one increasing sequence
-    (``_inverse_cdf_batch``)."""
+    """Compute strictly increasing row offsets for batched ``searchsorted``.
+
+    Parameters
+    ----------
+    cdf_last : ndarray, shape (N,)
+        Total mass (last CDF entry) of each PE line.
+
+    Returns
+    -------
+    ndarray, shape (N,), float64
+        Per-row offsets separating consecutive rows in the raveled CDF.
+    """
     offsets = np.zeros(len(cdf_last), dtype=np.float64)
     if len(cdf_last) > 1:
         offsets[1:] = np.cumsum(cdf_last[:-1] + 1.0)
@@ -348,11 +424,27 @@ def _row_offsets(cdf_last):
 
 
 def _inverse_cdf_batch(cdf, masses, edges, eps, offsets):
-    """Batch generalized inverse CDF via an offset-searchsorted trick.
+    """Evaluate the batched generalized inverse CDF via offset ``searchsorted``.
 
-    ``offsets``: the rows' ``_row_offsets``; when the rows are a block of a
-    larger batch, the whole batch's (the result depends on them in the last
-    bits)."""
+    Parameters
+    ----------
+    cdf : ndarray, shape (N, n + 1)
+        Row-wise cumulative distribution functions.
+    masses : ndarray, shape (N, m)
+        Query cumulative masses per row.
+    edges : ndarray, shape (n + 1,)
+        Voxel-edge coordinates corresponding to columns of ``cdf``.
+    eps : float
+        Numerical floor avoiding division by zero in flat CDF segments.
+    offsets : ndarray, shape (N,)
+        Row offsets from :func:`_row_offsets`; passing the full-batch offsets
+        makes blocked execution bit-identical to unblocked execution.
+
+    Returns
+    -------
+    ndarray, shape (N, m), float64
+        Interpolated coordinate for each query mass.
+    """
     N, n_plus_1 = cdf.shape
     m = masses.shape[1]
 
@@ -374,7 +466,23 @@ def _inverse_cdf_batch(cdf, masses, edges, eps, offsets):
 
 
 def _pushforward_batch(rho, mapped_edges, *, eps=1e-12):
-    """Fold-aware pushforward. rho: (N, n), mapped_edges: (N, n + 1)."""
+    """Compute the fold-aware mass-conserving pushforward of PE lines.
+
+    Parameters
+    ----------
+    rho : ndarray, shape (N, n)
+        Input line densities.
+    mapped_edges : ndarray, shape (N, n + 1)
+        Destination positions of the ``n + 1`` voxel edges for each line.
+    eps : float, optional
+        Width threshold below which a collapsed voxel deposits all mass into
+        its nearest destination bin.
+
+    Returns
+    -------
+    ndarray, shape (N, n), float64
+        Pushforward densities on the original voxel grid.
+    """
     N, n = rho.shape
     out = np.zeros((N, n), dtype=np.float64)
 
@@ -422,19 +530,44 @@ def _pushforward_batch(rho, mapped_edges, *, eps=1e-12):
 
 
 def _flat_index(idx):
-    """Indices into the raveled (N, n + 1) CDF array of its entries
-    ``[row, idx[row]]``. One flat gather per volume is cheaper than indexing
-    with a row and a column array."""
+    """Convert 2-D column indices into flat indices of a raveled ``(N, m)`` array.
+
+    One flat gather per volume is faster than 2-D fancy indexing.
+
+    Parameters
+    ----------
+    idx : ndarray of int, shape (N, m)
+        Column indices per row.
+
+    Returns
+    -------
+    ndarray of intp, shape (N, m)
+        Flat indices into a raveled ``(N, m)`` array.
+    """
     N, m = idx.shape
     return idx + (np.arange(N, dtype=np.intp) * m)[:, None]
 
 
 def _linear_weights(mapped_edges):
-    """Where each mapped edge falls on the voxel grid: (flat index of the
-    voxel edge on its left, of the one on its right, weight of the right one).
+    """Precompute linear CDF interpolation indices and weights for mapped edges.
 
-    This depends on the field only, so Stage 5 computes it once per arm and
-    uses it for every volume."""
+    Depends only on the displacement field so Stage 5 computes it once per arm
+    and reuses it across all volumes of a 4-D series.
+
+    Parameters
+    ----------
+    mapped_edges : ndarray, shape (N, n + 1)
+        Mapped voxel-edge coordinates along PE.
+
+    Returns
+    -------
+    flat_l : ndarray of intp, shape (N, n + 1)
+        Flat indices of the left bracketing grid edges in the raveled CDF.
+    flat_r : ndarray of intp, shape (N, n + 1)
+        Flat indices of the right bracketing grid edges in the raveled CDF.
+    w : ndarray, shape (N, n + 1), float64
+        Linear interpolation weight on ``flat_r``.
+    """
     n = mapped_edges.shape[1] - 1
     orig_edges = _pe_edges(n)
     me = np.clip(mapped_edges, orig_edges[0], orig_edges[-1])
@@ -450,8 +583,22 @@ def _linear_weights(mapped_edges):
 
 
 def _pullback_batch(rho, mapped_edges, *, weights=None):
-    """Mass-conserving CDF pullback. rho: (N, n), mapped_edges: (N, n + 1).
-    ``weights``: ``_linear_weights(mapped_edges)`` if already computed."""
+    """Compute the linear mass-conserving CDF pullback of PE lines.
+
+    Parameters
+    ----------
+    rho : ndarray, shape (N, n)
+        Input PE lines.
+    mapped_edges : ndarray, shape (N, n + 1) or None
+        Mapped voxel-edge positions (ignored when ``weights`` is provided).
+    weights : tuple, optional
+        Precomputed ``(flat_l, flat_r, w)`` from :func:`_linear_weights`.
+
+    Returns
+    -------
+    ndarray, shape (N, n), float64
+        Resampled PE lines conserving total line sum.
+    """
     cdf = _cdf_batch(rho)
     if weights is None:
         weights = _linear_weights(mapped_edges)
@@ -463,9 +610,20 @@ def _pullback_batch(rho, mapped_edges, *, weights=None):
 
 
 def _cubic_weights(mapped_edges):
-    """``_linear_weights`` for ``_pullback_batch_cubic``: (flat index of the
-    left edge of the voxel that holds each mapped edge, of its right edge,
-    the four cubic Hermite basis values at its position in the voxel)."""
+    """Precompute monotone cubic Hermite CDF interpolation indices and basis weights.
+
+    Parameters
+    ----------
+    mapped_edges : ndarray, shape (N, n + 1)
+        Mapped voxel-edge coordinates along PE.
+
+    Returns
+    -------
+    flat_l, flat_r : ndarray of intp, shape (N, n + 1)
+        Flat indices of the left and right edges of each enclosing voxel.
+    h00, h10, h01, h11 : ndarray, shape (N, n + 1), float64
+        Cubic Hermite basis values at each mapped edge position.
+    """
     n = mapped_edges.shape[1] - 1
     me = np.clip(mapped_edges, -0.5, n - 0.5)
     i = np.clip(np.floor(me + 0.5).astype(np.intp), 0, n - 1)
@@ -484,16 +642,27 @@ def _cubic_weights(mapped_edges):
 
 
 def _pullback_batch_cubic(rho, mapped_edges, *, weights=None):
-    """Mass-conserving pullback with a monotone cubic interpolant of the CDF.
+    """Compute a mass-conserving pullback with a monotone cubic CDF interpolant.
 
-    ``_pullback_batch`` interpolates the CDF linearly between voxel edges,
-    which for a sub-voxel shift is linear interpolation of the image. Here the
-    CDF is a cubic Hermite spline whose slope at each voxel edge is the
-    harmonic mean of the two neighboring voxels (Fritsch and Carlson), zero
-    next to an empty voxel. The CDF stays monotone, so the output is
-    non-negative, and the output sum along the line still equals the input
-    sum exactly. ``weights``: ``_cubic_weights(mapped_edges)`` if already
-    computed."""
+    Uses a Fritsch-Carlson cubic Hermite spline whose slope at each interior
+    voxel edge is the harmonic mean of the two neighboring voxel intensities
+    (zero next to an empty voxel). The CDF remains monotone so the output is
+    non-negative and exactly sum-conserving along each PE line.
+
+    Parameters
+    ----------
+    rho : ndarray, shape (N, n)
+        Input PE lines.
+    mapped_edges : ndarray, shape (N, n + 1) or None
+        Mapped voxel-edge positions (ignored when ``weights`` is provided).
+    weights : tuple, optional
+        Precomputed weights from :func:`_cubic_weights`.
+
+    Returns
+    -------
+    ndarray, shape (N, n), float64
+        Resampled PE lines.
+    """
     r = np.clip(rho, 0.0, None)
     cdf = _cdf_batch(r)
     m = np.zeros_like(cdf)
@@ -516,11 +685,21 @@ def _pullback_batch_cubic(rho, mapped_edges, *, weights=None):
 
 
 def _edges_from_field(field_lines):
-    """Voxel-center displacements (N, n) -> voxel-edge displacements
-    (N, n + 1).
+    """Interpolate voxel-center PE displacements to voxel-edge displacements.
 
-    The two field-of-view end edges take the displacement of the interior
-    edge next to them (see ``_FluidSSD._edges_field``)."""
+    The two field-of-view end edges copy the adjacent interior edge
+    displacement so boundary shifts match :class:`_FluidSSD`.
+
+    Parameters
+    ----------
+    field_lines : ndarray, shape (N, n)
+        Voxel-center PE displacements.
+
+    Returns
+    -------
+    ndarray, shape (N, n + 1), float64
+        Voxel-edge PE displacements.
+    """
     n = field_lines.shape[1]
     u = np.empty((field_lines.shape[0], n + 1), dtype=np.float64)
     u[:, 1:-1] = 0.5 * (field_lines[:, :-1] + field_lines[:, 1:])
@@ -592,11 +771,32 @@ def _column_ot(a_lines, b_lines, *, eps=1e-8, mass_floor_pct=1.0):
 
 
 def _column_ot_blocks(a_lines, b_lines, idx_v, ma_v, mb_v, mbar, line_conf, edges, eps):
-    """The valid lines' field, computed on blocks of lines in threads.
+    """Compute Stage-2 optimal-transport displacements on threaded line blocks.
 
     Every operation is per line except the row offsets of
-    ``_inverse_cdf_batch``, which are computed for the whole batch first, so
-    the result does not depend on the blocks."""
+    :func:`_inverse_cdf_batch`, which are computed across the entire batch
+    first so the result is independent of block boundaries and thread count.
+
+    Parameters
+    ----------
+    a_lines, b_lines : ndarray, shape (N, n)
+        PE+ and PE- lines.
+    idx_v : ndarray of int
+        Indices of valid lines above the mass floor.
+    ma_v, mb_v, mbar : ndarray, shape (len(idx_v),)
+        PE+ mass, PE- mass, and mean mass of each valid line.
+    line_conf : ndarray, shape (N,)
+        Mass-balance confidence weight per line.
+    edges : ndarray, shape (n + 1,)
+        Voxel-edge coordinates from :func:`_pe_edges`.
+    eps : float
+        Numerical floor.
+
+    Returns
+    -------
+    ndarray, shape (len(idx_v), n), float64
+        Confidence-weighted center displacements for all valid lines.
+    """
     pool, nt = _pool()
     nv = len(idx_v)
     nb = max(nt, -(-nv // 1024))
@@ -650,8 +850,20 @@ def _column_ot_blocks(a_lines, b_lines, idx_v, ma_v, mb_v, mbar, line_conf, edge
 
 
 def _cross_pe_grad_std(u):
-    """MAD-based noise estimate of the gradients across the axes of ``u``
-    other than the last."""
+    """Estimate cross-PE gradient noise via median absolute deviation.
+
+    Parameters
+    ----------
+    u : ndarray
+        PE-last displacement field.
+
+    Returns
+    -------
+    float
+        Normal-scaled MAD of non-zero finite differences across all axes
+        except the last, or ``0.0`` if fewer than 10 non-zero differences
+        exist.
+    """
     gc = np.concatenate([np.diff(u, axis=ax).ravel() for ax in range(u.ndim - 1)])
     nz = gc[gc != 0]
     if len(nz) < 10:
@@ -660,6 +872,19 @@ def _cross_pe_grad_std(u):
 
 
 def _mad_noise(vals):
+    """Estimate per-voxel noise standard deviation from first differences via MAD.
+
+    Parameters
+    ----------
+    vals : ndarray
+        1-D array of first differences.
+
+    Returns
+    -------
+    float or None
+        Estimated noise standard deviation (floored at ``1e-3``), or None if
+        fewer than 10 samples are provided.
+    """
     if len(vals) < 10:
         return None
     sigma = median_abs_deviation(vals, scale="normal")
@@ -667,9 +892,23 @@ def _mad_noise(vals):
 
 
 def _estimate_field_noise(field0, valid_mask):
-    """Per-axis MAD noise of the field from the finite differences that end
-    on a voxel of ``valid_mask`` (an axis with too few differences: all axes
-    pooled)."""
+    """Estimate per-axis noise standard deviation of the raw Stage-2 field.
+
+    Uses first differences ending on voxels inside ``valid_mask``; axes with
+    too few samples fall back to the pooled estimate across all axes.
+
+    Parameters
+    ----------
+    field0 : ndarray
+        Raw PE-last displacement field.
+    valid_mask : ndarray of bool
+        Boolean mask of valid field voxels.
+
+    Returns
+    -------
+    list of float
+        Noise standard deviation along each axis of ``field0``.
+    """
     ndim = field0.ndim
     fallback = max(
         float(np.std(field0[field0 != 0])) * 0.1 if np.any(field0 != 0) else 0.1,
@@ -695,14 +934,48 @@ _SQRT2 = float(np.sqrt(2.0))
 
 
 def _narrow(u, ax, start, length):
-    """View of ``length`` indices of axis ``ax`` of ``u``, from ``start``."""
+    """Return a slice view of ``length`` elements along axis ``ax`` of ``u``.
+
+    Parameters
+    ----------
+    u : ndarray
+        Input array.
+    ax : int
+        Axis to slice.
+    start : int
+        Starting index along ``ax``.
+    length : int
+        Number of elements to include.
+
+    Returns
+    -------
+    ndarray
+        Sliced view into ``u``.
+    """
     return u[(slice(None),) * ax + (slice(start, start + length),)]
 
 
 def _diag_slices(u, ax0, ax1, direction):
-    """(dst, src) views of a diagonal difference in the (ax0, ax1) plane:
-    u[i+1, j+1] - u[i, j] (direction +1) or u[i+1, j] - u[i, j+1]
-    (direction -1)."""
+    """Return ``(dst, src)`` array views for a diagonal finite difference.
+
+    Gives ``u[i+1, j+1] - u[i, j]`` for ``direction == +1`` or
+    ``u[i+1, j] - u[i, j+1]`` for ``direction == -1`` in the ``(ax0, ax1)``
+    plane.
+
+    Parameters
+    ----------
+    u : ndarray
+        Input array.
+    ax0, ax1 : int
+        Two distinct axes defining the plane.
+    direction : {1, -1}
+        Diagonal orientation.
+
+    Returns
+    -------
+    dst, src : ndarray
+        Offset views into ``u`` whose difference gives the diagonal gradient.
+    """
     n0, n1 = u.shape[ax0], u.shape[ax1]
     hi, lo = _narrow(u, ax0, 1, n0 - 1), _narrow(u, ax0, 0, n0 - 1)
     if direction == 1:
@@ -711,16 +984,30 @@ def _diag_slices(u, ax0, ax1, direction):
 
 
 def _apply_artur_op(u, w_data, w_axis, w_diag, shape):
-    """The operator of one reweighting step: the data term plus the weighted
-    axis and diagonal difference operators.
+    """Apply the threaded Stage-3 IRLS linear operator to flattened vector ``u``.
 
-    ``w_axis`` holds (lam * w, ax) and ``w_diag`` (0.25 * lam * w, ax0, ax1,
-    direction), pre-scaled once per step, and each term is scattered straight
-    into the output.
+    Combines the data fidelity term with weighted axial and diagonal
+    difference operators on overlapping slabs of axis 0 so results are
+    independent of thread count.
 
-    The operator runs on slabs of the first axis on the thread pool. A slab is
-    computed with one more plane on each side, which gives every voxel inside
-    it all of its terms, in the same order."""
+    Parameters
+    ----------
+    u : ndarray, shape (Nvox,)
+        Flattened displacement field.
+    w_data : ndarray, shape ``shape``
+        Per-voxel data-fidelity weights.
+    w_axis : list of tuple
+        Pairs ``(lam * w, ax)`` for axial difference terms.
+    w_diag : list of tuple
+        Tuples ``(0.25 * lam * w, ax0, ax1, direction)`` for diagonal terms.
+    shape : tuple of int
+        Unflattened array shape.
+
+    Returns
+    -------
+    ndarray, shape (Nvox,)
+        Flattened operator output.
+    """
     u = u.reshape(shape)
     n0 = shape[0]
     if len(shape) < 2:
@@ -746,6 +1033,24 @@ def _apply_artur_op(u, w_data, w_axis, w_diag, shape):
 
 
 def _artur_op(u, w_data, w_axis, w_diag):
+    """Evaluate the unthreaded Stage-3 IRLS linear operator on a slab or volume.
+
+    Parameters
+    ----------
+    u : ndarray
+        Displacement field slab.
+    w_data : ndarray
+        Data-fidelity weights matching ``u.shape``.
+    w_axis : list of tuple
+        Pairs ``(scaled_weight, axis)`` for axial difference terms.
+    w_diag : list of tuple
+        Tuples ``(scaled_weight, ax0, ax1, direction)`` for diagonal terms.
+
+    Returns
+    -------
+    ndarray
+        Result of applying the symmetric positive semi-definite operator to ``u``.
+    """
     shape = u.shape
     out = w_data * u
     for lw, ax in w_axis:
@@ -764,8 +1069,23 @@ def _artur_op(u, w_data, w_axis, w_diag):
 
 
 def _slab_map(fn, u, axes):
-    """``fn(u)`` for an elementwise ``fn`` of differences of ``u`` along
-    ``axes``, computed on slabs of another axis on the thread pool."""
+    """Apply an elementwise difference function ``fn`` to ``u`` on threaded slabs.
+
+    Parameters
+    ----------
+    fn : callable
+        Function mapping a slab of ``u`` to differences shrunk by 1 along
+        each axis in ``axes``.
+    u : ndarray
+        Input array.
+    axes : sequence of int
+        Axes along which ``fn`` takes first differences.
+
+    Returns
+    -------
+    ndarray
+        Combined output array with ``u.shape[d] - 1`` for ``d in axes``.
+    """
     free = [d for d in range(u.ndim) if d not in axes]
     if not free:
         return fn(u)
@@ -785,11 +1105,27 @@ def _slab_map(fn, u, axes):
 
 
 def _const_weight_symbol(shape, lams, w_axis_means, w_diag_means):
-    """Fourier symbol of the operator with every weight replaced by its mean.
+    """Build the Fourier symbol of the constant-weight Stage-3 operator.
 
-    ``lams``: the regularization weight of each axis. The symbol is the
-    preconditioner of the conjugate gradients and, with unit weights, the L2
-    problem of the Morozov search."""
+    Used as the FFT preconditioner for conjugate gradients and, with unit
+    weights, for closed-form L2 solves in the Morozov search.
+
+    Parameters
+    ----------
+    shape : tuple of int
+        Volume shape.
+    lams : sequence of float
+        Per-axis regularization weights.
+    w_axis_means : sequence of float
+        Mean axial IRLS weights.
+    w_diag_means : sequence of tuple of 2 floats
+        Mean ``(plus, minus)`` diagonal IRLS weights for each axis pair.
+
+    Returns
+    -------
+    ndarray, shape ``shape``, float64
+        Real, even Fourier symbol of the operator.
+    """
     ndim = len(shape)
     K = np.ones(shape, dtype=np.float64)
     for ax in range(ndim):
@@ -825,9 +1161,20 @@ _FFT_SLAB = 8  # planes per piece of the threaded FFTs
 
 
 def _on_fixed_blocks(job, n, size):
-    """Run ``job(start, stop)`` over consecutive blocks of ``size`` that cover
-    ``range(n)``, on the thread pool. Unlike ``_on_blocks`` the blocks are the
-    same for any thread count."""
+    """Run ``job(start, stop)`` over fixed-size blocks covering ``range(n)``.
+
+    Unlike :func:`_on_blocks`, block boundaries are identical for every thread
+    count to guarantee bit-reproducible transforms.
+
+    Parameters
+    ----------
+    job : callable
+        Function taking ``(start, stop)`` bounds.
+    n : int
+        Total range length.
+    size : int
+        Fixed block size.
+    """
     starts = range(0, n, size)
     pool, nt = _pool()
     if nt == 1 or n <= size:
@@ -838,14 +1185,22 @@ def _on_fixed_blocks(job, n, size):
 
 
 def _rfftn(x):
-    """``scipy.fft.rfftn`` of a real array of 2 or more dimensions, on SuCor's
-    threads.
+    """Compute a thread-count-invariant real N-D FFT on SuCor's thread pool.
 
-    SciPy's own threads (``workers``) change the last digits of the result
-    with their number, because the lines a thread gets decide which of them
-    are transformed together in one SIMD vector. Here the array is cut into
-    slabs of a fixed size, each transformed by one thread, so the result is
-    the same for any thread count."""
+    SciPy's internal multithreading can change trailing bits with thread count
+    due to SIMD batching. Partitioning into fixed-size slabs keeps the output
+    bit-identical across thread counts.
+
+    Parameters
+    ----------
+    x : ndarray
+        Real input array with at least two dimensions.
+
+    Returns
+    -------
+    ndarray, complex128
+        Half-spectrum real FFT matching ``scipy.fft.rfftn(x)``.
+    """
     half = np.empty(x.shape[:-1] + (x.shape[-1] // 2 + 1,), dtype=np.complex128)
     inner = tuple(range(1, x.ndim))
 
@@ -863,7 +1218,20 @@ def _rfftn(x):
 
 
 def _irfftn(X, shape):
-    """Inverse of ``_rfftn``: a real array of ``shape``."""
+    """Compute the thread-count-invariant inverse of :func:`_rfftn`.
+
+    Parameters
+    ----------
+    X : ndarray, complex128
+        Half-spectrum array produced by :func:`_rfftn`.
+    shape : tuple of int
+        Target real array shape.
+
+    Returns
+    -------
+    ndarray, shape ``shape``, float64
+        Inverse real FFT matching ``scipy.fft.irfftn(X, s=shape)``.
+    """
     half = np.empty_like(X)
     inner = tuple(range(1, len(shape)))
 
@@ -881,14 +1249,43 @@ def _irfftn(X, shape):
 
 
 def _rfft_half(K):
-    """The rfft half of a real, even Fourier symbol."""
+    """Slice the non-redundant rfft half of a real, even Fourier symbol.
+
+    Parameters
+    ----------
+    K : ndarray
+        Full Fourier symbol.
+
+    Returns
+    -------
+    ndarray
+        Contiguous half-spectrum view along the last axis.
+    """
     return np.ascontiguousarray(K[..., : K.shape[-1] // 2 + 1])
 
 
 def _morozov_lambda_l2(field0, valid, sigma_pe_target, pe_ratio):
-    """Regularization weight by the discrepancy principle on the L2 problem
-    (closed form in Fourier space): bisection on lambda until the cross-PE
-    gradient noise of the solution matches ``sigma_pe_target``."""
+    """Select the Stage-3 regularization weight via the Morozov discrepancy principle.
+
+    Bisects on the cross-PE weight ``lambda`` using closed-form Fourier L2
+    solves until the cross-PE gradient noise matches ``sigma_pe_target``.
+
+    Parameters
+    ----------
+    field0 : ndarray
+        Raw PE-last displacement field.
+    valid : ndarray of float or bool
+        Data-fidelity mask.
+    sigma_pe_target : float
+        Target cross-PE gradient standard deviation.
+    pe_ratio : float
+        Ratio of PE to cross-PE regularization weights.
+
+    Returns
+    -------
+    float
+        Selected cross-PE regularization weight.
+    """
     shape = field0.shape
     ndim = len(shape)
     f_hat = _rfftn(field0 * valid)
@@ -918,8 +1315,31 @@ def _morozov_lambda_l2(field0, valid, sigma_pe_target, pe_ratio):
 
 
 def _pcg(matvec, psolve, b, x0, rtol, maxiter):
-    """``scipy.sparse.linalg.cg``, step for step, with sums that do not go
-    through BLAS (whose threads would change the last bits)."""
+    """Run preconditioned conjugate gradients with thread-invariant inner products.
+
+    Mirrors ``scipy.sparse.linalg.cg`` step for step while avoiding BLAS dot
+    products whose thread count can alter trailing bits.
+
+    Parameters
+    ----------
+    matvec : callable
+        Symmetric positive-definite linear operator.
+    psolve : callable
+        Preconditioner inverse action.
+    b : ndarray
+        Right-hand side vector.
+    x0 : ndarray
+        Initial guess.
+    rtol : float
+        Relative residual tolerance.
+    maxiter : int
+        Maximum number of CG iterations.
+
+    Returns
+    -------
+    ndarray
+        Approximate solution vector.
+    """
 
     def dot(a, c):
         return float(np.sum(a * c))
@@ -1090,7 +1510,22 @@ def _charbonnier_regularize(
 
 
 def _fft_precond(r, *, inv_sym, shape):
-    """The constant-weight Fourier preconditioner applied to the vector ``r``."""
+    """Apply the constant-weight Fourier preconditioner to flattened vector ``r``.
+
+    Parameters
+    ----------
+    r : ndarray, shape (Nvox,)
+        Flattened residual vector.
+    inv_sym : ndarray
+        Reciprocal half-spectrum Fourier symbol.
+    shape : tuple of int
+        3-D volume shape.
+
+    Returns
+    -------
+    ndarray, shape (Nvox,)
+        Preconditioned residual vector.
+    """
     return _irfftn(_rfftn(r.reshape(shape)) * inv_sym, shape).reshape(-1)
 
 
@@ -1106,12 +1541,25 @@ def _fft_precond(r, *, inv_sym, shape):
 
 
 def _gaussian_mt(x, sigmas, *, order=None):
-    """``scipy.ndimage.gaussian_filter(x, sigmas, mode="nearest")`` with each
-    axis' line filter run on slabs in threads (SciPy releases the GIL there).
+    """Apply separable Gaussian filtering on threaded slabs with nearest padding.
 
-    The code per line is the same, so the bits are the same. ``order``: the
-    axes in the order they are filtered (default 0, 1, ...; the intermediate
-    results are rounded to ``x.dtype``, so the order is part of the result)."""
+    Matches ``scipy.ndimage.gaussian_filter(x, sigmas, mode="nearest")`` bit
+    for bit while releasing the GIL across slabs.
+
+    Parameters
+    ----------
+    x : ndarray
+        Input array.
+    sigmas : sequence of float
+        Per-axis Gaussian standard deviations in voxels.
+    order : sequence of int, optional
+        Axis filtering order (defaults to ``range(x.ndim)``).
+
+    Returns
+    -------
+    ndarray
+        Smoothed copy of ``x`` in ``x.dtype``.
+    """
     pool, nt = _pool()
     cur, out = x, None
     for ax in range(x.ndim) if order is None else order:
@@ -1130,11 +1578,38 @@ def _gaussian_mt(x, sigmas, *, order=None):
 
 
 def _fwhm_to_sigma(fwhm):
+    """Convert a Gaussian full width at half maximum to standard deviation.
+
+    Parameters
+    ----------
+    fwhm : float
+        Full width at half maximum.
+
+    Returns
+    -------
+    float
+        Equivalent Gaussian standard deviation.
+    """
     return fwhm / math.sqrt(8 * math.log(2))
 
 
 def _smooth(v, fwhm_mm, vox_mm):
-    """Gaussian smoothing of a float32 volume, FWHM in mm."""
+    """Smooth a 3-D volume with an isotropic physical-space Gaussian kernel.
+
+    Parameters
+    ----------
+    v : ndarray, shape (X, Y, Z)
+        Input volume.
+    fwhm_mm : float
+        Gaussian FWHM in millimetres (non-positive returns ``v`` unchanged).
+    vox_mm : sequence of 3 floats
+        Voxel dimensions in millimetres.
+
+    Returns
+    -------
+    ndarray, shape (X, Y, Z)
+        Smoothed volume.
+    """
     if fwhm_mm <= 0:
         return v
     sig = _fwhm_to_sigma(fwhm_mm)
@@ -1142,11 +1617,23 @@ def _smooth(v, fwhm_mm, vox_mm):
 
 
 def _block_mean(v, ss):
-    """Block average of a volume by the integer factor ``ss``, in its dtype.
+    """Downsample a 3-D volume by averaging integer ``ss x ss x ss`` blocks.
 
-    A remainder at the far faces is filled up with the edge values, so every
-    voxel is in a block and coarse voxel k is centered on the fine position
-    ``k * ss + (ss - 1) / 2``."""
+    Pads trailing faces with edge values so coarse voxel ``k`` sits at fine
+    coordinate ``k * ss + (ss - 1) / 2``.
+
+    Parameters
+    ----------
+    v : ndarray, shape (X, Y, Z)
+        Input 3-D volume.
+    ss : int
+        Integer block-averaging factor (``<= 1`` returns ``v`` unchanged).
+
+    Returns
+    -------
+    ndarray
+        Block-averaged volume preserving ``v.dtype``.
+    """
     if ss <= 1:
         return v
     pads = [(0, (ss - s % ss) % ss) for s in v.shape]
@@ -1157,8 +1644,22 @@ def _block_mean(v, ss):
 
 
 def _upsample(f, target, ss):
-    """Trilinear resampling of a float32 volume from the grid of
-    ``_block_mean(., ss)`` back onto the fine grid of shape ``target``."""
+    """Trilinearly upsample a block-averaged float32 volume back to ``target``.
+
+    Parameters
+    ----------
+    f : ndarray, shape (Xc, Yc, Zc)
+        Coarse float32 volume on the grid of ``_block_mean(., ss)``.
+    target : tuple of 3 ints
+        Target fine-grid shape.
+    ss : int
+        Integer subsampling factor used to create ``f``.
+
+    Returns
+    -------
+    ndarray, shape ``target``, float32
+        Upsampled volume.
+    """
     f = np.ascontiguousarray(f, dtype=np.float32)
     out = np.empty(tuple(target), dtype=np.float32)
     _on_blocks(
@@ -1170,14 +1671,30 @@ def _upsample(f, target, ss):
 
 
 def _pm_denoise(u, axes, delta, *, n_it=4, dt=0.2):
-    """Edge-aware (Perona-Malik) diffusion of the field along ``axes`` (the
-    cross-PE axes), with the Charbonnier conductance
-    ``1 / sqrt(1 + (d / delta)^2)``.
+    """Run edge-aware Perona-Malik diffusion along the cross-PE axes of ``u``.
 
-    Flat regions diffuse while sharp displacement edges (air-tissue
-    boundaries) are kept; the PE axis is left untouched. Runs on slabs in
-    threads: a slab is cut along an axis other than the one differenced, so
-    it needs no neighbors. A new array is returned."""
+    Uses the Charbonnier conductance ``1 / sqrt(1 + (d / delta)^2)`` so flat
+    regions smooth while air-tissue edges are preserved. Runs on independent
+    slabs in SuCor's thread pool.
+
+    Parameters
+    ----------
+    u : ndarray
+        Input displacement field.
+    axes : sequence of int
+        Axes along which diffusion is applied (cross-PE axes).
+    delta : float
+        Edge-preservation scale parameter.
+    n_it : int, optional
+        Number of explicit diffusion steps.
+    dt : float, optional
+        Explicit diffusion step size.
+
+    Returns
+    -------
+    ndarray
+        Denoised displacement field (new array).
+    """
     pool, nt = _pool()
     nd = u.ndim
     for _ in range(n_it):
@@ -1225,16 +1742,53 @@ class _FluidSSD:
         self._line_ssd = np.empty(self.N, dtype=np.float64)
 
     def _cdf(self, img):
+        """Compute line CDFs of a PE-last volume on the thread pool.
+
+        Parameters
+        ----------
+        img : ndarray, shape (..., n)
+            PE-last volume.
+
+        Returns
+        -------
+        ndarray, shape (N, n + 1)
+            Line cumulative sums in ``img.dtype``.
+        """
         lines = np.ascontiguousarray(img).reshape(self.N, self.n)
         cdf = np.empty((self.N, self.n + 1), dtype=lines.dtype)
         _on_blocks(lambda lo, hi: cdf_lines(lines[lo:hi], cdf[lo:hi]), self.N)
         return cdf
 
     def _lines(self, u):
+        """Reshape a PE-last field to contiguous ``(N, n)`` lines.
+
+        Parameters
+        ----------
+        u : ndarray
+            PE-last displacement field.
+
+        Returns
+        -------
+        ndarray, shape (N, n)
+            Contiguous 2-D line view in ``self.cdf_a.dtype``.
+        """
         return np.ascontiguousarray(u, dtype=self.cdf_a.dtype).reshape(self.N, self.n)
 
     def value_grad(self, u):
-        """(SSD, gradient with u's shape). ``u``: PE last."""
+        """Evaluate the CDF-SSD objective and its gradient with respect to ``u``.
+
+        Parameters
+        ----------
+        u : ndarray, shape (..., n)
+            PE-last displacement field.
+
+        Returns
+        -------
+        ssd : float
+            Normalized sum of squared differences between corrected arms.
+        grad : ndarray, shape (..., n)
+            Gradient of ``ssd`` with respect to ``u``.
+        """
         g = np.empty((self.N, self.n), dtype=self.cdf_a.dtype)
         lines, ssd = self._lines(u), self._line_ssd
 
@@ -1252,12 +1806,41 @@ class _FluidSSD:
         return float(ssd.sum()) / self.den, g.reshape(self.shape)
 
     def value_grad_motion(self, u, pe, vol, rot, shift, spacing, step, origin):
-        """SSD when the PE- image is ``vol`` moved rigidly: for the voxel
-        with index ``i`` of the level's grid, at the point
-        ``x = i * step + origin``, ``vol`` at the voxel coordinates
-        ``(rot @ x + shift) / spacing`` (the pullback out(x) = vol(A x)).
-        ``u``: PE last; ``vol``: original orientation, ``pe`` its PE axis.
-        Returns (SSD, gradient in ``u``, in ``rot``, in ``shift``)."""
+        """Evaluate CDF-SSD and gradients with respect to field and rigid motion.
+
+        Samples ``vol`` at pullback coordinates ``(rot @ x + shift) / spacing``
+        for each level voxel ``x = i * step + origin``.
+
+        Parameters
+        ----------
+        u : ndarray, shape (..., n)
+            PE-last displacement field.
+        pe : int
+            Phase-encoding axis of ``vol``.
+        vol : ndarray, shape (X, Y, Z)
+            Original-orientation PE- volume.
+        rot : ndarray, shape (3, 3)
+            World rotation matrix.
+        shift : ndarray, shape (3,)
+            World translation vector in mm.
+        spacing : array-like, shape (3,)
+            Voxel spacing of ``vol`` in mm.
+        step : array-like, shape (3,)
+            Voxel spacing of the level grid in mm.
+        origin : array-like, shape (3,)
+            World coordinate of voxel 0 of the level grid in mm.
+
+        Returns
+        -------
+        ssd : float
+            Normalized sum of squared differences.
+        g_u : ndarray, shape (..., n)
+            Gradient with respect to ``u``.
+        g_rot : ndarray, shape (3, 3)
+            Gradient with respect to ``rot``.
+        g_shift : ndarray, shape (3,)
+            Gradient with respect to ``shift``.
+        """
         g = np.empty((self.N, self.n), dtype=self.cdf_a.dtype)
         line_motion = np.empty((self.N, 12), dtype=np.float64)
 
@@ -1297,8 +1880,20 @@ class _FluidSSD:
 
 
 def _rotation(w):
-    """Rotation matrix of the rotation vector ``w`` and its derivatives:
-    ``dR[k]`` is the derivative in ``w[k]``."""
+    """Compute a 3-D rotation matrix from axis-angle ``w`` and its Jacobians.
+
+    Parameters
+    ----------
+    w : array-like, shape (3,)
+        Axis-angle rotation vector in radians.
+
+    Returns
+    -------
+    R : ndarray, shape (3, 3), float64
+        Rotation matrix via Rodrigues' formula.
+    dR : ndarray, shape (3, 3, 3), float64
+        Partial derivatives ``dR[k] = dR / dw[k]``.
+    """
     w = np.asarray(w, dtype=np.float64)
     th2 = float(w @ w)
     K = np.array([[0.0, -w[2], w[1]], [w[2], 0.0, -w[0]], [-w[1], w[0], 0.0]])
@@ -1322,8 +1917,24 @@ def _rotation(w):
 
 
 def _rigid_from_params(rot, trans, center, pe_axis):
-    """4x4 world transform from a rotation vector ``rot`` [3] and the
-    cross-PE translation ``trans`` [2], rotating about ``center``."""
+    """Build a 4x4 world rigid transform with zero translation along ``pe_axis``.
+
+    Parameters
+    ----------
+    rot : array-like, shape (3,)
+        Axis-angle rotation vector about ``center`` in radians.
+    trans : array-like, shape (2,)
+        Cross-PE translation components in millimetres.
+    center : array-like, shape (3,)
+        Rotation center in millimetres.
+    pe_axis : int
+        Phase-encoding axis along which translation is held at zero.
+
+    Returns
+    -------
+    ndarray, shape (4, 4), float64
+        Homogeneous rigid transformation matrix.
+    """
     R, _ = _rotation(rot)
     c = np.asarray(center, dtype=np.float64)
     t = np.zeros(3)
@@ -1335,9 +1946,28 @@ def _rigid_from_params(rot, trans, center, pe_axis):
 
 
 def _rigid_param_grads(rot, center, pe_axis, g_rot, g_shift):
-    """Gradients in the rotation vector and the cross-PE translation of
-    ``_rigid_from_params``, from the gradients ``g_rot`` and ``g_shift`` in
-    the rotation matrix and the translation of the transform."""
+    """Backpropagate matrix gradients to ``(rot, trans)`` rigid parameters.
+
+    Parameters
+    ----------
+    rot : array-like, shape (3,)
+        Current axis-angle rotation vector in radians.
+    center : array-like, shape (3,)
+        Rotation center in millimetres.
+    pe_axis : int
+        Phase-encoding axis whose translation component is fixed at zero.
+    g_rot : ndarray, shape (3, 3)
+        Gradient with respect to the 3x3 rotation matrix.
+    g_shift : ndarray, shape (3,)
+        Gradient with respect to the 3-element affine translation vector.
+
+    Returns
+    -------
+    grad_rot : ndarray, shape (3,)
+        Gradient with respect to ``rot``.
+    grad_trans : ndarray, shape (2,)
+        Gradient with respect to cross-PE ``trans``.
+    """
     _, dR = _rotation(rot)
     c = np.asarray(center, dtype=np.float64)
     # the translation of the transform is t + c - R c
@@ -1367,6 +1997,13 @@ class _Adam:
         self.t = 0
 
     def step(self, grads):
+        """Apply one Adam update in place to all tracked parameter arrays.
+
+        Parameters
+        ----------
+        grads : sequence of ndarray
+            Gradients matching ``self.params``.
+        """
         self.t += 1
         c1 = 1 - self.beta1**self.t
         c2 = math.sqrt(1 - self.beta2**self.t)
@@ -1788,22 +2425,65 @@ def _fluid_refine(
 
 
 def _head_mask(vol):
+    """Build a simple foreground head mask from intensity thresholding.
+
+    Parameters
+    ----------
+    vol : ndarray
+        Input 3-D volume.
+
+    Returns
+    -------
+    ndarray of bool
+        Boolean mask of voxels above 7.5% of the 99th percentile intensity.
+    """
     return vol > 0.075 * np.percentile(vol, 99)
 
 
 def _voxel_affine(A, voxel_size):
-    """The world (mm) affine ``A`` as an affine between voxel coordinates of
-    a grid with ``voxel_size``."""
+    """Convert a 4x4 world (mm) affine ``A`` to voxel coordinates.
+
+    Parameters
+    ----------
+    A : array-like, shape (4, 4)
+        World-space affine transformation in millimetres.
+    voxel_size : sequence of 3 floats
+        Voxel dimensions in millimetres.
+
+    Returns
+    -------
+    ndarray, shape (4, 4), float64
+        Equivalent affine matrix in voxel coordinates.
+    """
     aff = np.diag([float(v) for v in voxel_size] + [1.0])
     return np.linalg.inv(aff) @ np.asarray(A, np.float64) @ aff
 
 
 def _apply_world_affine(vol, A, ref_shape, voxel_size, *, order=_ARM_RESAMPLE_ORDER):
-    """Resample ``vol`` through world affine ``A`` onto the ``ref_shape`` grid
-    (pullback: out(x) = vol(A x), zero outside).
+    """Resample ``vol`` through world affine ``A`` onto ``ref_shape``.
 
-    ``order`` is the spline order; cubic overshoot below zero is clipped,
-    since the transport stages need non-negative images."""
+    Uses pullback convention ``out(x) = vol(A x)`` with zero padding outside
+    the volume. Cubic overshoot below zero is clipped so transport stages
+    receive non-negative inputs.
+
+    Parameters
+    ----------
+    vol : ndarray, shape (X, Y, Z)
+        Volume to resample.
+    A : array-like, shape (4, 4)
+        World-space pullback affine in millimetres.
+    ref_shape : sequence of 3 ints
+        Output voxel grid shape.
+    voxel_size : sequence of 3 floats
+        Voxel dimensions in millimetres.
+    order : int, optional
+        B-spline interpolation order.
+
+    Returns
+    -------
+    ndarray, shape ``ref_shape``, float32
+        Resampled volume.
+    """
     M = _voxel_affine(A, voxel_size)
     out = affine_transform(
         np.asarray(vol, np.float32),
@@ -1818,12 +2498,26 @@ def _apply_world_affine(vol, A, ref_shape, voxel_size, *, order=_ARM_RESAMPLE_OR
 
 
 def _field_in_moving_frame(field, A, voxel_size):
-    """The field (PE+ frame) resampled into the PE- arm's own frame.
+    """Resample the PE+ scalar displacement field into the PE- arm's frame.
 
-    The aligned PE- arm is ``b(A x)``, so the PE- point ``y`` is the PE+ point
-    ``A^-1 y``. The field is a scalar that moves with the head, and each arm
-    displaces it along its own PE axis, so it is sampled and not rotated.
-    Cubic B-spline, edge values extended past the field of view."""
+    Because the aligned PE- arm is ``b(A x)``, PE- voxel ``y`` corresponds to
+    PE+ point ``A^-1 y``. Uses cubic B-spline interpolation with nearest-edge
+    extension.
+
+    Parameters
+    ----------
+    field : ndarray, shape (X, Y, Z)
+        Displacement field in the PE+ frame.
+    A : array-like, shape (4, 4)
+        World-space rigid transform aligning PE- onto PE+.
+    voxel_size : sequence of 3 floats
+        Voxel dimensions in millimetres.
+
+    Returns
+    -------
+    ndarray, shape (X, Y, Z), float64
+        Displacement field in the PE- acquisition's frame.
+    """
     Minv = np.linalg.inv(_voxel_affine(A, voxel_size))
     return affine_transform(
         np.asarray(field, np.float64),
@@ -1857,13 +2551,13 @@ def minus_to_plus(data_minus, affine, voxel_size):
 
     Returns
     -------
-    moved : ndarray
+    ndarray
         ``data_minus`` on the PE+ grid, or ``data_minus`` itself when
         ``affine`` is None.
 
     See Also
     --------
-    sucor
+    sucor : Estimate the displacement field and inter-arm rigid transform.
     """
     if affine is None:
         return data_minus
@@ -1877,10 +2571,25 @@ def minus_to_plus(data_minus, affine, voxel_size):
 
 
 def _rigid_size(A, center):
-    """(translation in mm, rotation in degrees) of a world rigid transform.
-    The translation is the displacement of ``center``, the point the head
-    turns about: that of the origin would grow with the rotation and with
-    the distance of the head from the origin."""
+    """Compute translation (mm) and rotation (deg) magnitudes of a rigid affine.
+
+    Measures translation at ``center`` (the head centroid) rather than the
+    coordinate origin so rotation does not artificially inflate translation.
+
+    Parameters
+    ----------
+    A : ndarray, shape (4, 4)
+        World-space rigid transformation matrix.
+    center : array-like, shape (3,)
+        Reference rotation center in millimetres.
+
+    Returns
+    -------
+    trans_mm : float
+        Displacement magnitude of ``center`` in millimetres.
+    rot_deg : float
+        Rotation angle magnitude in degrees.
+    """
     c = np.asarray(center, dtype=np.float64)
     t = float(np.linalg.norm(A[:3, :3] @ c + A[:3, 3] - c))
     cos_t = np.clip((np.trace(A[:3, :3]) - 1.0) / 2.0, -1.0, 1.0)
@@ -1975,8 +2684,24 @@ def _estimate_arm_alignment(
 
 
 def _smooth_log_ratio(ca, cb, voxel_size, fwhm_mm):
-    """Head-masked, normalized-convolution smoothing of log(ca / cb), tapered
-    to 0 outside the head."""
+    """Compute a head-masked, normalized-convolution smooth log-intensity ratio.
+
+    Tapers smoothly to zero outside the eroded head mask.
+
+    Parameters
+    ----------
+    ca, cb : ndarray, shape (X, Y, Z)
+        Corrected PE+ and PE- volumes.
+    voxel_size : sequence of 3 floats
+        Voxel dimensions in millimetres.
+    fwhm_mm : float
+        Gaussian smoothing FWHM in millimetres.
+
+    Returns
+    -------
+    ndarray, shape (X, Y, Z), float64
+        Smooth log-gain field ``log(g+ / g-)``.
+    """
     m = binary_erosion(_head_mask(0.5 * (ca + cb)), iterations=3)
     sig = [_fwhm_to_sigma(fwhm_mm) / float(v) for v in voxel_size]
     lr = np.where(m, np.log(np.maximum(ca, 1e-6) / np.maximum(cb, 1e-6)), 0.0)
@@ -2068,6 +2793,18 @@ _INTERPOLATORS = {
 
 
 def _check_interpolation(interpolation):
+    """Validate that ``interpolation`` is a supported PE pullback mode.
+
+    Parameters
+    ----------
+    interpolation : str
+        Requested interpolation mode (``'linear'`` or ``'cubic'``).
+
+    Raises
+    ------
+    ValueError
+        If ``interpolation`` is not in ``_INTERPOLATORS``.
+    """
     if interpolation not in _INTERPOLATORS:
         raise ValueError(
             f"interpolation must be 'linear' or 'cubic', not {interpolation!r}"
@@ -2075,24 +2812,62 @@ def _check_interpolation(interpolation):
 
 
 def _pe_last(field, pe_axis):
-    """``field`` as float64 with the PE axis last."""
+    """Return ``field`` as float64 with ``pe_axis`` moved to the last axis.
+
+    Parameters
+    ----------
+    field : array-like
+        Displacement field.
+    pe_axis : int
+        Phase-encoding axis index.
+
+    Returns
+    -------
+    ndarray, float64
+        PE-last view or copy of ``field``.
+    """
     return np.moveaxis(np.asarray(field, np.float64), pe_axis, -1)
 
 
 def _jacobian_pe_last(field_pe_last):
-    """Voxel-centerd Jacobian of the PE+ pullback, with the edge
-    discretization of ``_pullback_batch``."""
+    """Compute the voxel-centered PE+ Jacobian ``1 + du/dx_PE`` on a PE-last field.
+
+    Uses the same edge discretization as :func:`_pullback_batch`.
+
+    Parameters
+    ----------
+    field_pe_last : ndarray, shape (..., n)
+        PE-last displacement field.
+
+    Returns
+    -------
+    ndarray, shape ``field_pe_last.shape``, float64
+        Jacobian determinant at each voxel.
+    """
     n = field_pe_last.shape[-1]
     u_edges = _edges_from_field(field_pe_last.reshape(-1, n))
     return (1.0 + np.diff(u_edges, axis=1)).reshape(field_pe_last.shape)
 
 
 def _inverse_mapped_width(mapped_edges, n):
-    """1 / width of every voxel after its two edges are mapped (and kept inside
-    the field of view), and 0 where that width is zero. Multiplying a
-    sum-conserving pullback by it removes the Jacobian factor: each output
-    voxel is then the mean of the signal over the interval it is drawn from,
-    in place of the sum."""
+    """Compute reciprocal mapped voxel widths to undo Jacobian modulation.
+
+    Multiplying a sum-conserving pullback by this factor converts each voxel
+    from an integrated sum to the mean signal over its mapped interval; voxels
+    with zero clipped width receive 0.
+
+    Parameters
+    ----------
+    mapped_edges : ndarray, shape (N, n + 1)
+        Mapped PE voxel-edge coordinates.
+    n : int
+        Number of voxels along PE.
+
+    Returns
+    -------
+    ndarray, shape (N, n), float64
+        Reciprocal mapped width per voxel.
+    """
     width = np.abs(np.diff(np.clip(mapped_edges, -0.5, n - 0.5), axis=1))
     return np.divide(1.0, width, out=np.zeros_like(width), where=width > 1e-9)
 
@@ -2100,10 +2875,33 @@ def _inverse_mapped_width(mapped_edges, n):
 def _apply_weights_to_volume(
     vol, pe_axis, weights, pullback, out_dtype, *, inverse_width=None
 ):
-    """CDF pullback of one 3-D volume (float64 internally, ``out_dtype`` out)
-    with an arm's interpolation ``weights``. If ``inverse_width``
-    (``_inverse_mapped_width``) is given, the result is multiplied by it, which
-    leaves out the Jacobian factor."""
+    """Apply precomputed CDF pullback weights to a single 3-D volume.
+
+    Computes internally in float64 and casts to ``out_dtype`` (with rounding
+    and range clipping for integer dtypes).
+
+    Parameters
+    ----------
+    vol : ndarray, shape (X, Y, Z)
+        3-D input volume.
+    pe_axis : int
+        Phase-encoding axis index.
+    weights : tuple
+        Precomputed interpolation weights for ``pullback``.
+    pullback : callable
+        Batch pullback function (:func:`_pullback_batch` or
+        :func:`_pullback_batch_cubic`).
+    out_dtype : numpy.dtype
+        Output array dtype.
+    inverse_width : ndarray, optional
+        Reciprocal mapped widths from :func:`_inverse_mapped_width` to omit
+        Jacobian intensity modulation.
+
+    Returns
+    -------
+    ndarray, shape (X, Y, Z)
+        Corrected 3-D volume in ``out_dtype``.
+    """
     a = np.ascontiguousarray(np.moveaxis(vol, pe_axis, -1), dtype=np.float64)
     c_lines = pullback(a.reshape(-1, a.shape[-1]), None, weights=weights)
     if inverse_width is not None:
@@ -2116,10 +2914,25 @@ def _apply_weights_to_volume(
 
 
 def _num_workers(n_voxels_3d, num_threads):
-    """Thread count for the 4-D pullback: at most ``num_threads`` (None: the
-    usable CPUs, capped at 8) and few enough that the float64 working sets
-    (about 32 bytes per voxel each) fit in available memory."""
-    n = _resolve_num_threads(num_threads)
+    """Choose a memory-bounded thread count for 4-D Stage-5 pullback.
+
+    Caps the worker count at ``num_threads`` (or at most 8 usable CPUs when
+    None) and ensures concurrent float64 working sets (~32 bytes/voxel each)
+    fit within 70% of available RAM.
+
+    Parameters
+    ----------
+    n_voxels_3d : int
+        Number of voxels in one 3-D volume.
+    num_threads : int or None
+        Requested thread count.
+
+    Returns
+    -------
+    int
+        Number of worker threads (at least 1).
+    """
+    n = determine_num_processes(num_threads)
     if num_threads is None:
         n = min(8, n)
     avail = float(available_ram())
@@ -2137,12 +2950,34 @@ def _apply_field_to_data(
     num_threads=None,
     jacobian_modulation=True,
 ):
-    """Apply one 3-D field to a volume or to every volume of a series.
+    """Apply a PE-last 3-D displacement field to a 3-D volume or 4-D series.
 
-    ``sign``: +1 for data acquired with the PE+ polarity, -1 for PE-. The
-    interpolation weights are computed once; volumes run in parallel threads
-    (NumPy releases the GIL in the pullback). ``jacobian_modulation=False``
-    leaves out the Jacobian factor (``_inverse_mapped_width``)."""
+    Precomputes interpolation weights once and resamples volumes of a 4-D
+    series in parallel threads.
+
+    Parameters
+    ----------
+    data : ndarray, shape (X, Y, Z) or (X, Y, Z, T)
+        Input EPI volume or series.
+    field_pe_last : ndarray
+        3-D displacement field with the PE axis last.
+    pe_axis : int
+        Phase-encoding axis of ``data``.
+    sign : {1, -1}
+        ``+1`` for PE+ polarity, ``-1`` for PE- polarity.
+    interpolation : {'linear', 'cubic'}, optional
+        CDF interpolation order along PE.
+    num_threads : int or None, optional
+        Thread count for 4-D data.
+    jacobian_modulation : bool, optional
+        If False, divide out the Jacobian factor via
+        :func:`_inverse_mapped_width`.
+
+    Returns
+    -------
+    ndarray
+        Corrected volume or series with the same shape and dtype as ``data``.
+    """
     get_weights, pullback = _INTERPOLATORS[interpolation]
     n = field_pe_last.shape[-1]
     u_edges = _edges_from_field(field_pe_last.reshape(-1, n))
@@ -2220,12 +3055,14 @@ def apply_field(
 
     Returns
     -------
-    corrected : ndarray
-        Same shape and dtype as ``data``.
+    ndarray
+        Corrected data with the same shape and dtype as ``data``.
 
     See Also
     --------
-    sucor, rescale_field, field_jacobian
+    sucor : Estimate a displacement field from an opposite-PE EPI pair.
+    rescale_field : Rescale a field for a different EPI readout time.
+    field_jacobian : Compute the Jacobian map of a displacement field.
 
     References
     ----------
@@ -2273,12 +3110,13 @@ def rescale_field(field, scale, *, pe_axis=0):
 
     Returns
     -------
-    rescaled : ndarray, shape (X, Y, Z)
-        The field for :func:`apply_field`.
+    ndarray, shape (X, Y, Z)
+        Rescaled and diffeomorphism-projected field for :func:`apply_field`.
 
     See Also
     --------
-    sucor, apply_field
+    sucor : Estimate a displacement field from an opposite-PE EPI pair.
+    apply_field : Apply a displacement field to EPI data.
     """
     pe = pe_axis % 3
     rescaled, _ = _project_pe_bound(_pe_last(field, pe) * scale, -1)
@@ -2300,12 +3138,14 @@ def field_jacobian(field, *, pe_axis=0):
 
     Returns
     -------
-    jacobian : ndarray, shape (X, Y, Z)
+    ndarray, shape (X, Y, Z)
         Jacobian of the PE+ correction at each voxel.
 
     See Also
     --------
-    sucor, apply_field
+    sucor : Estimate a displacement field from an opposite-PE EPI pair.
+    apply_field : Apply a displacement field to EPI data.
+    field_compression : Compute one-sided maximum PE gradient magnitude.
     """
     pe = pe_axis % 3
     return np.moveaxis(_jacobian_pe_last(_pe_last(field, pe)), -1, pe)
@@ -2329,12 +3169,14 @@ def field_compression(field, *, pe_axis=0):
 
     Returns
     -------
-    compression : ndarray, shape (X, Y, Z), dtype float32
+    ndarray, shape (X, Y, Z), dtype float32
         One-sided maximum ``|du/dx_PE|`` at each voxel.
 
     See Also
     --------
-    field_jacobian, estimate_uncertainty, sucor
+    field_jacobian : Compute the PE+ Jacobian map of a displacement field.
+    estimate_uncertainty : Compute observability and field-uncertainty maps.
+    sucor : Estimate a displacement field from an opposite-PE EPI pair.
     """
     pe = pe_axis % 3
     f = _pe_last(field, pe)
@@ -2375,7 +3217,21 @@ def _reference_volume(data, b0_ref, arm):
 
 
 def _noise_sigma_second_diff(img, mask):
-    """Estimate additive Gaussian noise from slice-axis second differences via MAD."""
+    """Estimate additive Gaussian noise from slice-axis second differences via MAD.
+
+    Parameters
+    ----------
+    img : ndarray, shape (X, Y, Z)
+        3-D reference volume.
+    mask : ndarray of bool, shape (X, Y, Z)
+        Foreground mask selecting interior voxels.
+
+    Returns
+    -------
+    float
+        Estimated Gaussian noise standard deviation, or ``0.0`` when fewer
+        than 3 slices or fewer than 16 masked voxels are available.
+    """
     if img.shape[2] < 3:
         return 0.0
     d = img[:, :, :-2] - 2.0 * img[:, :, 1:-1] + img[:, :, 2:]
@@ -2448,15 +3304,36 @@ def estimate_uncertainty(
         ``pileup_mask`` (default 0.85).
     seed : int, optional
         Random seed for noise perturbations.
-    tau, refine, align_arms, harmonize_gain, field_scale, interpolation, device, num_threads, verbose
-        Forwarded to :func:`sucor`.
+    tau : float, optional
+        Edge knee of Charbonnier regularization, forwarded to :func:`sucor`.
+    refine : bool, optional
+        Whether to run Stage-4 refinement, forwarded to :func:`sucor`.
+    align_arms : bool, optional
+        Whether to run Stage-0 alignment, forwarded to :func:`sucor`.
+    harmonize_gain : bool, optional
+        Whether to run Stage-1 gain matching, forwarded to :func:`sucor`.
+    field_scale : float, optional
+        Readout-time scale factor, forwarded to :func:`sucor`.
+    interpolation : {'linear', 'cubic'}, optional
+        CDF pullback interpolation order, forwarded to :func:`sucor`.
+    device : {'cpu', 'webgpu', 'auto'}, optional
+        Execution device for Stage 4, forwarded to :func:`sucor`.
+    num_threads : int or None, optional
+        CPU thread count, forwarded to :func:`sucor`.
+    verbose : bool, optional
+        Log progress of the initial solve if ``field`` is None.
 
     Returns
     -------
-    result : dict
+    dict
         Dictionary with keys ``compression`` (float32), ``pileup_mask`` (bool),
         ``misfit`` (float32), ``field_sd`` (float32 or None), ``noise_sigma``
         (float or None), and ``pileup_threshold`` (float).
+
+    See Also
+    --------
+    sucor : Estimate the susceptibility displacement field.
+    field_compression : Compute the one-sided PE compression map directly.
     """
     if n_samples < 0 or n_samples == 1:
         raise ValueError("n_samples must be 0 or at least 2")
@@ -2555,12 +3432,34 @@ def estimate_uncertainty(
 
 
 def _estimate_field(a_est, b_est, pe, voxel_size, *, tau, refine, device, verbose):
-    """Stages 2-4 on a motion-aligned, gain-matched pair (float64, original
-    orientation).
+    """Run Stages 2-4 on a motion-aligned, gain-matched 3-D volume pair.
 
-    Called by :func:`sucor` and, on block-averaged arms, by Stage 1. Returns
-    (field with PE as the last axis, float64; Stage 4's diagnostics or
-    None)."""
+    Called by :func:`sucor` and, on block-averaged arms, by Stage 1.
+
+    Parameters
+    ----------
+    a_est, b_est : ndarray, shape (X, Y, Z), float64
+        Aligned, gain-matched PE+ and PE- volumes in original orientation.
+    pe : int
+        Phase-encoding axis index.
+    voxel_size : sequence of 3 floats
+        Voxel dimensions in millimetres.
+    tau : float
+        Stage-3 Charbonnier edge-knee parameter.
+    refine : bool
+        Whether to run Stage-4 fluid refinement.
+    device : {'cpu', 'webgpu'}
+        Execution device for Stage 4.
+    verbose : bool
+        Log stage timings and diagnostics.
+
+    Returns
+    -------
+    field : ndarray, float64
+        Estimated displacement field with the PE axis last.
+    info : dict or None
+        Stage-4 diagnostics dictionary when ``refine`` is True, else None.
+    """
     a = np.clip(np.moveaxis(a_est, pe, -1), 0.0, None)
     b = np.clip(np.moveaxis(b_est, pe, -1), 0.0, None)
     n = a.shape[-1]
@@ -2713,7 +3612,12 @@ def sucor(
 
     See Also
     --------
-    apply_field, rescale_field, field_jacobian, minus_to_plus
+    apply_field : Apply a SuCor field to additional EPI data.
+    rescale_field : Rescale a SuCor field for another EPI readout time.
+    field_jacobian : Compute the Jacobian map of a displacement field.
+    field_compression : Compute the one-sided maximum PE compression map.
+    estimate_uncertainty : Compute observability and uncertainty maps.
+    minus_to_plus : Resample the corrected PE- output onto the PE+ grid.
 
     Notes
     -----

@@ -7,9 +7,9 @@ b-values. The prediction has the contrast of the volume it predicts, so a
 high-b volume is never registered to a b0. For each volume the code estimates
 a rigid motion and a displacement field along the phase-encoding (PE) axis for
 the eddy currents (linear in space by default, or quadratic). The raw volume is
-corrected for the susceptibility field and the motion in one interpolation, and
-then for the eddy field by a second, sum-conserving resampling along PE.
-Prediction and estimation are repeated a few times.
+corrected for eddy displacement, rigid motion and susceptibility distortion in
+a single composed trilinear interpolation with exact chain-rule Jacobian
+modulation. Prediction and estimation are repeated a few times.
 
 The rigid motion is found by least squares, together with a displacement along
 PE that is linear in position. Without that displacement the fit would take
@@ -49,10 +49,10 @@ from dipy.align.sucor_kernels import (
     pullback_field,
     rigid_eddy_normal_equations,
 )
+from dipy.core.gradients import extract_b0
 from dipy.utils.logging import logger
-from dipy.utils.optpkg import optional_package
-
-threadpoolctl, have_threadpoolctl, _ = optional_package("threadpoolctl")
+from dipy.utils.multiproc import determine_num_processes
+from dipy.utils.parallel import blas_single_thread, threadpool_controller
 
 __all__ = [
     "eddy_correct_pair",
@@ -126,7 +126,7 @@ def _qspace_kernel(theta, bvals, is_dir, l_ang, l_b, mix):
     theta : ndarray, shape (N, N)
         Angles between the directions (``_angular_gram``).
     bvals : array-like, shape (N,)
-        b-values.
+        Diffusion b-values for each volume.
     is_dir : ndarray of bool, shape (N,)
         Volumes that have a direction. The angular term applies only when
         both volumes have one; pairs that involve a b0 are related by b-value
@@ -258,7 +258,7 @@ def _gp_leave_one_out(S, bvals, bvecs, *, max_fit_voxels=4000, rng_seed=0):
     S : ndarray, shape (N, n_vox)
         Masked signal. It is overwritten.
     bvals : array-like, shape (N,)
-        b-values.
+        Diffusion b-values for each volume.
     bvecs : ndarray, shape (3, N)
         Gradient directions.
     max_fit_voxels : int, optional
@@ -384,8 +384,6 @@ def _worker_process_context(*, start_method=None):
         return mp.get_context()
     if sys.platform == "darwin" and _accelerate_blas_setter() is None:
         return mp.get_context("spawn")
-    if not have_threadpoolctl:
-        return mp.get_context("spawn")
     return fork
 
 
@@ -425,9 +423,8 @@ def _worker_blas_single_thread():
     directly, which also keeps forked workers on macOS safe (see
     ``_worker_process_context``). Call it only in workers: in the parent it
     would slow the caller's own BLAS."""
-    if have_threadpoolctl:
-        # kept for the life of the worker
-        _VOL_CTX["_tpl"] = threadpoolctl.threadpool_limits(limits=1)
+    # kept for the life of the worker
+    _VOL_CTX["_tpl"] = threadpool_controller().limit(limits=1)
     setter = _accelerate_blas_setter()
     if setter is not None:
         setter(1)  # BLAS_THREADING_SINGLE_THREADED
@@ -442,9 +439,21 @@ _CACHE_LOCK = threading.Lock()
 
 
 def _cached_array(kind, key, build):
-    """The array of ``kind`` for ``key``, from ``_CACHE``.
+    """Return a cached grid-dependent array, building it on cache miss.
 
-    ``build()`` makes it when the stored one is for another key.
+    Parameters
+    ----------
+    kind : str
+        Cache entry key (for example ``"basis"`` or ``"basis_edges"``).
+    key : hashable
+        Shape/model cache key identifying the cached array.
+    build : callable
+        Zero-argument factory producing the array on cache miss.
+
+    Returns
+    -------
+    ndarray
+        Cached or newly built array.
     """
     with _CACHE_LOCK:
         hit = _CACHE.get(kind)
@@ -457,7 +466,20 @@ def _cached_array(kind, key, build):
 
 
 def _poly_basis(sh, order):
-    """Polynomial basis (Nvox, k) of a PE-last volume shape."""
+    """Build or retrieve the spatial polynomial basis for a PE-last volume.
+
+    Parameters
+    ----------
+    sh : tuple of int
+        PE-last volume shape.
+    order : {'linear', 'quadratic'}
+        Polynomial degree of the eddy-current displacement model.
+
+    Returns
+    -------
+    ndarray, shape (Nvox, k)
+        Design matrix of normalized spatial coordinates.
+    """
 
     def build():
         cn = [((np.arange(s) - s / 2.0) / (s / 2.0)) for s in sh]
@@ -474,7 +496,20 @@ def _poly_basis(sh, order):
 
 
 def _poly_basis_edges(sh, order):
-    """The basis at the cell edges of every PE line, as rows ((lines * (n + 1)), k)."""
+    """Build or retrieve the polynomial basis at PE-line voxel cell edges.
+
+    Parameters
+    ----------
+    sh : tuple of int
+        PE-last volume shape ``(*other, n)``.
+    order : {'linear', 'quadratic'}
+        Polynomial degree of the eddy-current displacement model.
+
+    Returns
+    -------
+    ndarray, shape (n_lines * (n + 1), k)
+        Basis matrix evaluated at cell edges along every PE line.
+    """
 
     def build():
         B = _poly_basis(sh, order)
@@ -520,7 +555,22 @@ def _pullback(cdf, u_centers, *, rows=None):
 
 
 def _least_squares(A, b):
-    """Least-squares solution of A x = b (minimum norm if A is rank deficient)."""
+    """Solve the linear least-squares problem ``A x = b``.
+
+    Returns the minimum-norm solution when ``A`` is rank-deficient.
+
+    Parameters
+    ----------
+    A : ndarray, shape (M, N)
+        Coefficient matrix.
+    b : ndarray, shape (M,)
+        Right-hand side vector.
+
+    Returns
+    -------
+    ndarray, shape (N,)
+        Least-squares solution vector.
+    """
     return np.linalg.lstsq(A, b, rcond=None)[0]
 
 
@@ -646,7 +696,33 @@ def _register_low_order_field(a, p, n, edges, order, mask_last, *, n_gn=3, cdf=N
 
 
 def _fit_volume_eddy_field(acq, pred, pe_axis, *, field_model="linear"):
-    """Fit the low-order PE eddy field bringing ``acq`` onto ``pred``."""
+    """Fit a low-order PE eddy field bringing ``acq`` onto ``pred``.
+
+    Parameters
+    ----------
+    acq : ndarray, shape (X, Y, Z)
+        Acquired volume.
+    pred : ndarray, shape (X, Y, Z)
+        Gaussian-process prediction of ``acq`` on the same grid.
+    pe_axis : int
+        Phase-encoding axis of the voxel array.
+    field_model : {'linear', 'quadratic'}, optional
+        Spatial polynomial order of the eddy field.
+
+    Returns
+    -------
+    field : ndarray
+        Estimated PE displacement field in voxels, PE axis last.
+    cdf : ndarray, shape (N_lines, n + 1)
+        Cumulative distribution functions of the PE lines of ``acq``.
+    a_shape : tuple of int
+        PE-last shape of ``acq``.
+
+    Raises
+    ------
+    ValueError
+        If ``field_model`` is neither ``"linear"`` nor ``"quadratic"``.
+    """
     if field_model not in ("linear", "quadratic"):
         raise ValueError(
             f'field_model must be "linear" or "quadratic", not {field_model!r}'
@@ -694,6 +770,10 @@ def estimate_volume_eddy_field(acq, pred, pe_axis, *, field_model="linear"):
         ``acq`` resampled through the field, in the dtype of ``acq``.
     field : ndarray
         Displacement along PE in voxels, with the PE axis last.
+
+    See Also
+    --------
+    eddy_correct_series : Full iterative eddy-current and motion correction.
     """
     field, cdf, a_shape = _fit_volume_eddy_field(
         acq, pred, pe_axis, field_model=field_model
@@ -731,21 +811,42 @@ _ATTACHED = []
 
 
 class _SharedBlocks:
-    """Shared memory holding arrays that the parent and its worker processes
-    read and write.
+    """Shared memory blocks holding arrays accessed by parent and workers.
 
     Forked workers inherit the arrays, so the memory is anonymous
     (``named=False``): it needs no file in ``/dev/shm``, which in a container
     is often too small for a series. Spawned workers, which is what Windows
     and older macOS use, attach by name to ``multiprocessing.shared_memory``
-    blocks (``named=True``, then :func:`_attach_blocks`)."""
+    blocks (``named=True``, then :func:`_attach_blocks`).
+
+    Parameters
+    ----------
+    named : bool
+        If True, allocate named POSIX/Windows shared-memory blocks for
+        spawned workers; if False, use anonymous shared ``mmap`` blocks.
+    """
 
     def __init__(self, *, named):
         self._named = named
         self._blocks = {}
 
     def new(self, key, shape, dtype):
-        """A zero-filled array of ``shape`` and ``dtype`` in a new block."""
+        """Allocate a zero-filled shared array of ``shape`` and ``dtype``.
+
+        Parameters
+        ----------
+        key : str
+            Identifier stored in the block registry.
+        shape : tuple of int
+            Array shape.
+        dtype : numpy.dtype or str
+            Array data type.
+
+        Returns
+        -------
+        ndarray
+            Zero-initialized NumPy view backed by shared memory.
+        """
         dtype = np.dtype(dtype)
         nbytes = max(int(np.prod(shape)) * dtype.itemsize, 1)
         if self._named:
@@ -759,19 +860,30 @@ class _SharedBlocks:
         return arr
 
     def spec(self):
-        """What a spawned worker needs to attach: ``{key: (name, shape,
-        dtype)}``. Only named blocks have one."""
+        """Return attachment descriptors for spawned worker processes.
+
+        Only valid when ``named=True``.
+
+        Returns
+        -------
+        dict of str to tuple
+            Mapping ``{key: (name, shape, dtype_str)}``.
+        """
         return {
             key: (block.name, shape, dtype)
             for key, (block, shape, dtype) in self._blocks.items()
         }
 
     def __bool__(self):
+        """Return True if at least one shared block is currently allocated."""
         return bool(self._blocks)
 
     def release(self):
-        """Free the blocks. Arrays that still point into one keep it mapped
-        until they are gone, but a named block loses its name now."""
+        """Close and unlink all allocated shared-memory blocks.
+
+        Arrays that still reference a block keep it mapped until garbage
+        collected, while named blocks are unlinked immediately.
+        """
         for block, _, _ in self._blocks.values():
             with contextlib.suppress(BufferError):
                 block.close()
@@ -782,7 +894,18 @@ class _SharedBlocks:
 
 
 def _attach_blocks(spec):
-    """The arrays of ``spec`` (``_SharedBlocks.spec``), in a spawned worker."""
+    """Attach a spawned worker process to named shared-memory blocks.
+
+    Parameters
+    ----------
+    spec : dict of str to tuple
+        Attachment descriptors from :meth:`_SharedBlocks.spec`.
+
+    Returns
+    -------
+    dict of str to ndarray
+        NumPy views mapped onto the shared-memory blocks.
+    """
     arrays = {}
     for key, (name, shape, dtype) in spec.items():
         try:
@@ -798,7 +921,14 @@ def _attach_blocks(spec):
 
 
 def _set_context(ctx):
-    """Store the read-only context of a series for ``_correct_volume``."""
+    """Store the read-only series context used by worker functions.
+
+    Parameters
+    ----------
+    ctx : dict
+        Series parameters (``pe_axis``, ``susc_field``, ``affine``,
+        ``prealign``, ``do_rigid``, and ``field_model``).
+    """
     _VOL_CTX.pop("_fields", None)
     _VOL_CTX.update(ctx)
 
@@ -825,10 +955,22 @@ def _volume_worker_init(ctx, spec):
 
 
 def _context_fields(c):
-    """The susceptibility field of a worker context and its PE gradient.
+    """Return the cached susceptibility field and its PE gradient for a context.
 
-    Both are C-contiguous float64. They are computed once per context; the
-    gradient is a central difference along PE.
+    Both arrays are C-contiguous float64 and computed once per context; the
+    gradient is a central difference along the phase-encoding axis.
+
+    Parameters
+    ----------
+    c : dict
+        Worker series context dictionary.
+
+    Returns
+    -------
+    susc : ndarray, shape (X, Y, Z), float64
+        Contiguous susceptibility displacement field.
+    grad : ndarray, shape (X, Y, Z), float64
+        Central-difference PE gradient of ``susc``.
     """
     f = c.get("_fields")
     if f is None:
@@ -884,22 +1026,57 @@ _RIGID_DS = 2  # rigid motion is estimated on volumes downsampled by this factor
 
 
 def _downsample(vol):
-    """``vol`` on a grid ``_RIGID_DS`` times coarser (linear interpolation)."""
+    """Downsample a 3-D volume by ``_RIGID_DS`` using linear interpolation.
+
+    Parameters
+    ----------
+    vol : ndarray, shape (X, Y, Z)
+        Input 3-D volume.
+
+    Returns
+    -------
+    ndarray
+        Downsampled volume.
+    """
     return zoom(vol, 1.0 / _RIGID_DS, order=1)
 
 
 def _downsampled_shape(shape):
-    """Shape of ``_downsample`` of a volume of ``shape``."""
+    """Compute the grid shape produced by :func:`_downsample`.
+
+    Parameters
+    ----------
+    shape : tuple of int
+        Original 3-D volume shape.
+
+    Returns
+    -------
+    tuple of int
+        Downsampled 3-D volume shape.
+    """
     return tuple(int(round(s * (1.0 / _RIGID_DS))) for s in shape)
 
 
 def _downsampled_affine(affine, shape):
-    """Voxel-to-world affine of ``_downsample`` of a volume of ``shape``.
+    """Compute the voxel-to-world affine of a downsampled volume.
 
-    ``scipy.ndimage.zoom`` puts the first and the last voxel of the coarse
-    grid on those of the fine grid, so the coarse voxels are
-    ``(s - 1) / (s_coarse - 1)`` fine voxels apart along an axis of length s,
-    which is ``_RIGID_DS`` only for some lengths."""
+    ``scipy.ndimage.zoom`` puts the first and last voxel of the coarse grid
+    on those of the fine grid, so coarse voxels are
+    ``(s - 1) / (s_coarse - 1)`` fine voxels apart along an axis of length
+    ``s``.
+
+    Parameters
+    ----------
+    affine : ndarray, shape (4, 4)
+        Original voxel-to-world affine matrix.
+    shape : tuple of int
+        Original 3-D volume shape.
+
+    Returns
+    -------
+    ndarray, shape (4, 4)
+        Voxel-to-world affine for the downsampled grid.
+    """
     coarse = np.array(_downsampled_shape(shape), dtype=np.float64)
     ratio = (np.array(shape, dtype=np.float64) - 1) / np.maximum(coarse - 1, 1)
     out = np.array(affine, dtype=np.float64)
@@ -912,7 +1089,22 @@ _RIGID_LEVELS = ((1.5, 2), (0.0, 1))
 
 
 def _rigid_about(rotvec, shift, center):
-    """World affine of a rotation about ``center`` followed by a translation."""
+    """Build a 4x4 world affine for a rotation about ``center`` plus shift.
+
+    Parameters
+    ----------
+    rotvec : array-like, shape (3,)
+        Axis-angle rotation vector in radians.
+    shift : array-like, shape (3,)
+        Translation vector in millimetres.
+    center : array-like, shape (3,)
+        Center of rotation in millimetres.
+
+    Returns
+    -------
+    ndarray, shape (4, 4)
+        Homogeneous rigid transformation matrix.
+    """
     A = np.eye(4)
     A[:3, :3] = Rotation.from_rotvec(rotvec).as_matrix()
     A[:3, 3] = center - A[:3, :3] @ center + shift
@@ -980,14 +1172,26 @@ def _register_rigid(moving, static, affine, pe_axis, *, max_iter=20, tol=1e-3):
 
 
 def _correct_volume_susceptibility_only(v, *, sh=_POOL, ctx=_VOL_CTX):
-    """Correct raw volume ``v`` for susceptibility only.
+    """Correct raw volume ``v`` for susceptibility distortion only.
 
     The volume is not moved and gets no eddy field; the ``prealign`` of the
     series is applied. The result does not change between iterations, so it is
-    computed once: it is the first ``corrected`` volume, and its downsampled copy
-    is the image that the rigid registration moves in every iteration. Reads and
-    writes ``sh``, by default ``_POOL``, with context ``ctx``, by default
-    ``_VOL_CTX``.
+    computed once: it is the first ``corrected`` volume, and its downsampled
+    copy is the image that the rigid registration moves in every iteration.
+
+    Parameters
+    ----------
+    v : int
+        Volume index in the 4-D series.
+    sh : dict, optional
+        Shared array mapping (defaults to module-level ``_POOL``).
+    ctx : dict, optional
+        Worker context mapping (defaults to module-level ``_VOL_CTX``).
+
+    Returns
+    -------
+    int
+        Processed volume index ``v``.
     """
     susc, grad = _context_fields(ctx)
     raw_v = sh["series"][..., v].astype(np.float64)
@@ -1055,9 +1259,28 @@ def _correct_volume(c, raw_v, pred_v, sc0_d):
 
 
 def _correct_volume_in_worker(v, *, sh=_POOL, ctx=_VOL_CTX):
-    """Correct volume ``v`` for ``eddy_correct_series`` (``_correct_volume``).
-    The arrays come from ``sh``, by default ``_POOL``, and the corrected volume
-    is written there."""
+    """Correct volume ``v`` in-place inside a worker or serial loop.
+
+    Reads from and writes to ``sh`` using :func:`_correct_volume`.
+
+    Parameters
+    ----------
+    v : int
+        Volume index in the 4-D series.
+    sh : dict, optional
+        Shared array mapping (defaults to module-level ``_POOL``).
+    ctx : dict, optional
+        Worker context mapping (defaults to module-level ``_VOL_CTX``).
+
+    Returns
+    -------
+    v : int
+        Processed volume index.
+    R : ndarray, shape (3, 3)
+        Gradient-vector rotation matrix for volume ``v``.
+    mean_u : float
+        Mean absolute eddy displacement in voxels.
+    """
     sc0_d = None if sh["sc0_d"] is None else sh["sc0_d"][v]
     corrected_v, R, mean_u = _correct_volume(
         ctx, sh["series"][..., v], sh["pred"][v], sc0_d
@@ -1096,7 +1319,7 @@ def eddy_correct_series(
     series : ndarray, shape (X, Y, Z, N)
         Raw diffusion series of one PE polarity.
     bvals : array-like, shape (N,)
-        b-values.
+        Diffusion b-values for each volume.
     bvecs : array-like, shape (3, N) or (N, 3)
         Gradient directions in the convention of ``.bvec`` files: along
         the voxel axes, with the first component negated when the
@@ -1156,7 +1379,8 @@ def eddy_correct_series(
 
     See Also
     --------
-    eddy_correct_pair, dipy.align.sucor.sucor
+    eddy_correct_pair : Correct an opposite-PE pair of diffusion series.
+    dipy.align.sucor.sucor : Estimate the susceptibility displacement field.
     """
     n_workers, b0_thresh = num_processes, b0_threshold
     series = np.asarray(series)  # volumes go to float64 one at a time
@@ -1173,7 +1397,7 @@ def eddy_correct_series(
         )
     susc = np.ascontiguousarray(susc_field, dtype=np.float64)
 
-    n_workers = _S._resolve_num_threads(n_workers)
+    n_workers = determine_num_processes(n_workers)
     n_workers = max(1, min(int(n_workers), N))
     mpctx = _worker_process_context(start_method=start_method)
     use_fork = n_workers > 1 and mpctx.get_start_method() == "fork"
@@ -1248,8 +1472,12 @@ def eddy_correct_series(
             for v in progress(range(N), "Susceptibility"):
                 _correct_volume_susceptibility_only(v, sh=state, ctx=ctx)
         if mask is None:
-            b0 = corrected[..., np.asarray(bvals) < b0_thresh]
-            ref = b0.mean(-1) if b0.size else corrected.mean(-1)
+            b0_mask = np.asarray(bvals) < b0_thresh
+            ref = (
+                extract_b0(corrected, b0_mask, strategy="mean")
+                if b0_mask.any()
+                else corrected.mean(-1)
+            )
             mask = ref > 0.08 * ref.max()
         midx = np.flatnonzero(np.asarray(mask, dtype=bool).reshape(-1))
         timing["init"] = time.time() - t0
@@ -1262,7 +1490,7 @@ def eddy_correct_series(
             bvecs_rot = _bvec_rotation(prealign, affine) @ bvecs
         for it in range(n_iter):
             t0 = time.time()
-            with _S._blas_single_thread_ctx():
+            with blas_single_thread():
                 loo, hyper = _gp_leave_one_out(
                     _masked_signal(corrected, midx), bvals, bvecs_rot
                 )
@@ -1279,11 +1507,10 @@ def eddy_correct_series(
                 # one BLAS thread per volume, as in the workers; the caller's setting is
                 # restored
                 volumes = progress(range(N), round_name)
-                res = _S._blas_single_thread(
-                    lambda volumes=volumes: [
+                with blas_single_thread():
+                    res = [
                         _correct_volume_in_worker(v, sh=state, ctx=ctx) for v in volumes
                     ]
-                )()
             upd = 0.0
             for v, R, mean_u in res:
                 if np.linalg.norm(bvecs[:, v]) > 1e-6:
@@ -1331,14 +1558,25 @@ def mean_b0_pair(data_plus, data_minus, bvals_plus, bvals_minus):
 
     Returns
     -------
-    b0_plus, b0_minus : ndarray, shape (X, Y, Z), float64
-        Mean b0 of each series, for :func:`dipy.align.sucor.sucor`.
+    b0_plus : ndarray, shape (X, Y, Z), float64
+        Mean b0 volume of the PE+ series.
+    b0_minus : ndarray, shape (X, Y, Z), float64
+        Mean b0 volume of the PE- series.
+
+    See Also
+    --------
+    eddy_correct_pair : Correct an opposite-PE pair of diffusion series.
+    dipy.align.sucor.sucor : Estimate a susceptibility field from a b0 pair.
     """
     bvals_plus, bvals_minus = np.asarray(bvals_plus), np.asarray(bvals_minus)
     thr = float(min(bvals_plus.min(), bvals_minus.min())) + 100.0
     return (
-        np.asarray(data_plus)[..., bvals_plus < thr].mean(-1).astype(np.float64),
-        np.asarray(data_minus)[..., bvals_minus < thr].mean(-1).astype(np.float64),
+        extract_b0(np.asarray(data_plus), bvals_plus < thr, strategy="mean").astype(
+            np.float64
+        ),
+        extract_b0(np.asarray(data_minus), bvals_minus < thr, strategy="mean").astype(
+            np.float64
+        ),
     )
 
 
@@ -1372,11 +1610,16 @@ def eddy_correct_pair(
     data_plus, data_minus : ndarray, shape (X, Y, Z, N)
         The two raw diffusion series, on the same grid. They may have
         different numbers of volumes.
-    bvals_plus, bvals_minus : array-like
-        Their b-values.
-    bvecs_plus, bvecs_minus : array-like, shape (3, N) or (N, 3)
-        Their gradient directions, in the convention of ``.bvec`` files
-        (see :func:`eddy_correct_series`).
+    bvals_plus : array-like, shape (N_plus,)
+        Diffusion b-values of ``data_plus``.
+    bvecs_plus : array-like, shape (3, N_plus) or (N_plus, 3)
+        Gradient directions of ``data_plus``, in the convention of ``.bvec``
+        files (see :func:`eddy_correct_series`).
+    bvals_minus : array-like, shape (N_minus,)
+        Diffusion b-values of ``data_minus``.
+    bvecs_minus : array-like, shape (3, N_minus) or (N_minus, 3)
+        Gradient directions of ``data_minus``, in the convention of ``.bvec``
+        files.
     field : ndarray, shape (X, Y, Z)
         Susceptibility field on the PE+ grid, from
         :func:`dipy.align.sucor.sucor`. The PE- series gets its negative.
@@ -1410,7 +1653,9 @@ def eddy_correct_pair(
 
     See Also
     --------
-    eddy_correct_series, mean_b0_pair, dipy.align.sucor.sucor
+    eddy_correct_series : Correct a single diffusion series given a field.
+    mean_b0_pair : Compute mean b0 volumes for an opposite-PE pair.
+    dipy.align.sucor.sucor : Estimate the susceptibility displacement field.
     """
     plus_full, minus_full = np.asarray(data_plus), np.asarray(data_minus)
     field = np.asarray(field)

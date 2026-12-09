@@ -496,10 +496,10 @@ def validate_pipeline_config(pipeline_stages):
             stage_outputs[stage_name] = outputs
             errors.extend(_stage_parameter_errors(stage=stage))
         except ValueError as e:
-            errors.append(f"Stage '{stage_name}': {str(e)}")
+            errors.append(f"Stage '{stage_name}': {e!s}")
         except Exception as e:
             errors.append(
-                f"Stage '{stage_name}': Failed to introspect CLI '{cli_name}': {str(e)}"
+                f"Stage '{stage_name}': Failed to introspect CLI '{cli_name}': {e!s}"
             )
 
     for stage in pipeline_stages:
@@ -2457,7 +2457,7 @@ def execute_semantic_pipeline(
                 logger.debug(f"Stage '{stage_name}' outputs: {outputs}")
 
         except Exception as e:
-            logger.error(f"Pipeline failed at stage '{stage_name}': {str(e)}")
+            logger.error(f"Pipeline failed at stage '{stage_name}': {e!s}")
             logger.error(traceback.format_exc())
             write_qc(
                 record={
@@ -2655,13 +2655,14 @@ def _fill_phase_encoding(*, io_config):
     io_config : dict
         Values of the ``[io]`` section, modified in place.
     """
-    from dipy.workflows.align import _phase_encoding_axis, _sidecar_metadata
+    from dipy.io.bids import read_sidecar
+    from dipy.workflows.align import _phase_encoding_axis
 
     opposite = io_config.get("dwi_opp_phase")
     if not (opposite or io_config.get("t1w")) or io_config.get("pe_dir"):
         return
-    dwi = Path(str(io_config.get("dwi", ""))).absolute()
-    metadata = _sidecar_metadata(nifti_path=dwi)
+    dwi = Path(str(io_config.get("dwi", ""))).resolve()
+    _, metadata = read_sidecar(root=dwi.parent, path=dwi)
     pe_dir = metadata.get("PhaseEncodingDirection") or metadata.get("PhaseEncodingAxis")
     source = "the JSON sidecar of the DWI"
     if not pe_dir and opposite:

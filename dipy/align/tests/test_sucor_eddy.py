@@ -571,3 +571,188 @@ if __name__ == "__main__":
         tmp_path=tmp_path,
     )
     assert_equal(out, "OK")
+
+
+def test_eddy_quadratic_int16_and_validation():
+    base = _blob((18, 18, 14), seed=7) * 20.0
+    field = np.zeros_like(base)
+    field[4:-4, 4:-4, 3:-3] = 0.4
+    warped = sc.apply_field(base, field, pe_axis=0, pe_direction="minus")
+    acq_i16 = np.rint(warped).astype(np.int16)
+
+    corr_q, field_q = sucor_eddy.estimate_volume_eddy_field(
+        acq_i16, base, 0, field_model="quadratic"
+    )
+    assert_equal(corr_q.dtype, np.int16)
+    assert_equal(corr_q.shape, base.shape)
+    assert_equal(field_q.shape, (18, 14, 18))
+
+    assert_raises(
+        ValueError,
+        sucor_eddy.estimate_volume_eddy_field,
+        acq_i16,
+        base,
+        0,
+        field_model="cubic",
+    )
+
+
+def test_bvec_rotation_reflection_and_positive_det():
+    # Reflection matrix triggers det(R) < 0 guard; positive det affine flips X
+    aff = np.diag([2.0, 2.0, 2.0, 1.0])
+    refl = np.diag([-1.0, 1.0, 1.0, 1.0])
+    R = sucor_eddy._bvec_rotation(refl, aff)
+    assert_allclose(R @ R.T, np.eye(3), atol=1e-12)
+    assert np.linalg.det(R) > 0.0
+
+
+def test_shared_blocks_and_worker_helpers(monkeypatch):
+    # Named shared memory blocks + _attach_blocks
+    blocks = sucor_eddy._SharedBlocks(named=True)
+    assert not blocks
+    arr = blocks.new("x", (4, 4), np.float32)
+    assert blocks
+    arr[...] = 3.5
+    spec = blocks.spec()
+    attached = sucor_eddy._attach_blocks(spec)
+    try:
+        assert_allclose(attached["x"], 3.5)
+    finally:
+        for blk in sucor_eddy._ATTACHED:
+            blk.close()
+        sucor_eddy._ATTACHED.clear()
+        blocks.release()
+
+    # Anonymous mmap shared blocks
+    anon = sucor_eddy._SharedBlocks(named=False)
+    arr_a = anon.new("y", (3, 3), np.float64)
+    arr_a[...] = 2.0
+    assert_allclose(arr_a, 2.0)
+    anon.release()
+
+    # _single_thread_environment restores existing and unset variables
+    monkeypatch.setenv("OMP_NUM_THREADS", "7")
+    monkeypatch.delenv("OPENBLAS_NUM_THREADS", raising=False)
+    with sucor_eddy._single_thread_environment():
+        assert_equal(sucor_eddy.os.environ["OMP_NUM_THREADS"], "1")
+        assert_equal(sucor_eddy.os.environ["OPENBLAS_NUM_THREADS"], "1")
+    assert_equal(sucor_eddy.os.environ["OMP_NUM_THREADS"], "7")
+    assert "OPENBLAS_NUM_THREADS" not in sucor_eddy.os.environ
+
+    # _worker_process_context branches
+    ctx_spawn = sucor_eddy._worker_process_context(start_method="spawn")
+    assert_equal(ctx_spawn.get_start_method(), "spawn")
+    monkeypatch.setattr(sucor_eddy.sys, "platform", "darwin")
+    monkeypatch.setattr(sucor_eddy, "_accelerate_blas_setter", lambda: None)
+    assert_equal(sucor_eddy._worker_process_context().get_start_method(), "spawn")
+    monkeypatch.setattr(sucor_eddy.sys, "platform", "linux")
+    assert sucor_eddy._accelerate_blas_setter() is None
+    real_get_context = sucor_eddy.mp.get_context
+
+    def _no_fork(name=None):
+        if name == "fork":
+            raise ValueError("no fork")
+        return real_get_context(name)
+
+    monkeypatch.setattr(sucor_eddy.mp, "get_context", _no_fork)
+    assert sucor_eddy._worker_process_context() is not None
+
+
+def test_eddy_series_and_pair_inprocess_options():
+    rng = np.random.default_rng(11)
+    base = _blob((16, 16, 12), seed=12)
+    bvals = np.array([0.0, 0.0] + [1000.0] * 6)
+    bvecs = rng.standard_normal((3, 8))
+    bvecs /= np.linalg.norm(bvecs, axis=0)
+    bvecs[:, :2] = 0.0
+    series = np.stack(
+        [
+            base * (1.0 - 0.25 * (b > 0)) + rng.normal(0.0, 0.05, base.shape)
+            for b in bvals
+        ],
+        axis=-1,
+    )
+    field = np.zeros_like(base)
+
+    # Invalid field_model raises
+    assert_raises(
+        ValueError,
+        sucor_eddy.eddy_correct_series,
+        series,
+        bvals,
+        bvecs,
+        field,
+        0,
+        field_model="bad",
+    )
+
+    # Quadratic model + do_rigid=False + verbose=True + explicit mask
+    mask = base > 0.1 * base.max()
+    c_q, b_q, info_q = sucor_eddy.eddy_correct_series(
+        series,
+        bvals,
+        bvecs,
+        field,
+        0,
+        n_iter=1,
+        num_processes=1,
+        do_rigid=False,
+        mask=mask,
+        field_model="quadratic",
+        verbose=True,
+    )
+    assert_equal(c_q.shape, series.shape)
+    assert_equal(b_q.shape, (3, 8))
+    assert_equal(info_q["field_model"], "quadratic")
+
+    # _correct_volume with sc0_d=None (lazy downsampling path)
+    ctx = {
+        "pe_axis": 0,
+        "susc_field": field,
+        "affine": np.eye(4),
+        "prealign": None,
+        "do_rigid": True,
+        "field_model": "linear",
+    }
+    vol_c, R, mean_u = sucor_eddy._correct_volume(
+        ctx, series[..., 2], series[..., 2], None
+    )
+    assert_equal(vol_c.shape, base.shape)
+    assert_equal(R.shape, (3, 3))
+    assert mean_u >= 0.0
+
+    # eddy_correct_pair with affine=None and verbose=True
+    p_ec, m_ec, bp, bm = sucor_eddy.eddy_correct_pair(
+        series,
+        series,
+        bvals,
+        bvecs,
+        bvals,
+        bvecs,
+        field,
+        0,
+        affine=None,
+        voxel_size=(2.0, 2.0, 2.0),
+        n_iter=1,
+        num_processes=1,
+        verbose=True,
+    )
+    assert_equal(p_ec.shape, series.shape)
+    assert_equal(m_ec.shape, series.shape)
+    assert_equal(bp.shape, (3, 8))
+    assert_equal(bm.shape, (3, 8))
+
+    # In-process spawned worker pool (records coverage for _SharedBlocks / worker init)
+    c_sp, b_sp, info_sp = sucor_eddy.eddy_correct_series(
+        series,
+        bvals,
+        bvecs,
+        field,
+        0,
+        n_iter=1,
+        num_processes=2,
+        start_method="spawn",
+    )
+    assert_equal(c_sp.shape, series.shape)
+    assert_equal(b_sp.shape, (3, 8))
+    assert_equal(info_sp["n_workers"], 2)

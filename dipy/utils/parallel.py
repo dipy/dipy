@@ -1,9 +1,11 @@
 from collections.abc import Sequence
+import contextlib
 import functools
 import json
 import multiprocessing
 import shutil
 import tempfile
+import threading
 
 import numpy as np
 from threadpoolctl import ThreadpoolController
@@ -20,6 +22,11 @@ _RAY_TASK_OVERHEAD_MS = 3.0  # empirical fixed cost per Ray task (ms)
 _RAY_T_VOXEL_MS = 0.015  # conservative compute time per voxel (ms)
 
 
+_BLAS_LOCK = threading.Lock()
+_BLAS_DEPTH = 0
+_BLAS_LIMITS = None
+
+
 @functools.cache
 def threadpool_controller():
     """Return the process-wide threadpoolctl controller.
@@ -34,6 +41,10 @@ def threadpool_controller():
     controller : threadpoolctl.ThreadpoolController
         Controller over the BLAS and OpenMP libraries loaded in the process.
 
+    See Also
+    --------
+    blas_single_thread : Thread-safe context manager limiting BLAS to one thread.
+
     Examples
     --------
     >>> from dipy.utils.parallel import threadpool_controller
@@ -41,6 +52,46 @@ def threadpool_controller():
     ...     pass
     """
     return ThreadpoolController()
+
+
+@contextlib.contextmanager
+def blas_single_thread():
+    """Run a block with loaded BLAS libraries limited to one thread.
+
+    Reference-counted and lock-protected so concurrent threads can enter and
+    leave safely without racing on global BLAS thread counts or leaking a
+    single-threaded state after exit. Useful around threaded or OpenMP loops
+    that make many small BLAS calls, which would otherwise wake multithreaded
+    BLAS worker pools and oversubscribe CPU cores.
+
+    Yields
+    ------
+    None
+        Control returns to the caller while BLAS is held to one thread.
+
+    See Also
+    --------
+    threadpool_controller : Process-wide threadpoolctl controller.
+
+    Examples
+    --------
+    >>> from dipy.utils.parallel import blas_single_thread
+    >>> with blas_single_thread():
+    ...     pass
+    """
+    global _BLAS_DEPTH, _BLAS_LIMITS
+    with _BLAS_LOCK:
+        if _BLAS_DEPTH == 0:
+            _BLAS_LIMITS = threadpool_controller().limit(limits=1, user_api="blas")
+        _BLAS_DEPTH += 1
+    try:
+        yield
+    finally:
+        with _BLAS_LOCK:
+            _BLAS_DEPTH -= 1
+            if _BLAS_DEPTH == 0 and _BLAS_LIMITS is not None:
+                _BLAS_LIMITS.restore_original_limits()
+                _BLAS_LIMITS = None
 
 
 def available_ram():
@@ -51,6 +102,15 @@ def available_ram():
     * **macOS / other POSIX** — returns half of total physical RAM via
       ``os.sysconf`` (conservative approximation).
     * **Fallback** — 4 GiB when none of the above succeed.
+
+    Returns
+    -------
+    int
+        Estimated available RAM in bytes.
+
+    See Also
+    --------
+    auto_ray_chunk_size : Compute a memory-aware chunk size for Ray jobs.
     """
     import platform
 
