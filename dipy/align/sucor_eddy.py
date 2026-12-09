@@ -353,10 +353,8 @@ def _worker_process_context(*, start_method=None):
     """How the per-volume worker processes are started.
 
     Workers are forked where they can then be held to one BLAS thread: nothing
-    is imported again, and the arrays are shared without a copy. That needs
-    threadpoolctl, because a forked worker has BLAS loaded already and the
-    environment no longer sets its thread count. Without threadpoolctl the
-    workers are spawned in a single-thread environment
+    is imported again, and the arrays are shared without a copy. Spawned
+    workers start in a single-thread environment
     (``_single_thread_environment``).
 
     On macOS, some matrix products of Apple's Accelerate library run through
@@ -1210,7 +1208,7 @@ def _correct_volume(c, raw_v, pred_v, sc0_d, b0):
     raw_v, pred_v : ndarray, shape (X, Y, Z)
         Raw volume and its prediction.
     sc0_d : ndarray or None
-        The downsampled susceptibility-only volume. None: it is computed.
+        The downsampled susceptibility-only volume (``do_rigid``).
     b0 : bool
         The volume is a b0: it gets no eddy field.
 
@@ -1228,8 +1226,6 @@ def _correct_volume(c, raw_v, pred_v, sc0_d, b0):
     raw_v = raw_v.astype(np.float64)
     # a lone b0 has no volume of its contrast to be registered to
     if c["do_rigid"] and not (b0 and c["n_b0"] == 1):
-        if sc0_d is None:
-            sc0_d = _downsample(_joint_resample(raw_v, susc, grad, prealign, pe))
         # The head motion is one rigid transform in world space, so it is estimated on
         # volumes downsampled by ``_RIGID_DS`` (about 8 times fewer voxels) and applied
         # at full resolution.
@@ -1304,8 +1300,6 @@ def eddy_correct_series(
     n_iter=2,
     num_processes=None,
     do_rigid=True,
-    mask=None,
-    b0_threshold=50.0,
     field_model="linear",
     start_method=None,
     verbose=False,
@@ -1322,7 +1316,8 @@ def eddy_correct_series(
     series : ndarray, shape (X, Y, Z, N)
         Raw diffusion series of one PE polarity.
     bvals : array-like, shape (N,)
-        Diffusion b-values for each volume.
+        Diffusion b-values for each volume. Those <= 50 are b0s: they get no
+        eddy field, and a lone b0 is not moved.
     bvecs : array-like, shape (3, N) or (N, 3)
         Gradient directions in the convention of ``.bvec`` files: along
         the voxel axes, with the first component negated when the
@@ -1352,17 +1347,11 @@ def eddy_correct_series(
     do_rigid : bool, optional
         Estimate the rigid motion of every volume. Without it only the eddy
         field is estimated.
-    mask : ndarray of bool, shape (X, Y, Z), optional
-        Voxels used for the prediction. If None, those above a threshold of
-        the mean b0.
-    b0_threshold : float, optional
-        Volumes with a b-value of at most this are b0 volumes: they get no
-        eddy field, and a lone b0 is not moved.
     field_model : {'linear', 'quadratic'}, optional
         Form of the eddy field in space.
     start_method : {'fork', 'spawn', 'forkserver'}, optional
         How the worker processes are started. If None, they are forked where
-        that is safe and threadpoolctl is installed, and spawned elsewhere.
+        that is safe, and spawned elsewhere.
     verbose : bool, optional
         Show a progress bar that counts the volumes of every round, and log a
         summary of each round.
@@ -1405,7 +1394,8 @@ def eddy_correct_series(
     n_workers = max(1, min(int(n_workers), N))
     mpctx = _worker_process_context(start_method=start_method)
     use_fork = n_workers > 1 and mpctx.get_start_method() == "fork"
-    is_b0 = np.asarray(bvals) <= b0_threshold
+    # b0s (DIPY's b <= 50) get no eddy field, and a lone b0 is not moved
+    is_b0 = np.asarray(bvals) <= 50
     ctx = {
         "is_b0": is_b0,
         "n_b0": int(is_b0.sum()),
@@ -1478,14 +1468,12 @@ def eddy_correct_series(
         else:
             for v in progress(range(N), "Susceptibility"):
                 _correct_volume_susceptibility_only(v, sh=state, ctx=ctx)
-        if mask is None:
-            ref = (
-                extract_b0(corrected, is_b0, strategy="mean")
-                if is_b0.any()
-                else corrected.mean(-1)
-            )
-            mask = ref > 0.08 * ref.max()
-        midx = np.flatnonzero(np.asarray(mask, dtype=bool).reshape(-1))
+        ref = (
+            extract_b0(corrected, is_b0, strategy="mean")
+            if is_b0.any()
+            else corrected.mean(-1)
+        )
+        midx = np.flatnonzero((ref > 0.08 * ref.max()).reshape(-1))
         timing["init"] = time.time() - t0
 
         # directions of the corrected volumes: they are what the prediction

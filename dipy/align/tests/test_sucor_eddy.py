@@ -702,8 +702,7 @@ def test_eddy_series_and_pair_inprocess_options():
         field_model="bad",
     )
 
-    # Quadratic model + do_rigid=False + verbose=True + explicit mask
-    mask = base > 0.1 * base.max()
+    # Quadratic model + do_rigid=False + verbose=True
     c_q, b_q, info_q = sucor_eddy.eddy_correct_series(
         series,
         bvals,
@@ -713,29 +712,12 @@ def test_eddy_series_and_pair_inprocess_options():
         n_iter=1,
         num_processes=1,
         do_rigid=False,
-        mask=mask,
         field_model="quadratic",
         verbose=True,
     )
     assert_equal(c_q.shape, series.shape)
     assert_equal(b_q.shape, (3, 8))
     assert_equal(info_q["field_model"], "quadratic")
-
-    # _correct_volume with sc0_d=None (lazy downsampling path)
-    ctx = {
-        "pe_axis": 0,
-        "susc_field": field,
-        "affine": np.eye(4),
-        "prealign": None,
-        "do_rigid": True,
-        "field_model": "linear",
-    }
-    vol_c, R, mean_u = sucor_eddy._correct_volume(
-        ctx, series[..., 2], series[..., 2], None, False
-    )
-    assert_equal(vol_c.shape, base.shape)
-    assert_equal(R.shape, (3, 3))
-    assert mean_u >= 0.0
 
     # eddy_correct_pair with affine=None and verbose=True
     p_ec, m_ec, bp, bm = sucor_eddy.eddy_correct_pair(
