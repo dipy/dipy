@@ -1400,6 +1400,10 @@ def test_sucor_flow_minus_bold_is_in_the_pose_of_the_minus_input(tmp_path):
         load_nifti_data(outs["bold"]["out_bold"]),
         load_nifti_data(outs["pair"]["out_minus"]),
     )
+    npt.assert_array_equal(
+        load_nifti_data(outs["bold"]["out_misfit"]),
+        load_nifti_data(outs["pair"]["out_misfit"]),
+    )
     # compression maps the field that was applied, in the PE- frame
     npt.assert_allclose(
         load_nifti_data(outs["bold"]["out_compression"]),
