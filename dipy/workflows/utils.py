@@ -1,8 +1,11 @@
 """Module for utility functions."""
 
+import sys
+
 import numpy as np
 
 from dipy.io.gradients import read_bvals_bvecs
+from dipy.io.image import load_nifti_data
 from dipy.utils.convert import expand_range
 from dipy.utils.logging import logger
 
@@ -66,3 +69,31 @@ def handle_b0_idx(b0_idx, bvals_file, *, b0_threshold=50):
         "the first b0, is used."
     )
     return first
+
+
+def load_mask(mask_files, *, idx, data):
+    """Load the mask of one input volume.
+
+    Parameters
+    ----------
+    mask_files : list of Path or None
+        One mask file per input volume.
+    idx : int
+        Index of the input volume.
+    data : ndarray
+        Input volume.
+
+    Returns
+    -------
+    ndarray or None
+        Boolean mask, or None when no mask files are given.
+    """
+    if mask_files is None:
+        return None
+    mask = load_nifti_data(mask_files[idx]).astype(bool)
+    if mask.shape != data.shape[:3]:
+        logger.error(
+            f"Mask {mask_files[idx]} has shape {mask.shape}, expected {data.shape[:3]}."
+        )
+        sys.exit(1)
+    return mask

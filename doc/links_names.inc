@@ -112,6 +112,7 @@
 .. _pytables: https://www.pytables.org
 .. _tensorflow: https://www.tensorflow.org
 .. _pytorch: https://pytorch.org
+.. _threadpoolctl: https://github.com/joblib/threadpoolctl
 .. _tqdm: https://tqdm.github.io/
 .. _trx-python: https://tee-ar-ex.github.io/trx-python/
 

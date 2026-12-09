@@ -5,15 +5,9 @@ import pytest
 from dipy.data import get_fnames
 from dipy.io.image import load_nifti, load_nifti_data, save_nifti
 from dipy.nn.evac import EVACPlus
-from dipy.utils.optpkg import optional_package
 from dipy.workflows.nn import BiasFieldCorrectionFlow, EVACPlusFlow, Synb0SynFlow
 
-tf, have_tf, _ = optional_package("tensorflow", min_version="2.18.0")
-torch, have_torch, _ = optional_package("torch", min_version="2.2.0")
-have_nn = have_tf or have_torch
 
-
-@pytest.mark.skipif(not have_nn, reason="Requires TensorFlow or Torch")
 def test_evac_plus_flow(tmp_path):
     file_path = get_fnames(name="evac_test_data")
 
@@ -24,12 +18,12 @@ def test_evac_plus_flow(tmp_path):
     save_masked = True
 
     evac_flow = EVACPlusFlow()
-    evac_flow.run(temp_path, out_dir=tmp_path, save_masked=save_masked)
+    evac_flow.run(temp_path, out_dir=tmp_path, save_masked=save_masked, device="cpu")
 
     mask_name = evac_flow.last_generated_outputs["out_mask"]
     masked_name = evac_flow.last_generated_outputs["out_masked"]
 
-    evac = EVACPlus()
+    evac = EVACPlus(device="cpu")
     mask = evac.predict(volume, temp_affine)
     masked = volume * mask
 

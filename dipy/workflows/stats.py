@@ -3,7 +3,7 @@ import os
 from pathlib import Path
 import sys
 from time import time
-import warnings
+from types import SimpleNamespace
 
 import numpy as np
 from scipy.ndimage import binary_dilation
@@ -14,12 +14,13 @@ from dipy.io.image import load_nifti, save_nifti
 from dipy.io.peaks import load_pam
 from dipy.io.streamline import load_tractogram
 from dipy.reconst.dti import TensorModel
-from dipy.segment.bundles import bundle_shape_similarity
+from dipy.segment.bundles import bundle_shape_similarity_matrix
 from dipy.segment.mask import bounding_box, segment_from_cfa
 from dipy.stats.analysis import (
     anatomical_measures,
     assignment_map,
     buan_profile,
+    lmm_group_pvalues,
     peak_values,
 )
 from dipy.tracking.streamline import transform_streamlines
@@ -29,7 +30,6 @@ from dipy.utils.optpkg import optional_package
 from dipy.workflows.workflow import Workflow
 
 pd, have_pd, _ = optional_package("pandas")
-smf, have_smf, _ = optional_package("statsmodels.formula.api")
 matplt, have_matplotlib, _ = optional_package("matplotlib")
 plt, have_plt, _ = optional_package("matplotlib.pyplot")
 
@@ -253,6 +253,11 @@ def buan_bundle_profiles(
     logger.info(org_bd)
     n = len(mb)
 
+    metric_files_names_dti = sorted(Path(metric_folder).glob("*.nii.gz"))
+    metric_files_names_csa = sorted(Path(metric_folder).glob("*.pam5"))
+    dti_metrics = None
+    csa_metrics = None
+
     for io in range(n):
         mbundles = load_tractogram(
             mb[io], reference="same", bbox_valid_check=False
@@ -265,15 +270,16 @@ def buan_bundle_profiles(
         ).streamlines
 
         if len(orig_bundles) > 5:
-            _, indx = assignment_map(bundles, mbundles, no_disks)
-            ind = np.array(indx)
+            _, ind = assignment_map(bundles, mbundles, no_disks)
 
-            metric_files_names_dti = list(Path(metric_folder).glob("*.nii.gz"))
+            if dti_metrics is None:
+                dti_metrics = [load_nifti(f) for f in metric_files_names_dti]
+                csa_metrics = [
+                    SimpleNamespace(gfa=pam.gfa, qa=pam.qa)
+                    for pam in map(load_pam, metric_files_names_csa)
+                ]
 
-            metric_files_names_csa = list(Path(metric_folder).glob("*.pam5"))
-
-            _, affine = load_nifti(metric_files_names_dti[0])
-
+            affine = dti_metrics[0][1]
             affine_r = np.linalg.inv(affine)
             transformed_orig_bundles = transform_streamlines(orig_bundles, affine_r)
 
@@ -289,7 +295,7 @@ def buan_bundle_profiles(
 
                 logger.info(f"metric = {metric_files_names_dti[mn]}")
 
-                metric, _ = load_nifti(metric_files_names_dti[mn])
+                metric = dti_metrics[mn][0]
 
                 anatomical_measures(
                     transformed_orig_bundles,
@@ -312,7 +318,7 @@ def buan_bundle_profiles(
                 logger.info(f"bm = {bm}")
                 logger.info(f"metric = {metric_files_names_csa[mn]}")
                 dt = {}
-                metric = load_pam(metric_files_names_csa[mn])
+                metric = csa_metrics[mn]
 
                 peak_values(
                     transformed_orig_bundles,
@@ -539,7 +545,16 @@ class BundleAnalysisTractometryFlow(Workflow):
         if not org_list:
             logger.info("No original bundle files found in the specified folder")
             sys.exit(1)
-        metric_files = sorted(metric_folder.glob("*.nii.gz"))
+        metrics = []
+        for metric_file in sorted(metric_folder.glob("*.nii.gz")):
+            metric, affine = load_nifti(metric_file)
+            if metric.ndim > 3:
+                logger.info(
+                    f"Skipping metric {metric_file} with 4D shape {metric.shape}"
+                )
+                continue
+            fname = Path(metric_file).stem.replace(".nii", "")
+            metrics.append((fname, metric, affine))
 
         Path(out_dir).mkdir(parents=True, exist_ok=True)
 
@@ -554,19 +569,16 @@ class BundleAnalysisTractometryFlow(Workflow):
                 org_file, reference="same", bbox_valid_check=False
             ).streamlines
 
+            bname = Path(mb_file).stem
             if len(orig_bundles) <= 5:
                 continue
+            if len(mbundles) == 0 or len(bundles) == 0:
+                logger.warning(f"Skipping bundle {bname}: empty model or bundle")
+                continue
 
-            bname = Path(mb_file).stem
-            for metric_file in metric_files:
-                metric, affine = load_nifti(metric_file)
-                fname = Path(metric_file).stem.replace(".nii", "")
-                logger.info(f"Applying metric {metric_file} on bundle {bname}")
-                if metric.ndim > 3:
-                    logger.info(
-                        f"Skipping metric {metric_file} with 4D shape {metric.shape}"
-                    )
-                    continue
+            assignment = assignment_map(bundles, mbundles, no_disks)
+            for fname, metric, affine in metrics:
+                logger.info(f"Applying metric {fname} on bundle {bname}")
                 profile = buan_profile(
                     mbundles,
                     bundles,
@@ -574,6 +586,7 @@ class BundleAnalysisTractometryFlow(Workflow):
                     metric,
                     affine,
                     no_disks=no_disks,
+                    assignment=assignment,
                 )
                 np.save(Path(out_dir) / f"{bname}_{fname}_profile.npy", profile)
 
@@ -702,24 +715,14 @@ class LinearMixedModelsFlow(Workflow):
             logger.info(f" file name = {file_name}")
             logger.info(f"file path = {file_path}")
 
-            pvalues = np.zeros(no_disks)
-            warnings.filterwarnings("ignore")
-            # run mixed linear model for every disk
-            for i in range(no_disks):
-                disk_count = i + 1
-                df = pd.read_hdf(file_path, where="disk=disk_count")
-
-                logger.info(f"read the dataframe for disk number {disk_count}")
-                # check if data has significant data to perform LMM
-                if len(df) < 10:
-                    raise ValueError("Dataset for Linear Mixed Model is too small")
-
-                criteria = file_name + " ~ group"
-                md = smf.mixedlm(criteria, df, groups=df["subject"])
-
-                mdf = md.fit()
-
-                pvalues[i] = mdf.pvalues["group"]
+            df = pd.read_hdf(file_path)
+            pvalues = lmm_group_pvalues(
+                df[file_name].to_numpy(),
+                df["group"].to_numpy(),
+                pd.factorize(df["subject"])[0],
+                df["disk"].to_numpy() - 1,
+                n_segments=no_disks,
+            )
 
             x = list(range(1, len(pvalues) + 1))
             y = -1 * np.log10(pvalues)
@@ -732,6 +735,32 @@ class LinearMixedModelsFlow(Workflow):
 
             save_file = Path(out_dir) / (save_name + ".png")
             self.save_lmm_plot(save_file, file_name, bundle_name, x, y)
+
+
+def _iter_subject_bundles(subjects, bundle_name):
+    """Load the same recognized bundle of each subject, one at a time.
+
+    Parameters
+    ----------
+    subjects : list of str or Path
+        Subject folders, each with a ``rec_bundles`` sub-folder.
+    bundle_name : str
+        File name of the bundle in the ``rec_bundles`` folders.
+
+    Yields
+    ------
+    streamlines : Streamlines
+        Streamlines of the bundle of each subject, in the order of
+        ``subjects``.
+
+    """
+    for sub in subjects:
+        logger.info(sub)
+        yield load_tractogram(
+            Path(sub) / "rec_bundles" / bundle_name,
+            reference="same",
+            bbox_valid_check=False,
+        ).streamlines
 
 
 class BundleShapeAnalysis(Workflow):
@@ -789,34 +818,15 @@ class BundleShapeAnalysis(Workflow):
                     if dpath.is_dir():
                         all_subjects.append(dpath)
 
-        N = len(all_subjects)
-
         bundles = [p.name for p in (Path(all_subjects[0]) / "rec_bundles").iterdir()]
         for bun in bundles:
-            # bundle shape similarity matrix
-            ba_matrix = np.zeros((N, N))
             logger.info(bun)
-            for i, sub in enumerate(all_subjects):
-                bundle1 = load_tractogram(
-                    Path(sub) / "rec_bundles" / bun,
-                    reference="same",
-                    bbox_valid_check=False,
-                ).streamlines
-
-                for j, subi in enumerate(all_subjects):
-                    logger.info(subi)
-
-                    bundle2 = load_tractogram(
-                        Path(subi) / "rec_bundles" / bun,
-                        reference="same",
-                        bbox_valid_check=False,
-                    ).streamlines
-
-                    ba_value = bundle_shape_similarity(
-                        bundle1, bundle2, rng, clust_thr=clust_thr, threshold=threshold
-                    )
-
-                    ba_matrix[i][j] = ba_value
+            ba_matrix = bundle_shape_similarity_matrix(
+                _iter_subject_bundles(all_subjects, bun),
+                rng,
+                clust_thr=clust_thr,
+                threshold=threshold,
+            )
             logger.info("saving BA score matrix")
             np.save(Path(out_dir) / (bun[:-4] + ".npy"), ba_matrix)
 

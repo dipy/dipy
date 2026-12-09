@@ -42,7 +42,35 @@ DIPY 1.13.0 changes
 
       reslice(data, affine, zooms, new_zooms=(2, 2, 2))
 
+**Denoise**
+
+- ``genpca``, ``localpca`` and ``mppca`` take a new ``num_threads`` keyword. The
+  default ``'eig'`` method on real-valued data runs a multithreaded kernel.
+
+- With a ``mask``, every patch overlapping the mask is processed, so voxels inside
+  the mask get the same values as without a mask. Results near the mask border
+  differ from previous releases. Any non-zero mask value counts as inside.
+
+- ``genpca``, ``localpca`` and ``mppca`` raise a ``ValueError`` when ``mask``
+  does not match the spatial shape of ``arr``. Previous releases failed later
+  with an ``IndexError`` or silently used a mask of the wrong shape.
+
+- The multithreaded kernel computes the eigenvalues with LAPACK routines other
+  than those behind ``scipy.linalg.eigh``, so denoised values and estimated
+  noise differ from previous releases by floating-point round-off. Negative
+  eigenvalues, which are round-off, are treated as zeros when estimating the
+  noise variance.
+
+- ``threadpoolctl>=3.5.0`` is a new required dependency. It limits BLAS to one
+  thread inside the multithreaded kernel.
+
 **Workflows**
+
+- ``dipy_denoise_mppca``, ``dipy_denoise_lpca`` and ``dipy_denoise`` take
+  ``--mask_files`` and ``--num_threads``. Voxels outside the mask keep their
+  original values. The workflow exits with an error when the number of mask
+  files differs from the number of input volumes, or when a mask does not match
+  the spatial shape of its input volume.
 
 - ``dipy_reslice`` (``ResliceFlow``) changed how it picks the voxel size when
   ``--new_vox_size`` is not given. The old rule interpolated between the two
@@ -65,6 +93,61 @@ DIPY 1.13.0 changes
 - ``ResliceFlow.run`` options after ``input_files`` are now keyword-only. Passing
   them positionally from Python keeps working and warns until 2.0.0. The command
   line is unchanged.
+
+- The ``out_`` prefix is now reserved for output paths in every workflow: a
+  parameter that is not a path must not use it. Consequently, ``out_extension``
+  of ``ConcatenateTractogramFlow.run`` (``dipy_concatenate_tractograms
+  --out_extension``) is renamed to ``extension``. The old name keeps working
+  until 1.15.0: called from Python it warns with ``ArgsDeprecationWarning``, and on
+  the command line it logs a deprecation warning to the console naming the new
+  option::
+
+      dipy_concatenate_tractograms t1.trk t2.trk --out_extension trk
+
+  becomes::
+
+      dipy_concatenate_tractograms t1.trk t2.trk --extension trk
+
+  ``ConcatenateTractogramFlow.last_generated_outputs`` no longer reports an
+  ``out_extension`` entry holding a path that is never written, and its
+  overwrite check now looks at the tractogram it really writes,
+  ``<out_tractogram>.<extension>``. Previously the check guarded the
+  extension-less name, so an existing output was overwritten without
+  ``--force``.
+
+- ``dipy_lmm`` (``LinearMixedModelsFlow``) no longer uses ``statsmodels``. The
+  model ``metric ~ group + (1 | subject)`` is now fitted by
+  ``dipy.stats.analysis.lmm_group_pvalues``, a REML solver that converges further
+  than the default ``statsmodels`` ``MixedLM.fit()``, so the saved p-values change
+  slightly (up to 0.4 in -log10 p on flat likelihoods). It raises ``ValueError``
+  when a disk has fewer than two subjects in either group, where ``statsmodels``
+  returned 0 or NaN. Points with a NaN value are still dropped. A disk where
+  the metric has no residual variance (e.g. a constant metric) gets a NaN
+  p-value, and the other disks are still fitted. When the subject variance is estimated at zero and the joint Hessian is not positive
+  definite, the standard error of the group effect comes from the fixed
+  effects alone: ``statsmodels`` could return p-values such as 1e-40 there.
+
+- ``dipy_BS`` (``BundleShapeAnalysis``) clusters each bundle once. Its matrices
+  are exactly symmetric, with a diagonal of 1 for non-empty bundles and rows and
+  columns of 0 for empty bundles, and they are no longer recomputed with a new
+  random clustering for every pair.
+
+- HDF5 files written by ``dipy_ba`` (``save_buan_profiles_hdf5``) have no
+  PyTables column indexes and use zlib level 1 compression. ``where=`` queries
+  still work.
+
+**Stats**
+
+- ``dipy.stats.analysis.buan_profile`` takes a new keyword-only ``assignment``
+  argument: the ``(dist, indx)`` output of ``assignment_map``, to reuse the same
+  assignment for several metrics. Without it, the assignment is computed as
+  before.
+
+- New ``dipy.stats.analysis.lmm_group_pvalues`` and
+  ``dipy.segment.bundles.bundle_shape_similarity_matrix``.
+
+- ``dipy.segment.bundles.check_range`` takes ``gt`` and ``lt`` as keyword-only
+  arguments. Passing them positionally keeps working and warns until 2.0.0.
 
 **Reconstruction**
 
@@ -148,6 +231,15 @@ DIPY 1.13.0 changes
   where it previously ran on the CPU unless ``--use_cuda`` was given.
   ``--use_cuda`` is deprecated in favor of ``--device cuda``.
 
+- ``dipy_evac_plus`` (``EVACPlusFlow``) and ``dipy_brain_mask --method evac``
+  (``BrainMaskFlow``) no longer need PyTorch or TensorFlow. ``dipy_evac_plus``
+  gains the ``--device`` and ``--num_threads`` options, and
+  ``dipy_brain_mask`` now passes its ``--device`` and ``--num_threads``
+  options to EVAC+. With the default ``--device auto``, EVAC+ runs on CUDA
+  when PyTorch finds an NVIDIA GPU. It previously always ran on the CPU with
+  ``dipy_evac_plus``, and on the CPU unless ``--use_cuda`` was given with
+  ``dipy_brain_mask``.
+
 **Neural Networks**
 
 - ``dipy.nn.synb0`` no longer depends on a deep learning framework: ``Synb0``
@@ -175,6 +267,24 @@ DIPY 1.13.0 changes
 - ``DeepN4`` loads its default weights when it is created, which downloads
   them on first use. Calling ``fetch_default_weights`` afterwards is no longer
   needed.
+- ``dipy.nn.evac`` no longer depends on a deep learning framework:
+  ``EVACPlus`` runs on the CPU with a compiled kernel and reads the PyTorch
+  weights without PyTorch, which is only used to run it on a GPU
+  (``device="cuda"``). The module moves from ``dipy.nn.torch.evac`` to
+  ``dipy.nn.evac`` and the PyTorch network to ``dipy.nn.torch.vnet3d``; the
+  old location is deprecated and will be removed in DIPY 1.15. The
+  ``DIPY_NN_BACKEND`` environment variable no longer switches it to the
+  TensorFlow version, which stays available in ``dipy.nn.tf.evac``.
+- ``EVACPlus`` gains the ``device`` and ``num_threads`` parameters, with the
+  same meaning as for ``DeepN4``. ``use_cuda`` is deprecated in favor of
+  ``device="cuda"`` and will be removed in DIPY 1.15. ``EVACPlus.init_model``
+  is removed and the network is stored in ``EVACPlus.network`` instead of
+  ``EVACPlus.model``. ``prepare_img`` returns NumPy arrays instead of PyTorch
+  tensors.
+- ``EVACPlus.predict`` with several images now processes every
+  ``batch_size`` pass correctly. Previously, the result of the last pass
+  overwrote those of the earlier ones, or raised an error when ``batch_size``
+  was larger than 1.
 
 DIPY 1.12.0 changes
 -------------------

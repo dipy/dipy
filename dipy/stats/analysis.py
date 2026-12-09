@@ -1,10 +1,11 @@
+from functools import partial
 from pathlib import Path
 
 import numpy as np
 from scipy.interpolate import splev, splprep
 from scipy.ndimage import gaussian_filter1d, map_coordinates
 from scipy.spatial import cKDTree
-from scipy.spatial.distance import mahalanobis
+from scipy.special import erfc
 
 from dipy.io.utils import save_buan_profiles_hdf5
 from dipy.segment.clustering import QuickBundles
@@ -88,22 +89,14 @@ def anatomical_measures(
         path of output directory
 
     """
-    dt["streamline"] = []
-    dt["disk"] = []
-    dt["subject"] = []
-    dt[pname] = []
-    dt["group"] = []
+    values = map_coordinates(metric, bundle.get_data().T, order=1)
+    n_values = len(values)
 
-    values = map_coordinates(metric, bundle._data.T, order=1)
-
-    dt["disk"].extend(ind[list(range(len(values)))] + 1)
-    dt["subject"].extend([subject] * len(values))
-    dt["group"].extend([group_id] * len(values))
-    dt[pname].extend(values)
-
-    for st_i in range(len(bundle)):
-        st = bundle[st_i]
-        dt["streamline"].extend([st_i] * len(st))
+    dt["streamline"] = np.repeat(np.arange(len(bundle)), bundle._lengths)
+    dt["disk"] = np.asarray(ind)[:n_values] + 1
+    dt["subject"] = [subject] * n_values
+    dt[pname] = values
+    dt["group"] = [group_id] * n_values
 
     file_name = f"{bname}_{pname}"
 
@@ -148,14 +141,52 @@ def assignment_map(target_bundle, model_bundle, no_disks):
     clusters = qb.cluster(mbundle_streamlines)
     centroids = Streamlines(clusters.centroids)
 
-    dist, indx = cKDTree(centroids.get_data(), 1, copy_data=True).query(
-        target_bundle.get_data(), k=1
+    dist, indx = cKDTree(centroids.get_data(), 1).query(
+        target_bundle.get_data(), k=1, workers=-1
     )
 
     return dist, indx
 
 
-def buan_profile(model_bundle, bundle, orig_bundle, metric, affine, *, no_disks=100):
+def _disk_weighted_means(values, dist, indx, no_disks):
+    """Inverse-distance-weighted mean of ``values`` within each disk.
+
+    Parameters
+    ----------
+    values : ndarray, shape (n_points,)
+        Metric value at each bundle point.
+    dist : ndarray, shape (n_points,)
+        Distance of each point to its assigned centroid point.
+    indx : ndarray, shape (n_points,)
+        Disk index assigned to each point.
+    no_disks : int
+        Number of disks.
+
+    Returns
+    -------
+    profile : ndarray, shape (no_disks,)
+        Weighted mean per disk, NaN for disks without valid points.
+
+    """
+    valid = ~np.isnan(values)
+    indx = np.asarray(indx)[valid]
+    weights = 1 / (np.asarray(dist)[valid] + 1e-8)
+    # Points assigned to a secondary model cluster get indices >= no_disks;
+    # they are dropped by the slicing below, as in the original per-disk loop.
+    weighted_sum = np.bincount(
+        indx, weights=weights * values[valid], minlength=no_disks
+    )
+    weight_sum = np.bincount(indx, weights=weights, minlength=no_disks)
+    weighted_sum, weight_sum = weighted_sum[:no_disks], weight_sum[:no_disks]
+    profile = np.full(no_disks, np.nan)
+    occupied = weight_sum > 0
+    profile[occupied] = weighted_sum[occupied] / weight_sum[occupied]
+    return profile
+
+
+def buan_profile(
+    model_bundle, bundle, orig_bundle, metric, affine, *, no_disks=100, assignment=None
+):
     """
     Create BUAN weighted mean bundle profiles (lite).
 
@@ -183,6 +214,11 @@ def buan_profile(model_bundle, bundle, orig_bundle, metric, affine, *, no_disks=
     no_disks : int, optional
         Number of alongtract segments/disks used for dividing bundle into
         segments.
+    assignment : tuple of ndarray, optional
+        ``(dist, indx)`` as returned by
+        ``assignment_map(bundle, model_bundle, no_disks)``. Pass it to reuse
+        the same assignment across several metrics; it is computed when
+        omitted.
 
     Returns
     -------
@@ -199,32 +235,330 @@ def buan_profile(model_bundle, bundle, orig_bundle, metric, affine, *, no_disks=
     if len(model_bundle) == 0 or len(bundle) == 0 or len(orig_bundle) == 0:
         raise ValueError("One of the bundles contains no streamlines")
 
-    dist, indx = assignment_map(bundle, model_bundle, no_disks)
-    ind = np.array(indx)
-    affine_r = np.linalg.inv(affine)
-    transformed_orig_bundle = transform_streamlines(orig_bundle, affine_r)
-    bundle_profile = np.zeros(no_disks)
-    values = map_coordinates(metric, transformed_orig_bundle._data.T, order=1)
+    if assignment is None:
+        assignment = assignment_map(bundle, model_bundle, no_disks)
+    dist, indx = assignment
+    transformed_orig_bundle = transform_streamlines(orig_bundle, np.linalg.inv(affine))
+    values = map_coordinates(metric, transformed_orig_bundle.get_data().T, order=1)
 
-    epsilon = 1e-8
-    weights = 1 / (dist + epsilon)
+    return _disk_weighted_means(values, dist, indx, no_disks)
 
-    for i in range(no_disks):
-        valid_mask = ind == i
-        valid_mask &= ~np.isnan(values)
 
-        if np.any(valid_mask):
-            vals = values[valid_mask]
-            wts = weights[valid_mask]
-            wts /= np.sum(wts)
-            weighted_mean = np.sum(wts * vals)
+def _random_intercept_reml(log_gamma, n, s, q, g, n_obs):
+    """Profiled REML criterion of ``y ~ group + (1 | subject)`` per segment.
 
-        else:
-            weighted_mean = np.nan
+    Parameters
+    ----------
+    log_gamma : ndarray, shape (n_segments,)
+        Log of the ratio between the random-intercept variance and the
+        residual variance. ``-inf`` gives a zero random-intercept variance.
+    n, s, q : ndarray, shape (n_segments, n_subjects)
+        Number of observations, sum and sum of squares of the response for
+        each subject in each segment.
+    g : ndarray, shape (n_subjects,)
+        Group indicator of each subject.
+    n_obs : ndarray, shape (n_segments,)
+        Number of observations in each segment.
 
-        bundle_profile[i] = weighted_mean
+    Returns
+    -------
+    criterion : ndarray, shape (n_segments,)
+        Negative profiled REML log-likelihood, up to a constant.
+    beta : ndarray, shape (n_segments, 2)
+        Generalized least squares intercept and group effect.
+    rvr : ndarray, shape (n_segments,)
+        Generalized residual sum of squares.
 
-    return bundle_profile
+    """
+    gamma = np.exp(log_gamma)[:, None]
+    d = 1 + n * gamma
+    w = n / d
+    sd = s / d
+    a = w.sum(axis=1)
+    b = w @ g
+    c = w @ (g * g)
+    u = sd.sum(axis=1)
+    v = sd @ g
+    yvy = np.sum(q - gamma * s * sd, axis=1)
+    det = a * c - b * b
+    beta = np.stack([(c * u - b * v) / det, (a * v - b * u) / det], axis=1)
+    rvr = yvy - beta[:, 0] * u - beta[:, 1] * v
+    criterion = 0.5 * ((n_obs - 2) * np.log(rvr) + np.log(d).sum(axis=1) + np.log(det))
+    return criterion, beta, rvr
+
+
+def _reml_criterion(log_gamma, n, s, q, g, n_obs):
+    """Negative profiled REML log-likelihood only.
+
+    Parameters
+    ----------
+    log_gamma : ndarray, shape (n_segments,)
+        Log of the ratio between the random-intercept variance and the
+        residual variance.
+    n, s, q : ndarray, shape (n_segments, n_subjects)
+        Number of observations, sum and sum of squares of the response for
+        each subject in each segment.
+    g : ndarray, shape (n_subjects,)
+        Group indicator of each subject.
+    n_obs : ndarray, shape (n_segments,)
+        Number of observations in each segment.
+
+    Returns
+    -------
+    criterion : ndarray, shape (n_segments,)
+        First output of :func:`_random_intercept_reml`.
+
+    """
+    return _random_intercept_reml(log_gamma, n, s, q, g, n_obs)[0]
+
+
+def _group_effect_variance(log_gamma, n, s, g, n_obs, beta, rvr):
+    """Variance of the group effect from the observed REML information.
+
+    The covariance of the fixed effects is the inverse of the joint Hessian
+    of the REML log-likelihood with respect to the fixed effects and the
+    variance ratio. Near a zero random-intercept variance the cross terms are
+    not negligible, so the simpler ``scale * inv(X' V^-1 X)`` would understate
+    the variance.
+
+    When the joint Hessian is not positive definite, which happens when the
+    variance ratio is on the zero boundary, it is not an information matrix.
+    The fixed-effect block alone is used then, which gives
+    ``scale * inv(X' X)``.
+
+    Parameters
+    ----------
+    log_gamma : ndarray, shape (n_segments,)
+        Log variance ratio at the REML optimum.
+    n, s : ndarray, shape (n_segments, n_subjects)
+        Number of observations and sum of the response per subject.
+    g : ndarray, shape (n_subjects,)
+        Group indicator of each subject.
+    n_obs : ndarray, shape (n_segments,)
+        Number of observations in each segment.
+    beta : ndarray, shape (n_segments, 2)
+        Intercept and group effect at the REML optimum.
+    rvr : ndarray, shape (n_segments,)
+        Generalized residual sum of squares at the REML optimum.
+
+    Returns
+    -------
+    var_beta : ndarray, shape (n_segments,)
+        Variance of the group effect.
+
+    """
+    gamma = np.exp(log_gamma)[:, None]
+    d = 1 + n * gamma
+    x = np.stack([np.ones_like(g), g], axis=1)
+    xx = x[:, :, None] * x[:, None, :]
+    e = s - n * (beta[:, :1] + beta[:, 1:] * g)
+    n_res = (n_obs - 2)[:, None]
+
+    xvx = np.tensordot(n / d, xx, axes=1)
+    dxvx = np.tensordot(-(n**2) / d**2, xx, axes=1)
+    d2xvx = np.tensordot(2 * n**3 / d**3, xx, axes=1)
+    inv_xvx = np.linalg.inv(xvx)
+    first = inv_xvx @ dxvx
+
+    # Second derivatives of the REML deviance with respect to (beta, gamma).
+    rvr_g = -np.sum(e * e / d**2, axis=1)
+    rvr_gg = 2 * np.sum(n * e * e / d**3, axis=1)
+    h = np.empty((len(n), 3, 3))
+    h[:, :2, :2] = 2 * n_res[:, :, None] * xvx / rvr[:, None, None]
+    h[:, :2, 2] = 2 * n_res * ((n * e / d**2) @ x) / rvr[:, None]
+    h[:, 2, :2] = h[:, :2, 2]
+    h[:, 2, 2] = (
+        n_res[:, 0] * (rvr_gg / rvr - (rvr_g / rvr) ** 2)
+        - np.sum(n**2 / d**2, axis=1)
+        + np.trace(inv_xvx @ d2xvx, axis1=1, axis2=2)
+        - np.trace(first @ first, axis1=1, axis2=2)
+    )
+    var_joint = 2 * np.linalg.inv(h)[:, 1, 1]
+    var_fixed = 2 * np.linalg.inv(h[:, :2, :2])[:, 1, 1]
+    # On the zero-variance boundary the deviance can be concave along the
+    # variance ratio. Inverting that Hessian shrinks the variance of the group
+    # effect by orders of magnitude instead of inflating it.
+    positive = np.all(np.linalg.eigvalsh(h) > 0, axis=1)
+    return np.where(positive, var_joint, var_fixed)
+
+
+def _reml_group_pvalues(n, s, q, g, n_obs):
+    """Fit the REML random-intercept model and test the group effect.
+
+    The REML criterion is evaluated on a coarse grid of log variance ratios
+    first, so that the golden-section refinement starts inside the bracket of
+    the global minimum instead of assuming a unimodal criterion. A zero
+    random-intercept variance is kept when it is at least as good as the
+    refined optimum.
+
+    Parameters
+    ----------
+    n, s, q : ndarray, shape (n_segments, n_subjects)
+        Number of observations, sum and sum of squares of the response for
+        each subject in each segment. Each segment must have a positive
+        residual variance.
+    g : ndarray, shape (n_subjects,)
+        Group indicator of each subject.
+    n_obs : ndarray, shape (n_segments,)
+        Number of observations in each segment.
+
+    Returns
+    -------
+    pvalues : ndarray, shape (n_segments,)
+        Two-sided Wald p-value of the group effect in each segment.
+
+    """
+    n_segments = len(n)
+    criterion = partial(_reml_criterion, n=n, s=s, q=q, g=g, n_obs=n_obs)
+
+    grid = np.arange(-25.0, 12.5, 0.5)
+    grid_values = np.stack([criterion(np.full(n_segments, t)) for t in grid])
+    best = np.argmin(grid_values, axis=0)
+    lo = grid[np.maximum(best - 1, 0)]
+    hi = grid[np.minimum(best + 1, len(grid) - 1)]
+
+    inv_phi = (np.sqrt(5) - 1) / 2
+    x1 = hi - inv_phi * (hi - lo)
+    x2 = lo + inv_phi * (hi - lo)
+    f1, f2 = criterion(x1), criterion(x2)
+    for _ in range(60):
+        left = f1 < f2
+        hi = np.where(left, x2, hi)
+        lo = np.where(left, lo, x1)
+        x2_new = np.where(left, x1, lo + inv_phi * (hi - lo))
+        x1_new = np.where(left, hi - inv_phi * (hi - lo), x2)
+        f_new = criterion(np.where(left, x1_new, x2_new))
+        f1, f2 = np.where(left, f_new, f2), np.where(left, f1, f_new)
+        x1, x2 = x1_new, x2_new
+    log_gamma = (lo + hi) / 2
+
+    at_zero = criterion(np.full(n_segments, -np.inf))
+    log_gamma = np.where(at_zero <= criterion(log_gamma), -np.inf, log_gamma)
+
+    _, beta, rvr = _random_intercept_reml(log_gamma, n, s, q, g, n_obs)
+    var_beta = _group_effect_variance(log_gamma, n, s, g, n_obs, beta, rvr)
+    return erfc(np.abs(beta[:, 1]) / np.sqrt(2 * var_beta))
+
+
+def lmm_group_pvalues(values, group, subject, segment, *, n_segments=None):
+    """Group-effect p-values of a random-intercept linear mixed model.
+
+    Fits ``values ~ group + (1 | subject)`` by restricted maximum likelihood
+    (REML) independently within each along-tract segment and returns the Wald
+    p-value of the group effect, as used by BUAN :footcite:p:`Chandio2020a`.
+    The model is the one of ``statsmodels.formula.api.mixedlm(...).fit()``.
+
+    The group indicator is constant within a subject, so the REML criterion
+    only depends on the per-subject count, sum and sum of squares of the
+    response. It is minimized over the variance ratio of each segment with a
+    vectorized grid search refined by golden-section search, which is orders
+    of magnitude faster than a generic mixed model solver.
+
+    Parameters
+    ----------
+    values : array_like, shape (n_points,)
+        Response (e.g. FA) at each point.
+    group : array_like, shape (n_points,)
+        Group of the subject each point belongs to (0 for control, 1 for
+        patient).
+    subject : array_like, shape (n_points,)
+        Subject label of each point.
+    segment : array_like of int, shape (n_points,)
+        Zero-based segment (disk) index of each point. Points with an index
+        outside ``[0, n_segments)`` are ignored.
+    n_segments : int, optional
+        Number of segments. When not given, it is the largest segment index
+        plus one.
+
+    Returns
+    -------
+    pvalues : ndarray, shape (n_segments,)
+        Two-sided Wald p-value of the group effect in each segment. It is NaN
+        in segments where the response has no residual variance, e.g. when
+        it is constant.
+
+    Raises
+    ------
+    ValueError
+        If no point is valid, if a segment has fewer than 10 valid points or
+        fewer than two subjects in one of the two groups, or if the group of
+        a subject is not constant.
+
+    Notes
+    -----
+    Points with a NaN or infinite value or group are dropped before fitting,
+    as the formula interface of ``statsmodels`` does.
+
+    References
+    ----------
+    .. footbibliography::
+
+    """
+    values = np.asarray(values, dtype=float)
+    group = np.asarray(group, dtype=float)
+    segment = np.asarray(segment)
+    subject = np.asarray(subject)
+    if n_segments is None:
+        n_segments = int(segment.max()) + 1 if segment.size else 0
+
+    keep = (
+        np.isfinite(values)
+        & np.isfinite(group)
+        & (segment >= 0)
+        & (segment < n_segments)
+    )
+    if not keep.any():
+        raise ValueError(
+            "No valid point: all values are NaN or all segment indices are "
+            f"outside [0, {n_segments})"
+        )
+    values, group, segment = values[keep], group[keep], segment[keep]
+    _, subject = np.unique(subject[keep], return_inverse=True)
+    n_subjects = subject.max() + 1
+    key = segment.astype(np.intp) * n_subjects + subject
+    size = n_segments * n_subjects
+
+    n = np.bincount(key, minlength=size).reshape(n_segments, n_subjects)
+    n_obs = n.sum(axis=1)
+    small = np.flatnonzero(n_obs < 10)
+    if small.size:
+        raise ValueError(
+            "Dataset for Linear Mixed Model is too small: fewer than 10 valid "
+            f"points in segment(s) {small.tolist()}"
+        )
+
+    n_per_subject = np.bincount(subject, minlength=n_subjects)
+    g = np.bincount(subject, weights=group, minlength=n_subjects) / n_per_subject
+    if not np.allclose(g[subject], group):
+        raise ValueError("The group of each subject must be constant")
+    levels = np.unique(g)
+    if len(levels) != 2:
+        raise ValueError(f"Expected two groups, found {len(levels)}")
+    present = (n > 0).astype(int)
+    per_group = np.stack([present @ (g == lvl) for lvl in levels], axis=1)
+    lacking = np.flatnonzero(np.any(per_group < 2, axis=1))
+    if lacking.size:
+        raise ValueError(
+            "Each segment needs at least two subjects with valid points in each "
+            "of the two groups, which is not the case of segment(s) "
+            f"{lacking.tolist()}"
+        )
+
+    n = n.astype(float)
+    s = np.bincount(key, weights=values, minlength=size).reshape(n.shape)
+    q = np.bincount(key, weights=values * values, minlength=size).reshape(n.shape)
+
+    # Without residual variance (e.g. a constant segment) the REML criterion
+    # is unbounded and the group effect cannot be tested.
+    with np.errstate(divide="ignore", invalid="ignore"):
+        _, _, rss = _random_intercept_reml(
+            np.full(n_segments, -np.inf), n, s, q, g, n_obs
+        )
+    fit = rss > 1e-12 * q.sum(axis=1)
+    pvalues = np.full(n_segments, np.nan)
+    if fit.any():
+        pvalues[fit] = _reml_group_pvalues(n[fit], s[fit], q[fit], g, n_obs[fit])
+    return pvalues
 
 
 def _as_streamlines(bundle):
@@ -1097,19 +1431,17 @@ def gaussian_weights(bundle, *, n_points=100, return_mahalnobis=False, stat=np.m
         # Calculate the mean or median of this node as well
         # delta = node_coords - np.mean(node_coords, 0)
         m = stat(node_coords, 0)
+        # In the special case where all the streamlines have the exact same
+        # coordinate in this node, the covariance matrix is all zeros, so
+        # we can't calculate the Mahalanobis distance, we will instead give
+        # each streamline an identical weight, equal to the number of
+        # streamlines:
+        if np.allclose(c, 0):
+            w[:, node] = len(bundle)
+            continue
         # Weights are the inverse of the Mahalanobis distance
-        for fn in range(len(bundle)):
-            # In the special case where all the streamlines have the exact same
-            # coordinate in this node, the covariance matrix is all zeros, so
-            # we can't calculate the Mahalanobis distance, we will instead give
-            # each streamline an identical weight, equal to the number of
-            # streamlines:
-            if np.allclose(c, 0):
-                w[:, node] = len(bundle)
-                break
-            # Otherwise, go ahead and calculate Mahalanobis for node on
-            # fiber[fn]:
-            w[fn, node] = mahalanobis(node_coords[fn], m, np.linalg.inv(c))
+        delta = node_coords - m
+        w[:, node] = np.sqrt(np.einsum("ij,jk,ik->i", delta, np.linalg.inv(c), delta))
     if return_mahalnobis:
         return w
     # weighting is inverse to the distance (the further you are, the less you

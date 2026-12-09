@@ -320,3 +320,99 @@ def test_denoise_flow_patch2self(tmp_path):
         out_dir=tmp_path,
     )
     assert_true(Path(flow.last_generated_outputs["out_denoised"]).is_file())
+
+
+@set_random_number_generator(7)
+def test_mppca_flow_mask(tmp_path, rng=None):
+    data = 100 + 20 * rng.standard_normal((16, 15, 12, 40))
+    data_path = tmp_path / "dwi.nii.gz"
+    save_nifti(data_path, data, np.eye(4))
+    mask = np.zeros(data.shape[:3], dtype=np.uint8)
+    mask[5:11, 4:10, 3:9] = 1
+    mask_path = tmp_path / "mask.nii.gz"
+    save_nifti(mask_path, mask, np.eye(4))
+    inside = mask.astype(bool)
+
+    for flow_cls, extra in ((MPPCAFlow, {}), (DenoiseFlow, {"method": "mppca"})):
+        full_flow = flow_cls()
+        full_flow.run(
+            data_path, out_dir=tmp_path / f"{flow_cls.__name__}_full", **extra
+        )
+        full = load_nifti_data(full_flow.last_generated_outputs["out_denoised"])
+
+        flow = flow_cls()
+        flow.run(
+            data_path,
+            mask_files=mask_path,
+            out_dir=tmp_path / f"{flow_cls.__name__}_mask",
+            **extra,
+        )
+        masked = load_nifti_data(flow.last_generated_outputs["out_denoised"])
+        npt.assert_array_almost_equal(masked[inside], full[inside], decimal=4)
+        npt.assert_array_almost_equal(masked[~inside], data[~inside], decimal=4)
+
+    bad_mask_path = tmp_path / "bad_mask.nii.gz"
+    save_nifti(bad_mask_path, np.ones((4, 4, 4), dtype=np.uint8), np.eye(4))
+    flow = MPPCAFlow()
+    with pytest.raises(SystemExit):
+        flow.run(data_path, mask_files=bad_mask_path, out_dir=tmp_path / "bad")
+
+
+@set_random_number_generator(11)
+def test_lpca_flow_mask(tmp_path, rng=None):
+    n_vols = 20
+    bvals = np.r_[0, np.full(n_vols - 1, 1000)]
+    bvecs = rng.standard_normal((n_vols, 3))
+    bvecs /= np.linalg.norm(bvecs, axis=1)[:, None]
+    bvecs[0] = 0
+    bval_path = tmp_path / "dwi.bval"
+    bvec_path = tmp_path / "dwi.bvec"
+    np.savetxt(bval_path, bvals)
+    np.savetxt(bvec_path, bvecs.T)
+
+    data = 100 + 20 * rng.standard_normal((12, 11, 10, n_vols))
+    data_path = tmp_path / "dwi.nii.gz"
+    save_nifti(data_path, data, np.eye(4))
+    mask = np.zeros(data.shape[:3], dtype=np.uint8)
+    mask[4:8, 3:8, 3:7] = 1
+    mask_path = tmp_path / "mask.nii.gz"
+    save_nifti(mask_path, mask, np.eye(4))
+    inside = mask.astype(bool)
+
+    kwargs = {"sigma": 20.0, "patch_radius": 1}
+    full_flow = LPCAFlow()
+    full_flow.run(data_path, bval_path, bvec_path, out_dir=tmp_path / "full", **kwargs)
+    full = load_nifti_data(full_flow.last_generated_outputs["out_denoised"])
+
+    flow = LPCAFlow()
+    flow.run(
+        data_path,
+        bval_path,
+        bvec_path,
+        mask_files=mask_path,
+        num_threads=2,
+        out_dir=tmp_path / "mask",
+        **kwargs,
+    )
+    masked = load_nifti_data(flow.last_generated_outputs["out_denoised"])
+    npt.assert_array_almost_equal(masked[inside], full[inside], decimal=4)
+    npt.assert_array_almost_equal(masked[~inside], data[~inside], decimal=4)
+
+
+@set_random_number_generator(13)
+def test_mppca_flow_mask_count_mismatch(tmp_path, rng=None):
+    for subject in ("sub-01", "sub-02"):
+        sub_dir = tmp_path / subject
+        sub_dir.mkdir()
+        data = 100 + 2 * rng.standard_normal((8, 8, 8, 20))
+        save_nifti(sub_dir / "dwi.nii.gz", data, np.eye(4))
+    mask_path = tmp_path / "mask.nii.gz"
+    save_nifti(mask_path, np.ones((8, 8, 8), dtype=np.uint8), np.eye(4))
+
+    flow = MPPCAFlow()
+    with pytest.raises(SystemExit):
+        flow.run(
+            str(tmp_path / "sub-*" / "dwi.nii.gz"),
+            mask_files=mask_path,
+            out_dir=tmp_path / "out",
+        )

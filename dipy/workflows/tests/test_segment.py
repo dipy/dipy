@@ -169,6 +169,39 @@ def test_recobundles_flow(tmp_path):
     npt.assert_equal(bmd_value < 1, True)
 
 
+def test_labels_bundles_flow_shared_tractogram(tmp_path):
+    data_path = get_fnames(name="fornix")
+    sft = load_tractogram(data_path, "same", bbox_valid_check=False)
+    tractogram_path = tmp_path / "whole.trk"
+    save_tractogram(sft, tractogram_path, bbox_valid_check=False)
+
+    # B overlaps A, so a tractogram modified while saving A would make B fail.
+    labels = {
+        "A_labels.npy": np.arange(0, 40),
+        "B_labels.npy": np.arange(10, 50),
+        "C_labels.npy": np.array([], int),
+    }
+    for fname, idx in labels.items():
+        np.save(tmp_path / fname, idx)
+
+    out_dir = tmp_path / "out"
+    LabelsBundlesFlow(force=True, mix_names=True).run(
+        tractogram_path, tmp_path / "*_labels.npy", out_dir=out_dir
+    )
+
+    for fname, idx in labels.items():
+        out = out_dir / f"whole_{Path(fname).stem}__recognized_orig.trx"
+        bundle = load_tractogram(out, "same", bbox_valid_check=False)
+        npt.assert_array_equal(bundle.affine, sft.affine)
+        npt.assert_equal(len(bundle), len(idx))
+        if len(idx):
+            npt.assert_allclose(
+                bundle.streamlines.get_data(),
+                sft.streamlines[idx].get_data(),
+                atol=1e-5,
+            )
+
+
 @set_random_number_generator()
 def test_classify_tissue_flow_hmrf(tmp_path, rng=None):
     # Small structured volume (30x30x5 = 4500 voxels, ~70x smaller than
@@ -319,32 +352,20 @@ def test_brain_mask_flow(tmp_path_factory, rng=None):
     result_mask_data = load_nifti_data(Path(out_dir) / mask_name)
     npt.assert_equal(result_mask_data.shape, volume.shape[:3])
 
-    if has_torch:
-        out_dir = tmp_path_factory.mktemp("evacplus")
-        data = rng.uniform(low=0.0, high=1.0, size=(32, 32, 32))
-        temp_path = out_dir / "temp.nii.gz"
-        save_nifti(temp_path, data, np.eye(4))
+    out_dir = tmp_path_factory.mktemp("evacplus")
+    data = rng.uniform(low=0.0, high=1.0, size=(32, 32, 32))
+    temp_path = out_dir / "temp.nii.gz"
+    save_nifti(temp_path, data, np.eye(4))
 
-        # EVACPlus accuracy is tested in nn/tests/test_evac.py.
-        # Mock it here to avoid loading model weights in this workflow test.
-        class _FakeEVACPlus:
-            def __init__(self, **kwargs):
-                pass
+    # EVACPlus accuracy is tested in nn/tests/test_evac.py.
+    flow = BrainMaskFlow()
+    flow.run(temp_path, method="evac", device="cpu", out_dir=out_dir)
 
-            def predict(self, vol, affine, **kwargs):
-                return np.ones(vol.shape)
+    mask_name = flow.last_generated_outputs["out_mask"]
+    mask_data = load_nifti_data(out_dir / mask_name)
 
-        with pytest.MonkeyPatch.context() as mp:
-            mp.setattr("dipy.nn.evac.EVACPlus", _FakeEVACPlus)
-            flow = BrainMaskFlow()
-            flow.run(temp_path, method="evac", out_dir=out_dir)
-
-        mask_name = flow.last_generated_outputs["out_mask"]
-        mask_data = load_nifti_data(out_dir / mask_name)
-
-        npt.assert_equal(mask_data.shape, data.shape)
-        npt.assert_equal(mask_data.min() >= 0, True)
-        npt.assert_equal(mask_data.max() <= 1, True)
+    npt.assert_equal(mask_data.shape, data.shape)
+    npt.assert_equal(np.isin(mask_data, [0, 1]).all(), True)
 
     if has_torch:
         out_dir = tmp_path_factory.mktemp("synthseg")

@@ -1,5 +1,6 @@
 import numpy as np
 from numpy.testing import assert_array_almost_equal, assert_equal, assert_raises
+import pytest
 
 from dipy.align.streamlinear import (
     compose_matrix44,
@@ -165,3 +166,31 @@ def test_slr_empty_after_length_filtering():
         qbx_thr=[2],
         progressive=True,
     )
+
+
+def test_slr_empty_input():
+    f = Streamlines(
+        load_tractogram(
+            get_fnames(name="fornix"), "same", bbox_valid_check=False
+        ).streamlines
+    )
+    for static, moving, name in (
+        (Streamlines(), f, "static"),
+        (f, Streamlines(), "moving"),
+    ):
+        with pytest.raises(ValueError, match=f"No streamlines remain in '{name}'"):
+            slr_with_qbx(static, moving, greater_than=0, less_than=np.inf)
+
+
+def test_slr_length_bounds_are_strict():
+    # Straight streamlines of length exactly 50 and 60
+    line_50 = np.linspace([0, 0, 0], [50, 0, 0], 11)
+    line_60 = np.linspace([0, 0, 0], [60, 0, 0], 11)
+    f = Streamlines(
+        load_tractogram(
+            get_fnames(name="fornix"), "same", bbox_valid_check=False
+        ).streamlines
+    )
+    for lines, gt, lt in (([line_50], 50, 100), ([line_60], 0, 60)):
+        with pytest.raises(ValueError, match="No streamlines remain in 'static'"):
+            slr_with_qbx(Streamlines(lines), f, greater_than=gt, less_than=lt)

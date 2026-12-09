@@ -1,10 +1,12 @@
 from collections.abc import Sequence
+import functools
 import json
 import multiprocessing
 import shutil
 import tempfile
 
 import numpy as np
+from threadpoolctl import ThreadpoolController
 from tqdm.auto import tqdm
 
 from dipy.utils.deprecator import warning_for_keywords
@@ -16,6 +18,29 @@ joblib, has_joblib, _ = optional_package("joblib")
 dask, has_dask, _ = optional_package("dask")
 _RAY_TASK_OVERHEAD_MS = 3.0  # empirical fixed cost per Ray task (ms)
 _RAY_T_VOXEL_MS = 0.015  # conservative compute time per voxel (ms)
+
+
+@functools.cache
+def threadpool_controller():
+    """Return the process-wide threadpoolctl controller.
+
+    The native libraries are only scanned on the first call, not at import.
+    Use it to limit BLAS threads around OpenMP kernels that call BLAS from
+    each thread, which would otherwise oversubscribe the CPU (e.g. with the
+    OpenBLAS shipped in the scipy wheels).
+
+    Returns
+    -------
+    controller : threadpoolctl.ThreadpoolController
+        Controller over the BLAS and OpenMP libraries loaded in the process.
+
+    Examples
+    --------
+    >>> from dipy.utils.parallel import threadpool_controller
+    >>> with threadpool_controller().limit(limits=1, user_api="blas"):
+    ...     pass
+    """
+    return ThreadpoolController()
 
 
 def available_ram():

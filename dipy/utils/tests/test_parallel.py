@@ -149,3 +149,11 @@ def test_auto_ray_chunk_size_more_jobs_smaller_chunks():
     chunk_few = auto_ray_chunk_size(n_jobs=2, n_gradients=160, n_vox=n_vox)
     chunk_many = auto_ray_chunk_size(n_jobs=32, n_gradients=160, n_vox=n_vox)
     assert chunk_few >= chunk_many
+
+
+def test_threadpool_controller():
+    controller = para.threadpool_controller()
+    assert controller is para.threadpool_controller()
+    with controller.limit(limits=1, user_api="blas"):
+        for lib in controller.select(user_api="blas").lib_controllers:
+            assert lib.num_threads == 1

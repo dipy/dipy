@@ -4,9 +4,15 @@ from warnings import warn
 import numpy as np
 from scipy.linalg import eigh
 from scipy.linalg.lapack import dgesvd as real_svd, zgesvd as complex_svd
+from scipy.ndimage import maximum_filter
 
+from dipy.denoise._localpca import (
+    local_pca_denoise,
+    pca_classifier as _pca_classifier,
+)
 from dipy.denoise.pca_noise_estimate import pca_noise_estimate
 from dipy.utils.deprecator import warning_for_keywords
+from dipy.utils.parallel import threadpool_controller
 
 
 def dimensionality_problem_message(arr, num_samples, spr):
@@ -33,54 +39,6 @@ def dimensionality_problem_message(arr, num_samples, spr):
         f"{num_samples}. This might have a performance impact. Increase p"
         f"atch_radius to {spr} to avoid this."
     )
-
-
-def _pca_classifier(L, nvoxels):
-    """Classifies which PCA eigenvalues are related to noise and estimates the
-    noise variance
-
-    Parameters
-    ----------
-    L : array (n,)
-        Array containing the PCA eigenvalues in ascending order.
-    nvoxels : int
-        Number of voxels used to compute L
-
-    Returns
-    -------
-    var : float
-        Estimation of the noise variance
-    ncomps : int
-        Number of eigenvalues related to noise
-
-    Notes
-    -----
-    This is based on the algorithm described in :footcite:p:`Veraart2016c`.
-
-    References
-    ----------
-    .. footbibliography::
-    """
-
-    # if num_samples - 1 (to correct for mean subtraction) is less than number
-    # of features, discard the zero eigenvalues
-    if L.size > nvoxels - 1:
-        L = L[-(nvoxels - 1) :]
-
-    # Note that the condition expressed in the while-loop is expressed in terms
-    # of the variance of equation (12), not equation (11) as in
-    # :footcite:p:`Veraart2016c`. Also, this code implements ascending
-    # eigenvalues, unlike :footcite:p:`Veraart2016c`.
-    var = np.mean(L)
-    c = L.size - 1
-    r = L[c] - L[0] - 4 * np.sqrt((c + 1.0) / nvoxels) * var
-    while r > 0:
-        var = np.mean(L[:c])
-        c = c - 1
-        r = L[c] - L[0] - 4 * np.sqrt((c + 1.0) / nvoxels) * var
-    ncomps = c + 1
-
-    return var, ncomps
 
 
 def create_patch_radius_arr(arr, pr):
@@ -177,140 +135,72 @@ def compute_suggested_patch_radius(arr, patch_size):
     return int((root - 1) / 2)
 
 
-@warning_for_keywords()
-def genpca(
+def _local_pca_loop(
     arr,
     *,
-    sigma=None,
+    patch_radius_arr,
     mask=None,
-    patch_radius=2,
-    pca_method="eig",
+    patch_size=None,
+    sigma=None,
+    var=None,
     tau_factor=None,
+    is_svd=False,
+    calc_dtype=None,
     return_sigma=False,
-    out_dtype=None,
-    suppress_warning=False,
 ):
-    r"""General function to perform PCA-based denoising of diffusion datasets.
+    """Accumulate local PCA patch estimates one voxel at a time.
+
+    Used for complex-valued data and for the ``'svd'`` method.
 
     Parameters
     ----------
     arr : 4D array
-        Array of data to be denoised. The dimensions are (X, Y, Z, N), where N
-        are the diffusion gradient directions. The first 3 dimension must have
-        size >= 2 * patch_radius + 1 or size = 1. Both real and complex-valued
-        arrays are supported.
-    sigma : float or 3D array, optional
-        Standard deviation of the noise estimated from the data. If no sigma
-        is given, this will be estimated based on random matrix theory
-        :footcite:p:`Veraart2016b`, :footcite:p:`Veraart2016c`.
+        Data to be denoised.
+    patch_radius_arr : ndarray (3,)
+        Patch radius along each spatial axis.
     mask : 3D boolean array, optional
-        A mask with voxels that are true inside the brain and false outside of
-        it. The function denoises within the true part and returns zeros
-        outside of those voxels.
-    patch_radius : int or 1D array, optional
-        The radius of the local patch to be taken around each voxel (in
-        voxels). E.g. patch_radius=2 gives 5x5x5 patches.
-    pca_method : 'eig' or 'svd', optional
-        Use either eigenvalue decomposition (eig) or singular value
-        decomposition (svd) for principal component analysis. The default
-        method is 'eig' which is faster. However, occasionally 'svd' might be
-        more accurate.
+        Patch centers to process. If None, every patch center is processed.
+    patch_size : ndarray (3,), optional
+        Patch size along each spatial axis. If None, it is derived from
+        ``patch_radius_arr``.
+    sigma : float or 3D array, optional
+        Noise standard deviation. If None, it is estimated per patch.
+    var : 3D array, optional
+        Noise variance matching ``sigma``. Required when ``sigma`` is given.
     tau_factor : float, optional
-        Thresholding of PCA eigenvalues is done by nulling out eigenvalues that
-        are smaller than:
-
-        .. math::
-
-                \tau = (\tau_{factor} \sigma)^2
-
-        $\tau_{factor}$ can be set to a predefined values (e.g. $\tau_{factor} =
-        2.3$ :footcite:p:`Manjon2013`), or automatically calculated using random
-        matrix theory (in case that $\tau_{factor}$ is set to None).
+        Eigenvalue threshold factor. If None, it is
+        ``1 + sqrt(dim / num_samples)``.
+    is_svd : bool, optional
+        Use an SVD instead of an eigenvalue decomposition.
+    calc_dtype : dtype, optional
+        Computation dtype. If None, the dtype of ``arr`` is used.
     return_sigma : bool, optional
-        If true, the Standard deviation of the noise will be returned.
-    out_dtype : str or dtype, optional
-        The dtype for the output array. Default: output has the same dtype as
-        the input.
-    suppress_warning : bool, optional
-        If true, suppress warning caused by patch_size < arr.shape[-1].
+        Accumulate the estimated noise variance.
 
     Returns
     -------
-    denoised_arr : 4D array
-        This is the denoised array of the same size as that of the input data.
-        If the input data is real-valued, the output is clipped to non-negative
-        values. If complex-valued, the denoised complex signal is returned
-        without clipping.
-
-    References
-    ----------
-    .. footbibliography::
+    theta : 4D array
+        Sum of the patch weights covering each voxel.
+    thetax : 4D array
+        Weighted sum of the patch estimates covering each voxel.
+    var : 3D array or None
+        Weighted sum of the estimated noise variances, if requested.
+    thetavar : 3D array or None
+        Sum of the patch weights used for ``var``, if requested.
     """
+    if patch_size is None:
+        patch_size = compute_patch_size(patch_radius_arr)
     if mask is None:
-        # If mask is not specified, use the whole volume
-        mask = np.ones_like(arr, dtype=bool)[..., 0]
-
-    if out_dtype is None:
-        out_dtype = arr.dtype
-
-    # We retain float64 precision, iff the input is in this precision:
-    if arr.dtype == np.float64:
-        calc_dtype = np.float64
-    elif np.issubdtype(arr.dtype, np.complexfloating):
+        mask = np.ones(arr.shape[:3], dtype=bool)
+    if calc_dtype is None:
         calc_dtype = arr.dtype
-    # Otherwise, we'll calculate things in float32 (saving memory)
-    else:
-        calc_dtype = np.float32
-
-    if not arr.ndim == 4:
-        raise ValueError("PCA denoising can only be performed on 4D arrays.", arr.shape)
-
-    if pca_method.lower() == "svd":
-        is_svd = True
-    elif pca_method.lower() == "eig":
-        is_svd = False
-    else:
-        raise ValueError("pca_method should be either 'eig' or 'svd'")
-
-    patch_radius_arr = create_patch_radius_arr(arr, patch_radius)
-    patch_size = compute_patch_size(patch_radius_arr)
-
-    ash = arr.shape[0:3]
-    if np.any((ash != np.ones(3)) * (ash < patch_size)):
-        raise ValueError("Array 'arr' is incorrect shape")
-
     num_samples = compute_num_samples(patch_size)
-    if num_samples == 1:
-        raise ValueError(
-            "Cannot have only 1 sample,\
-                          please increase patch_radius."
-        )
-    # account for mean subtraction by testing #samples - 1
-    if (num_samples - 1) < arr.shape[-1] and not suppress_warning:
-        spr = compute_suggested_patch_radius(arr, patch_size)
-        warn(
-            dimensionality_problem_message(arr, num_samples, spr),
-            UserWarning,
-            stacklevel=2,
-        )
-
-    if isinstance(sigma, np.ndarray):
-        var = sigma**2
-        if not sigma.shape == arr.shape[:-1]:
-            e_s = "You provided a sigma array with a shape"
-            e_s += f"{sigma.shape} for data with"
-            e_s += f"shape {arr.shape}. Please provide a sigma array"
-            e_s += " that matches the spatial dimensions of the data."
-            raise ValueError(e_s)
-    elif isinstance(sigma, (int, float)):
-        var = sigma**2 * np.ones(arr.shape[:-1])
-
     dim = arr.shape[-1]
     if tau_factor is None:
         tau_factor = 1 + np.sqrt(dim / num_samples)
-
     theta = np.zeros(arr.shape, dtype=calc_dtype)
     thetax = np.zeros(arr.shape, dtype=calc_dtype)
+    thetavar = None
 
     if return_sigma is True and sigma is None:
         var = np.zeros(arr.shape[:-1], dtype=calc_dtype)
@@ -380,17 +270,199 @@ def genpca(
                     var[ix1:ix2, jx1:jx2, kx1:kx2] += this_var * this_theta
                     thetavar[ix1:ix2, jx1:jx2, kx1:kx2] += this_theta
 
-    denoised_arr = thetax / theta
+    return theta, thetax, var, thetavar
+
+
+@warning_for_keywords()
+def genpca(
+    arr,
+    *,
+    sigma=None,
+    mask=None,
+    patch_radius=2,
+    pca_method="eig",
+    tau_factor=None,
+    return_sigma=False,
+    out_dtype=None,
+    suppress_warning=False,
+    num_threads=None,
+):
+    r"""General function to perform PCA-based denoising of diffusion datasets.
+
+    Parameters
+    ----------
+    arr : 4D array
+        Array of data to be denoised. The dimensions are (X, Y, Z, N), where N
+        are the diffusion gradient directions. The first 3 dimension must have
+        size >= 2 * patch_radius + 1 or size = 1. Both real and complex-valued
+        arrays are supported.
+    sigma : float or 3D array, optional
+        Standard deviation of the noise estimated from the data. If no sigma
+        is given, this will be estimated based on random matrix theory
+        :footcite:p:`Veraart2016b`, :footcite:p:`Veraart2016c`.
+    mask : 3D boolean array, optional
+        A mask with voxels that are true inside the brain and false outside of
+        it. The function denoises within the true part and returns zeros
+        outside of those voxels.
+    patch_radius : int or 1D array, optional
+        The radius of the local patch to be taken around each voxel (in
+        voxels). E.g. patch_radius=2 gives 5x5x5 patches.
+    pca_method : 'eig' or 'svd', optional
+        Use either eigenvalue decomposition (eig) or singular value
+        decomposition (svd) for principal component analysis. The default
+        method is 'eig' which is faster. However, occasionally 'svd' might be
+        more accurate.
+    tau_factor : float, optional
+        Thresholding of PCA eigenvalues is done by nulling out eigenvalues that
+        are smaller than:
+
+        .. math::
+
+                \tau = (\tau_{factor} \sigma)^2
+
+        $\tau_{factor}$ can be set to a predefined values (e.g. $\tau_{factor} =
+        2.3$ :footcite:p:`Manjon2013`), or automatically calculated using random
+        matrix theory (in case that $\tau_{factor}$ is set to None).
+    return_sigma : bool, optional
+        If true, the Standard deviation of the noise will be returned.
+    out_dtype : str or dtype, optional
+        The dtype for the output array. Default: output has the same dtype as
+        the input.
+    suppress_warning : bool, optional
+        If true, suppress warning caused by patch_size < arr.shape[-1].
+    num_threads : int, optional
+        Number of OpenMP threads for the 'eig' method on real-valued data. If
+        None, uses all available CPU threads.
+
+    Returns
+    -------
+    denoised_arr : 4D array
+        This is the denoised array of the same size as that of the input data.
+        If the input data is real-valued, the output is clipped to non-negative
+        values. If complex-valued, the denoised complex signal is returned
+        without clipping.
+
+    References
+    ----------
+    .. footbibliography::
+    """
+    if out_dtype is None:
+        out_dtype = arr.dtype
+
+    # We retain float64 precision, iff the input is in this precision:
+    if arr.dtype == np.float64:
+        calc_dtype = np.float64
+    elif np.issubdtype(arr.dtype, np.complexfloating):
+        calc_dtype = arr.dtype
+    # Otherwise, we'll calculate things in float32 (saving memory)
+    else:
+        calc_dtype = np.float32
+
+    if not arr.ndim == 4:
+        raise ValueError("PCA denoising can only be performed on 4D arrays.", arr.shape)
+
+    if pca_method.lower() == "svd":
+        is_svd = True
+    elif pca_method.lower() == "eig":
+        is_svd = False
+    else:
+        raise ValueError("pca_method should be either 'eig' or 'svd'")
+
+    patch_radius_arr = create_patch_radius_arr(arr, patch_radius)
+    patch_size = compute_patch_size(patch_radius_arr)
+
+    if mask is None:
+        mask = np.ones(arr.shape[:3], dtype=bool)
+        centers = mask
+    else:
+        mask = np.asarray(mask, dtype=bool)
+        if mask.shape != arr.shape[:3]:
+            raise ValueError(
+                f"mask has shape {mask.shape}, expected the spatial shape "
+                f"{arr.shape[:3]} of the data."
+            )
+        # Patches centred outside the mask still cover voxels inside it.
+        centers = maximum_filter(mask, size=tuple(patch_size), mode="constant")
+
+    ash = arr.shape[0:3]
+    if np.any((ash != np.ones(3)) * (ash < patch_size)):
+        raise ValueError("Array 'arr' is incorrect shape")
+
+    num_samples = compute_num_samples(patch_size)
+    if num_samples == 1:
+        raise ValueError(
+            "Cannot have only 1 sample,\
+                          please increase patch_radius."
+        )
+    # account for mean subtraction by testing #samples - 1
+    if (num_samples - 1) < arr.shape[-1] and not suppress_warning:
+        spr = compute_suggested_patch_radius(arr, patch_size)
+        warn(
+            dimensionality_problem_message(arr, num_samples, spr),
+            UserWarning,
+            stacklevel=2,
+        )
+
+    if isinstance(sigma, np.ndarray):
+        var = sigma**2
+        if not sigma.shape == arr.shape[:-1]:
+            e_s = "You provided a sigma array with a shape"
+            e_s += f"{sigma.shape} for data with"
+            e_s += f"shape {arr.shape}. Please provide a sigma array"
+            e_s += " that matches the spatial dimensions of the data."
+            raise ValueError(e_s)
+    elif isinstance(sigma, (int, float)):
+        var = sigma**2 * np.ones(arr.shape[:-1])
+
+    dim = arr.shape[-1]
+    if tau_factor is None:
+        tau_factor = 1 + np.sqrt(dim / num_samples)
+
+    if not is_svd and not np.issubdtype(calc_dtype, np.complexfloating):
+        # Each OpenMP worker calls BLAS; a multithreaded BLAS (OpenBLAS) would
+        # spawn its own threads inside every worker and oversubscribe the CPU.
+        with threadpool_controller().limit(limits=1, user_api="blas"):
+            theta, thetax, var_acc = local_pca_denoise(
+                np.ascontiguousarray(arr, dtype=calc_dtype),
+                centers,
+                patch_radius_arr,
+                tau_factor,
+                sigma2=None if sigma is None else var,
+                return_var=return_sigma is True and sigma is None,
+                num_threads=num_threads,
+            )
+        if var_acc is not None:
+            var, thetavar = var_acc, theta
+        theta = theta[..., None]
+    else:
+        theta, thetax, var, thetavar = _local_pca_loop(
+            arr,
+            mask=centers,
+            patch_radius_arr=patch_radius_arr,
+            patch_size=patch_size,
+            sigma=sigma,
+            var=var if sigma is not None else None,
+            tau_factor=tau_factor,
+            is_svd=is_svd,
+            calc_dtype=calc_dtype,
+            return_sigma=return_sigma,
+        )
+
+    # Voxels far outside the mask are covered by no patch (0 / 0); they are
+    # zeroed below.
+    with np.errstate(invalid="ignore"):
+        denoised_arr = thetax / theta
 
     if not np.issubdtype(calc_dtype, np.complexfloating):
         denoised_arr.clip(min=0, out=denoised_arr)
 
-    denoised_arr[mask == 0] = 0
+    denoised_arr[~mask] = 0
 
     if return_sigma is True:
         if sigma is None:
-            var = var / thetavar
-            var[mask == 0] = 0
+            with np.errstate(invalid="ignore"):
+                var = var / thetavar
+            var[~mask] = 0
             return denoised_arr.astype(out_dtype), np.sqrt(var)
         else:
             return denoised_arr.astype(out_dtype), sigma
@@ -413,6 +485,7 @@ def localpca(
     correct_bias=True,
     out_dtype=None,
     suppress_warning=False,
+    num_threads=None,
 ):
     r"""Performs local PCA denoising.
 
@@ -471,6 +544,9 @@ def localpca(
         the input.
     suppress_warning : bool, optional
         If true, suppress warning caused by patch_size < arr.shape[-1].
+    num_threads : int, optional
+        Number of OpenMP threads for the 'eig' method on real-valued data. If
+        None, uses all available CPU threads.
 
     Returns
     -------
@@ -508,6 +584,7 @@ def localpca(
         return_sigma=return_sigma,
         out_dtype=out_dtype,
         suppress_warning=suppress_warning,
+        num_threads=num_threads,
     )
 
 
@@ -521,6 +598,7 @@ def mppca(
     return_sigma=False,
     out_dtype=None,
     suppress_warning=False,
+    num_threads=None,
 ):
     r"""Performs PCA-based denoising using the Marcenko-Pastur
     distribution.
@@ -553,6 +631,9 @@ def mppca(
         the input.
     suppress_warning : bool, optional
         If true, suppress warning caused by patch_size < arr.shape[-1].
+    num_threads : int, optional
+        Number of OpenMP threads for the 'eig' method on real-valued data. If
+        None, uses all available CPU threads.
 
     Returns
     -------
@@ -578,4 +659,5 @@ def mppca(
         return_sigma=return_sigma,
         out_dtype=out_dtype,
         suppress_warning=suppress_warning,
+        num_threads=num_threads,
     )
