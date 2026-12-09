@@ -438,6 +438,7 @@ def _worker_blas_single_thread():
 # ``eddy_correct_series`` fills this before it starts its worker processes, which then
 # share the arrays, and empties it at the end.
 _CACHE = {}
+_CACHE_LOCK = threading.Lock()
 
 
 def _cached_array(kind, key, build):
@@ -445,10 +446,14 @@ def _cached_array(kind, key, build):
 
     ``build()`` makes it when the stored one is for another key.
     """
-    hit = _CACHE.get(kind)
-    if hit is None or hit[0] != key:
-        hit = _CACHE[kind] = (key, build())
-    return hit[1]
+    with _CACHE_LOCK:
+        hit = _CACHE.get(kind)
+        if hit is not None and hit[0] == key:
+            return hit[1]
+    arr = build()
+    with _CACHE_LOCK:
+        _CACHE[kind] = (key, arr)
+    return arr
 
 
 def _poly_basis(sh, order):
@@ -1257,9 +1262,10 @@ def eddy_correct_series(
             bvecs_rot = _bvec_rotation(prealign, affine) @ bvecs
         for it in range(n_iter):
             t0 = time.time()
-            loo, hyper = _gp_leave_one_out(
-                _masked_signal(corrected, midx), bvals, bvecs_rot
-            )
+            with _S._blas_single_thread_ctx():
+                loo, hyper = _gp_leave_one_out(
+                    _masked_signal(corrected, midx), bvals, bvecs_rot
+                )
             for v in range(N):  # zero outside the mask from the start
                 pred[v].reshape(-1)[midx] = loo[v]
             del loo
@@ -1298,7 +1304,8 @@ def eddy_correct_series(
     finally:
         if ex is not None:
             ex.shutdown()
-        _CACHE.clear()
+        with _CACHE_LOCK:
+            _CACHE.clear()
         pred = sc0_d = state = None  # let go of the shared memory before freeing it
         if n_workers > 1:
             _POOL.clear()
