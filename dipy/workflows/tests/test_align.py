@@ -1129,15 +1129,14 @@ from dipy.io.image import load_nifti, load_nifti_data
 from dipy.workflows.align import SuCorFlow
 
 tmp = Path(sys.argv[1])
-(fplus, fminus), field, affine = _sucor_pair(tmp, nvol=6)
+# 3 volumes: a square .bvec file, which is ambiguous in layout
+(fplus, fminus), field, affine = _sucor_pair(tmp, nvol=3)
 for path, tr in ((fplus, 2.4), (fminus, 3.5)):
     img = nib.load(path)
     img.header.set_zooms((2.0, 2.0, 2.0, tr))
     nib.save(nib.Nifti1Image(img.get_fdata(), affine, img.header), path)
-bvals = np.array([0.0, 1000.0, 1000.0, 0.0, 1000.0, 1000.0])
-bvecs = np.array(
-    [[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 0], [0, 0, 1], [0.6, 0.8, 0]], float
-)
+bvals = np.array([0.0, 1000.0, 1000.0])
+bvecs = np.array([[0, 0, 0], [1, 0, 0], [0.6, 0.8, 0]])
 np.savetxt(tmp / "dwi.bval", bvals[None], fmt="%g")
 np.savetxt(tmp / "dwi.bvec", bvecs.T, fmt="%g")
 flow = SuCorFlow()
@@ -1159,14 +1158,14 @@ flow.run(
 out = flow.last_generated_outputs
 series, aff = load_nifti(out["out_eddy_plus"])
 ok = (
-    series.shape == (36, 40, 30, 6)
-    and load_nifti_data(out["out_eddy_minus"]).shape == (36, 40, 30, 6)
+    series.shape == (36, 40, 30, 3)
+    and load_nifti_data(out["out_eddy_minus"]).shape == (36, 40, 30, 3)
     and np.array_equal(aff, affine)
     # with eddy the plain outputs are the corrected mean b0 of each series
     and load_nifti_data(out["out_plus"]).shape == (36, 40, 30)
     and load_nifti_data(out["out_minus"]).shape == (36, 40, 30)
-    and np.loadtxt(out["out_bvecs_plus"]).shape == (3, 6)
-    and np.loadtxt(out["out_bvecs_minus"]).shape == (3, 6)
+    and np.allclose(np.loadtxt(out["out_bvecs_plus"]), bvecs.T, atol=0.05)
+    and np.allclose(np.loadtxt(out["out_bvecs_minus"]), bvecs.T, atol=0.05)
     and np.isfinite(series).all()
     # each series keeps the repetition time of its own acquisition
     and nib.load(out["out_eddy_plus"]).header.get_zooms()[3] == np.float32(2.4)
