@@ -3284,7 +3284,9 @@ def estimate_uncertainty(
         :func:`sucor` is run once on the reference pair.
     corr_plus, corr_minus : ndarray, optional
         Pre-computed corrected PE+ and PE- images (3-D or 4-D). If omitted,
-        ``field`` is applied to the 3-D reference pair.
+        ``field / field_scale`` is applied to the 3-D reference pair, which
+        does not undo the fold projection of a rescaled field: with
+        ``field_scale != 1``, pass them.
     info : dict, optional
         Diagnostics dictionary returned by ``sucor(..., return_info=True)``;
         used to align ``corr_minus`` onto the PE+ grid when Stage 0 moved the

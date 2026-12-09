@@ -66,9 +66,9 @@ The susceptibility field is estimated from the mean b0 of each series. Then
 every volume is predicted from all the others by a Gaussian process over the
 gradient directions and b-values, and registered to its prediction: a rigid
 motion, and a displacement field along PE for the eddy currents that is linear
-in space. The raw volume is corrected for the susceptibility field and the
-motion in one interpolation, and then for the eddy field by a second resampling
-along PE that conserves the signal. Prediction and correction are repeated
+in space. The raw volume is corrected for the eddy field, the motion and the
+susceptibility field in one interpolation, modulated by the Jacobians of the
+two PE displacements. Prediction and correction are repeated
 ``--eddy_iters`` times (default 2), since corrected volumes give better
 predictions.
 
