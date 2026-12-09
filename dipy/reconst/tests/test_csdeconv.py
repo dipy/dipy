@@ -193,6 +193,23 @@ def test_mask_for_response_ssst():
     assert_array_almost_equal(mask_gt, mask)
 
 
+def test_mask_for_response_ssst_roi_radii_forms():
+    gtab, data, _, _, _ = get_test_data()
+
+    ref = mask_for_response_ssst(gtab, data, roi_radii=1, fa_thr=0.7)
+    for roi_radii in ([1], np.array([1]), (1, 1, 1)):
+        mask = mask_for_response_ssst(gtab, data, roi_radii=roi_radii, fa_thr=0.7)
+        assert_array_equal(mask, ref)
+
+    radii = np.array([50, 50, 50])
+    mask_for_response_ssst(gtab, data, roi_radii=radii, fa_thr=0.7)
+    assert_array_equal(radii, [50, 50, 50])
+
+    npt.assert_raises(
+        ValueError, mask_for_response_ssst, gtab, data, roi_radii=[1, 1], fa_thr=0.7
+    )
+
+
 def test_mask_for_response_ssst_nvoxels():
     gtab, data, _, _, _ = get_test_data()
 

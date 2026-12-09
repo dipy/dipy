@@ -333,6 +333,38 @@ def test_mask_for_response_msmt(rng=None):
 
 
 @set_random_number_generator()
+def test_mask_for_response_msmt_roi_radii_forms(rng=None):
+    gtab, data, _, _ = get_test_data(rng)
+
+    def masks(roi_radii):
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore", message="Some b-values are higher than 1200"
+            )
+            return mask_for_response_msmt(
+                gtab,
+                data,
+                roi_radii=roi_radii,
+                wm_fa_thr=0.7,
+                gm_fa_thr=0.3,
+                csf_fa_thr=0.15,
+                gm_md_thr=0.001,
+                csf_md_thr=0.0032,
+            )
+
+    ref = masks(1)
+    for roi_radii in ([1], np.array([1]), (1, 1, 1)):
+        for mask, mask_ref in zip(masks(roi_radii), ref, strict=True):
+            npt.assert_array_equal(mask, mask_ref)
+
+    radii = np.array([50, 50, 50])
+    masks(radii)
+    npt.assert_array_equal(radii, [50, 50, 50])
+
+    npt.assert_raises(ValueError, masks, [1, 1])
+
+
+@set_random_number_generator()
 def test_mask_for_response_msmt_nvoxels(rng=None):
     gtab, data, _, _ = get_test_data(rng)
 

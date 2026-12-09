@@ -201,6 +201,32 @@ def cti_design_matrix(gtab1, gtab2):
     return B
 
 
+def _roi_radii_3d(roi_radii):
+    """Return the radii of a cuboid ROI as three values.
+
+    Parameters
+    ----------
+    roi_radii : int or array-like, (1,) or (3,)
+        One radius for all axes, or one radius per axis.
+
+    Returns
+    -------
+    roi_radii : ndarray, (3,)
+        A new array with one radius per axis.
+
+    Raises
+    ------
+    ValueError
+        If *roi_radii* does not hold one or three values.
+    """
+    radii = np.array(roi_radii, ndmin=1)
+    if radii.ndim != 1 or radii.size not in (1, 3):
+        raise ValueError(
+            f"roi_radii must be one radius or one per axis (3), got {roi_radii!r}"
+        )
+    return np.repeat(radii, 3) if radii.size == 1 else radii
+
+
 def _roi_in_volume(data_shape, roi_center, roi_radii):
     """Ensures that a cuboid ROI is in a data volume.
 
