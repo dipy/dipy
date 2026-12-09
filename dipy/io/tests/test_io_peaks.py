@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import nibabel as nib
 import numpy as np
 import numpy.testing as npt
 
@@ -13,6 +14,7 @@ from dipy.io.peaks import (
     niftis_to_pam,
     pam_to_niftis,
     save_pam,
+    save_sh_coeffs,
     tensor_to_pam,
 )
 import dipy.reconst.dti as dti
@@ -208,3 +210,36 @@ def test_tensor_to_pam(tmp_path):
     npt.assert_array_equal(pam.peak_dirs, pam2.peak_dirs)
     npt.assert_array_almost_equal(pam.peak_indices, pam2.peak_indices)
     del pam
+
+
+@set_random_number_generator()
+def test_save_sh_coeffs(tmp_path, rng=None):
+    sh_coeff = rng.random((2, 3, 4, 15))
+    affine = np.diag([2.0, 2.0, 2.0, 1.0])
+    fname = tmp_path / "sh_coeffs.nii.gz"
+    save_sh_coeffs(fname, sh_coeff, affine)
+
+    img = nib.load(fname)
+    npt.assert_equal(img.header["intent_name"], b"dipy_odf_sh")
+    npt.assert_equal(
+        img.header["descrip"], b"DIPY ODF spherical harmonics coefficients"
+    )
+    npt.assert_equal(img.get_data_dtype(), np.float32)
+    npt.assert_allclose(img.get_fdata(), sh_coeff, rtol=1e-6)
+    npt.assert_array_equal(img.affine, affine)
+
+
+@set_random_number_generator()
+def test_pam_to_niftis_sh_coeffs(tmp_path, monkeypatch, rng=None):
+    monkeypatch.chdir(tmp_path)
+    pam = generate_default_pam(rng)
+    pam.shm_coeff = rng.random((10, 10, 10, 45))
+
+    pam_to_niftis(pam, fname_shm=None)
+    npt.assert_(Path("peaks_dirs.nii.gz").is_file())
+    npt.assert_(not Path("shm.nii.gz").exists())
+
+    pam_to_niftis(pam)
+    img = nib.load("shm.nii.gz")
+    npt.assert_equal(img.header["intent_name"], b"dipy_odf_sh")
+    npt.assert_allclose(img.get_fdata(), pam.shm_coeff, rtol=1e-6)

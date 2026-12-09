@@ -1,6 +1,7 @@
 from pathlib import Path
 
 import h5py
+import nibabel as nib
 import numpy as np
 
 from dipy.core.sphere import Sphere
@@ -199,6 +200,28 @@ def save_pam(fname, pam, *, affine=None, verbose=False):
     return pam
 
 
+def save_sh_coeffs(fname, sh_coeff, affine):
+    """Save ODF spherical harmonics coefficients to a Nifti tagged as such.
+
+    The header ``intent_name`` is ``dipy_odf_sh`` and ``descrip`` states that
+    the volume holds ODF SH coefficients.
+
+    Parameters
+    ----------
+    fname : str or Path
+        Output filename.
+    sh_coeff : ndarray
+        SH coefficients, shape (X, Y, Z, N). Saved as float32.
+    affine : ndarray
+        The 4x4 matrix transforming the data from native to world coordinates.
+
+    """
+    hdr = nib.Nifti1Header()
+    hdr.set_intent("none", name="dipy_odf_sh")
+    hdr["descrip"] = "DIPY ODF spherical harmonics coefficients"
+    save_nifti(fname, sh_coeff, affine, hdr=hdr, dtype=np.float32)
+
+
 def pam_to_niftis(
     pam,
     *,
@@ -224,8 +247,8 @@ def pam_to_niftis(
         Peaks values filename.
     fname_peaks_indices : str, optional
         Peaks indices filename.
-    fname_shm : str, optional
-        Spherical Harmonics coefficients filename. It will be saved if available.
+    fname_shm : str or None, optional
+        Spherical Harmonics coefficients filename, saved if available. None skips it.
     fname_gfa : str, optional
         Generalized FA filename. It will be saved if available.
     fname_sphere : str, optional
@@ -255,8 +278,8 @@ def pam_to_niftis(
             continue
         save_nifti(fname, obj, pam.affine)
 
-    if hasattr(pam, "shm_coeff") and pam.shm_coeff is not None:
-        save_nifti(fname_shm, pam.shm_coeff.astype(np.float32), pam.affine)
+    if fname_shm is not None and getattr(pam, "shm_coeff", None) is not None:
+        save_sh_coeffs(fname_shm, pam.shm_coeff, pam.affine)
     if hasattr(pam, "sphere") and pam.sphere is not None:
         np.savetxt(fname_sphere, pam.sphere.vertices)
 

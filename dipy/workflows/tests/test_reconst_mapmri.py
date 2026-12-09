@@ -1,5 +1,6 @@
 import warnings
 
+import nibabel as nib
 import numpy as np
 import numpy.testing as npt
 import pytest
@@ -8,7 +9,9 @@ from dipy.core.gradients import generate_bvecs
 from dipy.data import get_fnames
 from dipy.io.gradients import read_bvals_bvecs
 from dipy.io.image import load_nifti_data
+from dipy.io.peaks import load_pam
 from dipy.reconst import mapmri
+from dipy.reconst.shm import sh_to_sf
 from dipy.testing import assert_warns
 from dipy.workflows.reconst import ReconstMAPMRIFlow
 
@@ -73,6 +76,13 @@ def reconst_mmri_core(tmp_path, flow, lap, pos):
         out_path = mmri_flow.last_generated_outputs[out_name]
         out_data = load_nifti_data(out_path)
         npt.assert_equal(out_data.shape, volume.shape[:-1])
+
+    sh_img = nib.load(mmri_flow.last_generated_outputs["out_shm"])
+    npt.assert_equal(sh_img.shape, volume.shape[:-1] + (45,))
+    npt.assert_equal(sh_img.header["intent_name"], b"dipy_odf_sh")
+    pam = load_pam(mmri_flow.last_generated_outputs["out_pam"])
+    odf = sh_to_sf(sh_img.get_fdata(), pam.sphere, sh_order_max=8)
+    npt.assert_allclose(odf, pam.odf, atol=1e-3 * np.abs(pam.odf).max())
 
     bvals, bvecs = read_bvals_bvecs(bval_path, bvec_path)
     bvals[0] = 5.0

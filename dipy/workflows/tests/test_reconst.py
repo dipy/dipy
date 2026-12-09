@@ -1,6 +1,7 @@
 import logging
 import warnings
 
+import nibabel as nib
 import numpy as np
 import numpy.testing as npt
 import pytest
@@ -14,11 +15,13 @@ from dipy.reconst.shm import descoteaux07_legacy_msg, sph_harm_ind_list
 from dipy.sims.voxel import multi_tensor
 from dipy.utils.optpkg import optional_package
 from dipy.workflows.reconst import (
+    ReconstCSDFlow,
     ReconstForceFlow,
     ReconstForecastFlow,
     ReconstGQIFlow,
     ReconstOdffpFlow,
     ReconstPowermapFlow,
+    ReconstQBallBaseFlow,
     ReconstRUMBAFlow,
     ReconstSFMFlow,
 )
@@ -87,6 +90,43 @@ def test_reconst_forecast(tmp_path):
             category=PendingDeprecationWarning,
         )
         reconst_flow_core(tmp_path, ReconstForecastFlow, use_multishell_data=True)
+
+
+@pytest.mark.parametrize(
+    "flow, kwargs",
+    [
+        (ReconstGQIFlow, {}),
+        (ReconstRUMBAFlow, {"n_iter": 2}),
+        (ReconstCSDFlow, {}),
+        (ReconstQBallBaseFlow, {}),
+    ],
+)
+def test_reconst_default_sh_coeffs(tmp_path, flow, kwargs):
+    """The SH coefficients are written by default, tagged as ODF SH."""
+    data_path, bval_path, bvec_path = get_fnames(name="small_64D")
+    volume, affine = load_nifti(data_path)
+    volume = volume[:5, :5, :5]
+    data_path = tmp_path / "tmp_data.nii.gz"
+    save_nifti(data_path, volume, affine)
+    mask_path = tmp_path / "tmp_mask.nii.gz"
+    save_nifti(mask_path, np.ones(volume.shape[:3], dtype=np.uint8), affine)
+
+    reconst_flow = flow()
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=descoteaux07_legacy_msg,
+            category=PendingDeprecationWarning,
+        )
+        reconst_flow.run(
+            data_path, bval_path, bvec_path, mask_path, out_dir=tmp_path, **kwargs
+        )
+
+    sh_img = nib.load(tmp_path / "sh_coeffs.nii.gz")
+    npt.assert_equal(sh_img.header["intent_name"], b"dipy_odf_sh")
+    pam = load_pam(tmp_path / "peaks.pam5")
+    npt.assert_allclose(sh_img.get_fdata(), pam.shm_coeff, atol=1e-6)
+    assert not (tmp_path / "peaks_dirs.nii.gz").exists()
 
 
 def reconst_flow_core(tmp_path, flow, *, use_multishell_data=None, **kwargs):
@@ -494,6 +534,40 @@ def test_reconst_force_basic(monkeypatch, tmp_path):
         npt.assert_equal(data_arr.shape, volume.shape[:3])
         assert np.isfinite(data_arr).all(), f"Non-finite values in {metric}"
 
+    assert not flow.last_generated_outputs["out_shm"].exists()
+
+
+def test_reconst_force_sh_coeffs(monkeypatch, tmp_path):
+    """ReconstForceFlow writes the SH coefficients when the library has ODFs."""
+    data_path, bval_path, bvec_path = get_fnames(name="small_64D")
+    volume, affine = load_nifti(data_path)
+    mask_path = tmp_path / "mask.nii.gz"
+    save_nifti(mask_path, np.ones(volume.shape[:3], dtype=np.uint8), affine)
+    bvals, _ = read_bvals_bvecs(bval_path, bvec_path)
+
+    sims = _make_fake_simulations(len(bvals))
+    rng = np.random.default_rng(7)
+    n_dirs = len(default_sphere.vertices)
+    sims["odfs"] = rng.random((len(sims["fa"]), n_dirs)).astype(np.float16)
+    _patch_generate(monkeypatch, sims)
+
+    flow = ReconstForceFlow()
+    flow.run(
+        str(data_path),
+        str(bval_path),
+        str(bvec_path),
+        str(mask_path),
+        n_neighbors=5,
+        engine="serial",
+        out_dir=str(tmp_path),
+    )
+
+    sh_img = nib.load(flow.last_generated_outputs["out_shm"])
+    npt.assert_equal(sh_img.shape, volume.shape[:3] + (45,))
+    npt.assert_equal(sh_img.header["intent_name"], b"dipy_odf_sh")
+    pam = load_pam(flow.last_generated_outputs["out_pam"])
+    npt.assert_allclose(sh_img.get_fdata(), pam.shm_coeff, atol=1e-6)
+
 
 def test_reconst_force_select_metrics(monkeypatch, tmp_path):
     """save_metrics limits which output files are written."""
@@ -799,6 +873,9 @@ def test_reconst_odffp(tmp_path):
     npt.assert_array_equal(reused.peak_dirs, pam.peak_dirs)
     npt.assert_array_equal(reused.peak_values, pam.peak_values)
     npt.assert_array_equal(reused.shm_coeff, pam.shm_coeff)
+    sh_img = nib.load(flow.last_generated_outputs["out_shm"])
+    npt.assert_equal(sh_img.header["intent_name"], b"dipy_odf_sh")
+    npt.assert_allclose(sh_img.get_fdata(), reused.shm_coeff, atol=1e-6)
 
 
 def test_reconst_odffp_invalid_interval(tmp_path):
