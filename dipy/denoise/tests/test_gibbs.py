@@ -219,6 +219,9 @@ def test_gibbs_errors():
     # Test for valid input dimensionality
     assert_raises(ValueError, gibbs_removal, np.ones(2))  # 1D
     assert_raises(ValueError, gibbs_removal, np.ones((2, 2, 2, 2, 2)))  # 5D
+    # Images smaller than n_points + 1 along an in-plane axis
+    assert_raises(ValueError, gibbs_removal, np.ones((3, 8)), n_points=3)
+    assert_raises(ValueError, gibbs_removal, np.ones((8, 8, 3)), slice_axis=0)
 
 
 def test_gibbs_subfunction():

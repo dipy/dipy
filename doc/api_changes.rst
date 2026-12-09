@@ -74,6 +74,10 @@ DIPY 1.13.0 changes
   point. Previous releases computed its differences in unsigned arithmetic, which
   wrapped around and returned corrupted values.
 
+- ``gibbs_removal`` raises ``ValueError`` when an image is smaller than
+  ``n_points + 1`` along an in-plane axis. Previous releases failed with an
+  ``IndexError`` or, for 2-pixel images, ran without error.
+
 **Workflows**
 
 - ``dipy_denoise_mppca``, ``dipy_denoise_lpca`` and ``dipy_denoise`` take

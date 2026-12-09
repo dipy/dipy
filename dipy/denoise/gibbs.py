@@ -324,6 +324,9 @@ def gibbs_removal(vol, *, slice_axis=2, n_points=3, inplace=True, num_processes=
         inishap = vol.shape
         vol = vol.reshape((inishap[0] * inishap[1], inishap[2], inishap[3]))
 
+    if min(vol.shape[-2:]) < n_points + 1:
+        raise ValueError("Image dimensions must be at least n_points + 1.")
+
     # Produce weighting functions for 2D Gibbs removal
     shap = vol.shape
     G0, G1 = _weights(shap[-2:])
