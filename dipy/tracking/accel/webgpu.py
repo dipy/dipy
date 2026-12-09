@@ -7,6 +7,7 @@ from time import time
 
 import numpy as np
 
+from dipy.accel.webgpu import request_device
 from dipy.tracking.accel.tracker import ceil_div, kernel_params
 from dipy.utils.logging import logger
 from dipy.utils.optpkg import optional_package
@@ -106,67 +107,27 @@ def _subgroup_size(device):
     return int(np.frombuffer(device.queue.read_buffer(out), dtype=np.uint32)[0])
 
 
-def _is_software_adapter(adapter):
-    """Whether ``adapter`` emulates a GPU on the CPU (lavapipe, SwiftShader, WARP).
-
-    Parameters
-    ----------
-    adapter : wgpu.GPUAdapter
-        WebGPU adapter.
-
-    Returns
-    -------
-    software : bool
-    """
-    adapter_type = str(adapter.info.get("adapter_type", "")).lower()
-    return adapter_type in ("cpu", "software")
-
-
 def _request_device():
-    adapter = wgpu.gpu.request_adapter_sync(power_preference="high-performance")
-    if adapter is None:
-        raise RuntimeError("No WebGPU adapter found")
-    if _is_software_adapter(adapter):
-        raise RuntimeError(
-            f"WebGPU adapter {adapter.info.get('device', 'unknown')!r} is a "
-            "software (CPU) implementation; the Cython tracker is faster."
-        )
-    if "subgroup" not in adapter.features:
-        raise RuntimeError(
-            "WebGPU adapter does not support subgroup operations, which the "
-            "GPU tracker kernel requires. Upgrade your GPU driver or use "
-            "another backend."
-        )
-    features = ["subgroup"]
-    if "subgroup-barrier" in adapter.features:
-        features.append("subgroup-barrier")
-    # the spec default limits (256 MB buffers) are too small for whole-brain PMFs
-    device = adapter.request_device_sync(
-        required_features=features,
-        required_limits={
-            "max-buffer-size": adapter.limits["max-buffer-size"],
-            "max-storage-buffer-binding-size": adapter.limits[
-                "max-storage-buffer-binding-size"
-            ],
-        },
+    device = request_device(
+        features=("subgroup",), optional_features=("subgroup-barrier",)
     )
     size = _subgroup_size(device)
     if size != THREADS_PER_STREAMLINE:
         raise RuntimeError(
-            f"WebGPU adapter {getattr(adapter.info, 'device', 'unknown')!r} runs "
+            f"WebGPU adapter {device.adapter_info.get('device', 'unknown')!r} runs "
             f"subgroups of {size} threads, but the GPU tracker kernel needs "
             f"{THREADS_PER_STREAMLINE}. Use another backend."
         )
-    return adapter, device
+    return device
 
 
 def _setup_device():
-    adapter, device = _request_device()
-    info = adapter.info
+    device = _request_device()
+    info = device.adapter_info
     logger.info(
         "WebGPU GPU tracker on %s (%s)",
-        getattr(info, "device", "unknown"),
-        getattr(info, "backend_type", "unknown"),
+        info.get("device", "unknown"),
+        info.get("backend_type", "unknown"),
     )
     return device
 
