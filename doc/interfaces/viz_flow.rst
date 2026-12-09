@@ -51,6 +51,10 @@ which opens automatically. ::
 
 ``dipy_skyline run`` does the same.
 
+You can also drag files from the file manager and drop them on the Skyline
+window. Files Skyline cannot open, including those with an upper-case extension
+such as ``FA.NII.GZ``, are skipped and a dialog lists them.
+
 
 -----------------------------------------
 Open Skyline from the desktop and reports
