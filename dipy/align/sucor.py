@@ -137,19 +137,43 @@ _BLOCK_LINES = 1024  # PE lines per block of the line kernels
 # ============================================================================
 
 
+_BLAS_LOCK = threading.Lock()
+_BLAS_DEPTH = 0
+_BLAS_LIMITS = None
+
+
+@contextlib.contextmanager
+def _blas_single_thread_ctx():
+    """Reference-counted single-thread BLAS guard safe across threads."""
+    global _BLAS_DEPTH, _BLAS_LIMITS
+    if not have_threadpoolctl:
+        yield
+        return
+    with _BLAS_LOCK:
+        if _BLAS_DEPTH == 0:
+            _BLAS_LIMITS = threadpoolctl.threadpool_limits(limits=1, user_api="blas")
+        _BLAS_DEPTH += 1
+    try:
+        yield
+    finally:
+        with _BLAS_LOCK:
+            _BLAS_DEPTH -= 1
+            if _BLAS_DEPTH == 0 and _BLAS_LIMITS is not None:
+                _BLAS_LIMITS.restore_original_limits()
+                _BLAS_LIMITS = None
+
+
 def _blas_single_thread(fn):
     """Run ``fn`` with the loaded BLAS libraries on one thread.
 
     For code that runs in SuCor's own threads and makes many small BLAS
     calls: each call wakes a multithreaded BLAS pool whose threads then spin
-    on the cores SuCor's threads need. The BLAS thread count does not change
-    the results. A no-op without threadpoolctl."""
+    on the cores SuCor's threads need. Safe across concurrent threads via
+    reference counting. A no-op without threadpoolctl."""
 
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
-        if not have_threadpoolctl:
-            return fn(*args, **kwargs)
-        with threadpoolctl.threadpool_limits(limits=1, user_api="blas"):
+        with _blas_single_thread_ctx():
             return fn(*args, **kwargs)
 
     return wrapper
