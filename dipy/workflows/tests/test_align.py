@@ -1330,6 +1330,22 @@ def test_sucor_sidecars_of_names_that_are_not_bids(tmp_path):
     (tmp_path / "AP_dwi.json").write_text('{"PhaseEncodingDirection": "i"}')
     npt.assert_equal(_bold_polarity(bold_file=bold, pair=pair, pe_axis=1), "plus")
 
+    # SuCorFlow refuses a BOLD file whose sidecar declares another PE axis
+    mismatch_dir = tmp_path / "mismatch"
+    mismatch_dir.mkdir()
+    (fplus, fminus), _, _ = _sucor_pair(mismatch_dir, nvol=1)
+    bold_other = mismatch_dir / "bold_other.nii.gz"
+    save_nifti(bold_other, load_nifti_data(fplus), nib.load(fplus).affine)
+    (mismatch_dir / "bold_other.json").write_text('{"PhaseEncodingDirection": "j"}')
+    npt.assert_raises(
+        ValueError,
+        SuCorFlow().run,
+        str(fplus),
+        str(fminus),
+        bold_file=str(bold_other),
+        pe_axis=0,
+    )
+
 
 def test_sucor_flow_fmri_rescales_by_readout(tmp_path):
     (fplus, fminus), _, affine = _sucor_pair(

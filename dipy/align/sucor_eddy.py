@@ -49,7 +49,7 @@ from dipy.align.sucor_kernels import (
     pullback_field,
     rigid_eddy_normal_equations,
 )
-from dipy.core.gradients import extract_b0
+from dipy.core.gradients import extract_b0, mask_non_weighted_bvals
 from dipy.utils.logging import logger
 from dipy.utils.multiproc import determine_num_processes
 from dipy.utils.parallel import blas_single_thread, threadpool_controller
@@ -1395,7 +1395,7 @@ def eddy_correct_series(
     mpctx = _worker_process_context(start_method=start_method)
     use_fork = n_workers > 1 and mpctx.get_start_method() == "fork"
     # b0s (DIPY's b <= 50) get no eddy field, and a lone b0 is not moved
-    is_b0 = np.asarray(bvals) <= 50
+    is_b0 = mask_non_weighted_bvals(np.asarray(bvals), 50)
     ctx = {
         "is_b0": is_b0,
         "n_b0": int(is_b0.sum()),

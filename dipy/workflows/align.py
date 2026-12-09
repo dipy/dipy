@@ -1240,7 +1240,21 @@ class BundleWarpFlow(Workflow):
 
 
 def _sidecar_metadata(*, nifti_path):
-    """Metadata of the JSON sidecars of ``nifti_path`` in its folder."""
+    """Read JSON sidecar metadata for a NIfTI image in its parent folder.
+
+    Uses ``Path.absolute()`` rather than ``Path.resolve()`` so symlinked
+    (DataLad/git-annex) images still locate sidecars next to the link.
+
+    Parameters
+    ----------
+    nifti_path : str or Path
+        Path to the NIfTI image.
+
+    Returns
+    -------
+    dict
+        Merged JSON sidecar metadata, empty if no applicable sidecar exists.
+    """
     # absolute, not resolve: annexed images are symlinks away from their JSON
     path = Path(nifti_path).absolute()
     return read_sidecar(root=path.parent, path=path)[1]
@@ -1371,9 +1385,26 @@ def _phase_encoding_axis(*, pe_axis, pe_direction, nifti_paths):
 
 
 def _bold_polarity(*, bold_file, pair, pe_axis):
-    """'minus' if the sidecars put ``bold_file`` at the polarity of the second
-    image of ``pair``, or opposite the first; else 'plus'. Only directions
-    along ``pe_axis`` count."""
+    """Infer BOLD phase-encoding polarity relative to the fieldmap pair.
+
+    Returns ``'minus'`` if the sidecars place ``bold_file`` at the polarity
+    of the second image of ``pair`` or opposite the first; otherwise returns
+    ``'plus'``. Only sidecar directions along ``pe_axis`` are considered.
+
+    Parameters
+    ----------
+    bold_file : str or Path
+        Path to the BOLD NIfTI file.
+    pair : tuple of (str or Path, str or Path)
+        Paths to the PE+ and PE- fieldmap images.
+    pe_axis : int
+        Phase-encoding voxel axis index (0, 1, or 2).
+
+    Returns
+    -------
+    str
+        ``'plus'`` or ``'minus'``.
+    """
     bold_dir, plus_dir, minus_dir = (
         d
         if (d := _sidecar_metadata(nifti_path=p).get("PhaseEncodingDirection"))
@@ -2064,8 +2095,14 @@ class SuCorFlow(Workflow):
             Other arguments of :func:`dipy.align.sucor.sucor`; its
             ``num_threads`` also sets the worker processes of the eddy
             correction.
-        observability, uncertainty_samples, pileup_threshold, uncertainty_seed
-            As in :meth:`run`.
+        observability : bool
+            Whether to save observability maps.
+        uncertainty_samples : int
+            Number of noise-perturbed solves (0 or >= 2).
+        pileup_threshold : float
+            Compression threshold for the binary pile-up mask.
+        uncertainty_seed : int
+            Random seed for noise perturbations.
         unc_out : tuple of str
             Output names of the observability and uncertainty maps.
         hdrs : tuple of Nifti1Header

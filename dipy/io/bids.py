@@ -429,11 +429,23 @@ _NO_LABEL = object()
 
 
 def _inheritance_entities(*, filename):
-    """Entities of a file name before its suffix, for inheritance.
+    """Extract BIDS entities before the suffix for sidecar inheritance matching.
 
-    As bids-validator does, a chunk that is not ``key-label`` (``rest2`` in
-    ``rest2_bold.json``) is kept as an entity without a label, so that such a
-    sidecar applies only to files that share the chunk."""
+    As bids-validator does, a chunk that is not ``key-label`` (such as
+    ``rest2`` in ``rest2_bold.json``) is kept as an entity without a label so
+    that the sidecar applies only to files sharing that chunk.
+
+    Parameters
+    ----------
+    filename : str or Path
+        File name or path whose entities are parsed.
+
+    Returns
+    -------
+    dict
+        Mapping from entity key (or non-BIDS chunk) to label (or
+        ``_NO_LABEL``).
+    """
     stem = split_extension(filename=filename)[0]
     entities = {}
     for chunk in stem.split("_")[:-1]:
