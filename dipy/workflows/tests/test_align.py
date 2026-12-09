@@ -1296,6 +1296,11 @@ def test_sucor_flow_reads_the_phase_encoding_axis(tmp_path):
         pe_direction=None,
         nifti_paths=pair,
     )
+    # the same polarity twice is not a pair, even with the axis given
+    sidecars[1].write_text('{"PhaseEncodingDirection": "k"}')
+    npt.assert_raises(
+        ValueError, _phase_encoding_axis, pe_axis=2, pe_direction=None, nifti_paths=pair
+    )
 
 
 def test_sucor_sidecars_of_names_that_are_not_bids(tmp_path):
@@ -1374,6 +1379,9 @@ def test_sucor_flow_minus_bold_is_in_the_pose_of_the_minus_input(tmp_path):
     # head motion between the arms, across PE
     moved = ndimage.shift(load_nifti_data(fminus), (0, -1.5, 2.0, 0), order=1)
     save_nifti(fminus, moved.astype(np.float32), affine)
+    # the BOLD polarity comes from the sidecars
+    (tmp_path / "plus.json").write_text('{"PhaseEncodingDirection": "i"}')
+    (tmp_path / "minus.json").write_text('{"PhaseEncodingDirection": "i-"}')
     outs = {}
     for name, bold in (("pair", {}), ("bold", {"bold_file": str(fminus)})):
         flow = SuCorFlow()
@@ -1382,7 +1390,6 @@ def test_sucor_flow_minus_bold_is_in_the_pose_of_the_minus_input(tmp_path):
             str(fplus),
             str(fminus),
             pe_axis=0,
-            bold_pe_direction="minus",
             bold_jacobian=True,
             observability=True,
             out_dir=tmp_path / name,

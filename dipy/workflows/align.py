@@ -1309,8 +1309,8 @@ def _phase_encoding_axis(*, pe_axis, pe_direction, nifti_paths):
     """Phase-encoding axis of the images ``nifti_paths``, and where it is from.
 
     In order: ``pe_direction``, ``pe_axis``, the JSON sidecars of the images,
-    their NIfTI headers. The polarity does not matter, because SuCor takes one
-    acquisition of each.
+    their NIfTI headers. Sidecars that give both images the same
+    ``PhaseEncodingDirection`` are refused.
 
     Parameters
     ----------
@@ -1331,16 +1331,25 @@ def _phase_encoding_axis(*, pe_axis, pe_direction, nifti_paths):
     Raises
     ------
     ValueError
-        If the axis is not given and cannot be read, or if the images
-        disagree about it.
+        If the axis is not given and cannot be read, if the images
+        disagree about it, or if their sidecars give the same polarity.
     """
+    names = " and ".join(str(p) for p in nifti_paths)
+    plus_dir, minus_dir = (
+        _sidecar_metadata(nifti_path=p).get("PhaseEncodingDirection")
+        for p in nifti_paths
+    )
+    if plus_dir and plus_dir == minus_dir:
+        raise ValueError(
+            f"The sidecars of {names} give the same phase-encoding direction "
+            f"{plus_dir!r}; SuCor needs opposite polarities."
+        )
     if pe_direction:
         return phase_encoding_axis(direction=pe_direction), "pe_direction"
     if pe_axis is not None:
         if pe_axis not in (0, 1, 2):
             raise ValueError(f"pe_axis must be 0, 1 or 2, not {pe_axis!r}")
         return int(pe_axis), "pe_axis"
-    names = " and ".join(str(p) for p in nifti_paths)
     for source, read in (
         ("JSON sidecar", _sidecar_pe_axis),
         ("NIfTI header", _header_pe_axis),
@@ -1483,7 +1492,7 @@ class SuCorFlow(Workflow):
         input_files_minus,
         *,
         bold_file=None,
-        bold_pe_direction="plus",
+        bold_pe_direction=None,
         bold_jacobian=False,
         pe_axis=None,
         pe_direction=None,
@@ -1550,7 +1559,9 @@ class SuCorFlow(Workflow):
         bold_pe_direction : str, optional
             Phase-encoding polarity of the fMRI BOLD series, 'plus' (as
             ``input_files_plus``) or 'minus'. The series is taken to lie in
-            the head pose of the input of that polarity.
+            the head pose of the input of that polarity. By default, 'minus'
+            if its sidecar ``PhaseEncodingDirection`` is that of
+            ``input_files_minus``, else 'plus'.
         bold_jacobian : bool, optional
             If True, keep the Jacobian factor when the BOLD series is
             resampled, which conserves the signal sum along PE (appropriate
@@ -1683,7 +1694,7 @@ class SuCorFlow(Workflow):
         dipy.align.sucor.sucor : Core susceptibility distortion correction.
         dipy.align.sucor_eddy.eddy_correct_pair : Paired eddy and motion correction.
         """
-        if bold_pe_direction not in ("plus", "minus"):
+        if bold_pe_direction not in (None, "plus", "minus"):
             raise ValueError(
                 f"bold_pe_direction must be 'plus' or 'minus', not "
                 f"{bold_pe_direction!r}"
@@ -1742,6 +1753,11 @@ class SuCorFlow(Workflow):
             if bold_file:
                 img_bold = nib.load(bold_file)  # header only until the field is fit
                 _check_same_grid(img_plus, img_bold)
+                if _sidecar_pe_axis(nifti_path=bold_file) not in (None, pe_axis):
+                    raise ValueError(
+                        f"The sidecar of {bold_file} gives a phase-encoding axis "
+                        f"other than {pe_axis}, the axis of the pair."
+                    )
             t_plus = _readout_time(nifti_path=fplus)
             t_minus = _readout_time(nifti_path=fminus)
             if t_plus and t_minus and abs(t_plus - t_minus) / t_plus > 0.01:
@@ -1830,7 +1846,14 @@ class SuCorFlow(Workflow):
                 verbose=True,
             )
             saved_field = field
-            minus_bold = bold_file and bold_pe_direction == "minus"
+            bold_pe = bold_pe_direction
+            if bold_file and bold_pe is None:
+                bold_dir, minus_dir = (
+                    _sidecar_metadata(nifti_path=p).get("PhaseEncodingDirection")
+                    for p in (bold_file, fminus)
+                )
+                bold_pe = "minus" if bold_dir and bold_dir == minus_dir else "plus"
+            minus_bold = bold_file and bold_pe == "minus"
             if bold_file:
                 # a BOLD series lies in the pose of the arm of its polarity
                 if minus_bold:
@@ -1842,7 +1865,7 @@ class SuCorFlow(Workflow):
                     np.asarray(img_bold.dataobj, dtype=np.float32),
                     saved_field,
                     pe_axis=pe_axis,
-                    pe_direction=bold_pe_direction,
+                    pe_direction=bold_pe,
                     interpolation=interpolation,
                     num_threads=num_threads,
                     jacobian_modulation=bold_jacobian,
