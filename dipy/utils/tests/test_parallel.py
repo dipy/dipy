@@ -167,6 +167,13 @@ def test_blas_single_thread():
         lib.num_threads for lib in controller.select(user_api="blas").lib_controllers
     ]
 
+    # Enter and exit on the main thread first, then across worker threads:
+    # OpenBLAS controlling-thread ownership must be released cleanly so every
+    # worker thread can both apply and restore the limit.
+    with para.blas_single_thread():
+        for lib in controller.select(user_api="blas").lib_controllers:
+            assert lib.num_threads == 1
+
     def worker(_):
         with para.blas_single_thread(), para.blas_single_thread():
             for lib in controller.select(user_api="blas").lib_controllers:

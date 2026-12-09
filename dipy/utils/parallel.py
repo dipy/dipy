@@ -8,7 +8,7 @@ import tempfile
 import threading
 
 import numpy as np
-from threadpoolctl import ThreadpoolController
+from threadpoolctl import OpenBLASController, ThreadpoolController
 from tqdm.auto import tqdm
 
 from dipy.utils.deprecator import warning_for_keywords
@@ -54,6 +54,18 @@ def threadpool_controller():
     return ThreadpoolController()
 
 
+def _clear_openblas_controlling_thread():
+    """Release OpenBLAS controlling-thread ownership in threadpoolctl >= 3.6.
+
+    On non-OpenMP OpenBLAS builds, threadpoolctl ignores ``set_num_threads``
+    calls from any thread other than the thread that last changed the limit
+    until ownership is cleared. Called only while holding ``_BLAS_LOCK``.
+    """
+    clear = getattr(OpenBLASController, "clear_controlling_thread", None)
+    if clear is not None:
+        clear(force=True)
+
+
 @contextlib.contextmanager
 def blas_single_thread():
     """Run a block with loaded BLAS libraries limited to one thread.
@@ -90,7 +102,9 @@ def blas_single_thread():
         with _BLAS_LOCK:
             _BLAS_DEPTH -= 1
             if _BLAS_DEPTH == 0 and _BLAS_LIMITS is not None:
+                _clear_openblas_controlling_thread()
                 _BLAS_LIMITS.restore_original_limits()
+                _clear_openblas_controlling_thread()
                 _BLAS_LIMITS = None
 
 
