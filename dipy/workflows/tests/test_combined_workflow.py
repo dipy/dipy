@@ -1117,6 +1117,17 @@ def test_phase_encoding_is_looked_up_as_the_sucor_flow_does(tmp_path):
     (tmp_path / "AP_dwi.json").unlink()
     (tmp_path / "PA_dwi.json").write_text('{"PhaseEncodingDirection": "j-"}')
     npt.assert_equal(filled(dwi_opp_phase=opposite).rstrip("-"), "j")
+    # an annexed (DataLad) image: its sidecar is next to the link
+    annexed = tmp_path / "annex" / "AP_dwi.nii.gz"
+    annexed.parent.mkdir()
+    link = tmp_path / "AP_dwi.nii.gz"
+    link.rename(annexed)
+    try:
+        link.symlink_to(annexed)
+    except OSError:
+        pytest.skip("symbolic links are not permitted")
+    (tmp_path / "AP_dwi.json").write_text('{"PhaseEncodingAxis": "k"}')
+    npt.assert_equal(filled(t1w=t1), "k")
 
 
 @pytest.mark.parametrize("pipeline_name", ["preprocessing", "full"])

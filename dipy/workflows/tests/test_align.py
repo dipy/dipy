@@ -1310,6 +1310,12 @@ def test_sucor_sidecars_of_names_that_are_not_bids(tmp_path):
     npt.assert_equal(_sidecar_pe_axis(nifti_path=tmp_path / "PA_dwi.nii.gz"), 0)
     npt.assert_equal(_readout_time(nifti_path=tmp_path / "AP_dwi.nii.gz"), 0.05)
     npt.assert_equal(_readout_time(nifti_path=tmp_path / "PA_dwi.nii.gz"), 0.07)
+    # nor the sidecar of another series of the same suffix
+    npt.assert_equal(_readout_time(nifti_path=tmp_path / "XX_dwi.nii.gz"), None)
+    npt.assert_equal(_readout_time(nifti_path=tmp_path / "dwi.nii.gz"), None)
+    # nor a BIDS sidecar of the suffix alone
+    (tmp_path / "dwi.json").write_text('{"TotalReadoutTime": 0.09}')
+    npt.assert_equal(_readout_time(nifti_path=tmp_path / "XX_dwi.nii.gz"), None)
 
 
 def test_sucor_flow_fmri_rescales_by_readout(tmp_path):

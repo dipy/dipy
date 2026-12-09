@@ -2655,14 +2655,13 @@ def _fill_phase_encoding(*, io_config):
     io_config : dict
         Values of the ``[io]`` section, modified in place.
     """
-    from dipy.io.bids import read_sidecar
-    from dipy.workflows.align import _phase_encoding_axis
+    from dipy.workflows.align import _phase_encoding_axis, _sidecar_metadata
 
     opposite = io_config.get("dwi_opp_phase")
     if not (opposite or io_config.get("t1w")) or io_config.get("pe_dir"):
         return
-    dwi = Path(str(io_config.get("dwi", ""))).resolve()
-    _, metadata = read_sidecar(root=dwi.parent, path=dwi)
+    dwi = Path(str(io_config.get("dwi", "")))
+    metadata = _sidecar_metadata(nifti_path=dwi)
     pe_dir = metadata.get("PhaseEncodingDirection") or metadata.get("PhaseEncodingAxis")
     source = "the JSON sidecar of the DWI"
     if not pe_dir and opposite:

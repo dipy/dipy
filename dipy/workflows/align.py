@@ -1239,6 +1239,13 @@ class BundleWarpFlow(Workflow):
         np.save(Path(out_dir) / out_matched_pairs, mp)
 
 
+def _sidecar_metadata(*, nifti_path):
+    """Metadata of the JSON sidecars of ``nifti_path`` in its folder."""
+    # absolute, not resolve: annexed images are symlinks away from their JSON
+    path = Path(nifti_path).absolute()
+    return read_sidecar(root=path.parent, path=path)[1]
+
+
 def _readout_time(*, nifti_path):
     """Read TotalReadoutTime (s) from the BIDS JSON sidecar of a NIfTI file.
 
@@ -1253,8 +1260,7 @@ def _readout_time(*, nifti_path):
         Total readout time in seconds, or None if no sidecar or numeric value
         is present.
     """
-    path = Path(nifti_path).resolve()
-    _, metadata = read_sidecar(root=path.parent, path=path)
+    metadata = _sidecar_metadata(nifti_path=nifti_path)
     try:
         return float(metadata["TotalReadoutTime"])
     except (KeyError, TypeError, ValueError):
@@ -1274,8 +1280,7 @@ def _sidecar_pe_axis(*, nifti_path):
     int or None
         Voxel axis index (0, 1, or 2), or None if no sidecar gives one.
     """
-    path = Path(nifti_path).resolve()
-    _, metadata = read_sidecar(root=path.parent, path=path)
+    metadata = _sidecar_metadata(nifti_path=nifti_path)
     # dcm2niix writes PhaseEncodingAxis when it cannot tell the polarity
     for key in ("PhaseEncodingDirection", "PhaseEncodingAxis"):
         if metadata.get(key):

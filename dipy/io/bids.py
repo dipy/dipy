@@ -425,6 +425,26 @@ def list_sessions(*, root, subject):
     )
 
 
+_NO_LABEL = object()
+
+
+def _inheritance_entities(*, filename):
+    """Entities of a file name before its suffix, for inheritance.
+
+    As bids-validator does, a chunk that is not ``key-label`` (``rest2`` in
+    ``rest2_bold.json``) is kept as an entity without a label, so that such a
+    sidecar applies only to files that share the chunk."""
+    stem = split_extension(filename=filename)[0]
+    entities = {}
+    for chunk in stem.split("_")[:-1]:
+        match = _ENTITY_RE.match(chunk)
+        if match:
+            entities[match.group(1)] = match.group(2)
+        else:
+            entities[chunk] = _NO_LABEL
+    return entities
+
+
 def inherited_files(*, root, path, suffix, extension):
     """Apply the BIDS inheritance principle to find applicable files.
 
@@ -450,12 +470,7 @@ def inherited_files(*, root, path, suffix, extension):
     """
     root = Path(root).absolute()
     path = Path(path).absolute()
-    target = parse_entities(filename=path)
-    target_entities = {
-        key: value
-        for key, value in target.items()
-        if key not in ("suffix", "extension")
-    }
+    target_entities = _inheritance_entities(filename=path)
 
     matches = []
     directory = path.parent
@@ -470,11 +485,7 @@ def inherited_files(*, root, path, suffix, extension):
                 continue
             if found.get("extension") != extension:
                 continue
-            entities = {
-                key: value
-                for key, value in found.items()
-                if key not in ("suffix", "extension")
-            }
+            entities = _inheritance_entities(filename=candidate)
             if all(
                 target_entities.get(key) == value for key, value in entities.items()
             ):
@@ -515,10 +526,8 @@ def read_sidecar(*, root, path):
 
     The BIDS inheritance chain is merged from the most distant file to the
     nearest one, so that nearer keys win. Within one directory level, the
-    file matching the most entities is merged last and wins. If a same-stem
-    ``.json`` file exists next to ``path``, it is merged last so that
-    non-BIDS filenames (such as ``AP_dwi.nii.gz`` beside ``PA_dwi.nii.gz``)
-    still pick up their own sidecar.
+    file matching the most entities is merged last and wins. A name that is
+    not BIDS, such as ``PA_dwi.nii.gz``, reads only its own sidecar.
 
     Parameters
     ----------
@@ -539,23 +548,21 @@ def read_sidecar(*, root, path):
     inherited_files : Return files matching BIDS inheritance for a target path.
     phase_encoding_info : Collect acquisition metadata for distortion correction.
     """
-    suffix = parse_entities(filename=path).get("suffix", "")
-    chain = inherited_files(root=root, path=path, suffix=suffix, extension=".json")
+    if _NO_LABEL in _inheritance_entities(filename=path).values():
+        # unlike bids-validator, so that dwi.json cannot give PA_dwi the
+        # polarity of dwi; absolute, not resolve: annexed images are symlinks
+        path = Path(path).absolute()
+        own = path.with_name(f"{split_extension(filename=path.name)[0]}.json")
+        chain = [str(own)] if own.is_file() else []
+    else:
+        suffix = parse_entities(filename=path).get("suffix", "")
+        chain = inherited_files(root=root, path=path, suffix=suffix, extension=".json")
 
     metadata = {}
     for candidate in reversed(chain):
         data = _read_json(path=candidate)
         if isinstance(data, dict):
             metadata.update(data)
-
-    target = Path(path).resolve()
-    stem, _ = split_extension(filename=target.name)
-    own = target.with_name(f"{stem}.json")
-    if own != target and own.is_file():
-        own_metadata = _read_json(path=own)
-        if isinstance(own_metadata, dict):
-            metadata.update(own_metadata)
-        return str(own), metadata
 
     return (chain[0] if chain else None), metadata
 
