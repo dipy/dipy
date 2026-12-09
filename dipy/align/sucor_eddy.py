@@ -1438,7 +1438,7 @@ def eddy_correct_series(
     try:
         if n_workers > 1:
             corrected = blocks.new("corrected", series.shape, np.float32)
-            pred = blocks.new("pred", (N, X, Y, Z), np.float64)
+            pred = blocks.new("pred", (N, X, Y, Z), np.float32)
             if do_rigid:
                 sc0_d = blocks.new("sc0_d", (N,) + d_shape, np.float64)
             if not use_fork:
@@ -1447,7 +1447,7 @@ def eddy_correct_series(
                 spec = blocks.spec()
         else:
             corrected = np.empty(series.shape, dtype=np.float32)
-            pred = np.zeros((N, X, Y, Z), dtype=np.float64)
+            pred = np.zeros((N, X, Y, Z), dtype=np.float32)
             if do_rigid:
                 sc0_d = np.empty((N,) + d_shape, dtype=np.float64)
         # the serial path keeps its arrays local, so concurrent calls stay apart
