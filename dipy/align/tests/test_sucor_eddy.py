@@ -87,6 +87,8 @@ def test_kernels_check_their_arguments():
     out = np.empty_like(vol)
     assert_raises(ValueError, joint_resample, vol, vol, vol, None, 3, out)
     assert_raises(ValueError, joint_resample, vol, vol[:3], vol, None, 0, out)
+    assert_raises(ValueError, joint_resample, vol, vol, vol, None, 0, out, vol[:3])
+    assert_raises(ValueError, joint_resample, vol, vol, vol, None, 0, out, vol, vol[:3])
     cdf, u = np.zeros((3, 6)), np.zeros((3, 5))
     rows = np.array([0, 3], dtype=np.intp)
     assert_raises(ValueError, pullback_field, cdf, u, rows, np.empty((2, 5)))
@@ -160,6 +162,38 @@ def test_joint_resample_matches_separate_interpolations():
         expected *= np.abs(1 + grad.reshape(-1))
         out = sucor_eddy._joint_resample(vol, field, grad, None, pe)
         assert_allclose(out.reshape(-1), expected, rtol=1e-12, atol=1e-12)
+
+
+def test_joint_resample_composed_eddy_motion_susceptibility():
+    rng = np.random.default_rng(11)
+    shape = (14, 16, 12)
+    vol = _blob(shape, seed=9)
+    A = np.eye(4)
+    A[:3, :3] += rng.normal(0, 0.02, (3, 3))
+    A[:3, 3] = [0.5, -1.2, 0.8]
+    for pe in range(3):
+        field = gaussian_filter(rng.normal(0, 6, shape), 2.0)
+        grad = np.ascontiguousarray(np.gradient(field, axis=pe))
+        eddy = gaussian_filter(rng.normal(0, 2, shape), 2.5)
+        eddy_grad = np.ascontiguousarray(np.gradient(eddy, axis=pe, edge_order=2))
+
+        for motion in (A, None):
+            x = np.indices(shape, dtype=np.float64).reshape(3, -1)
+            x[pe] += eddy.reshape(-1)
+            if motion is not None:
+                x = motion[:3, :3] @ x + motion[:3, 3:4]
+            f_at = map_coordinates(field, x, order=1, mode="nearest")
+            g_at = map_coordinates(grad, x, order=1, mode="nearest")
+            x[pe] += f_at
+            expected = (
+                map_coordinates(vol, x, order=1, mode="nearest")
+                * np.abs(1.0 + g_at)
+                * np.abs(1.0 + eddy_grad.reshape(-1))
+            )
+            out = sucor_eddy._joint_resample(
+                vol, field, grad, motion, pe, eddy=eddy, eddy_grad=eddy_grad
+            )
+            assert_allclose(out.reshape(-1), expected, rtol=1e-10, atol=1e-10)
 
 
 def test_pullback():
