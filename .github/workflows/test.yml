@@ -60,10 +60,11 @@ jobs:
     secrets:
       codecov-token: ${{ secrets.CODECOV_TOKEN }}
 
-  pre-py314:
+  pre-py315:
     uses: ./.github/workflows/test_template.yml
     with:
       runs-on: '["ubuntu-latest", ]'
-      python-version: '["3.14",]'
+      python-version: '["3.15",]'
+      depends: cython!=0.29.29 numpy matplotlib h5py nibabel tqdm
       use-pre: true
       extra-depends: scikit_learn scipy statsmodels pandas tables
