@@ -13,6 +13,7 @@ python_sources = [
     'multi_io.py',
     'nn.py',
     'qc.py',
+    'references.py',
     'reconst.py',
     'report.py',
     'segment.py',

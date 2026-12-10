@@ -75,6 +75,30 @@ cli_flows = {
     "dipy_track_pft": ("dipy.workflows.tracking", "PFTrackingPAMFlow"),
 }
 
+cli_extra_args = {
+    "dipy_fit_dsid": {
+        "remove_convolution": {
+            "dest": "remove_convolution",
+            "action": "store_true",
+            "default": True,
+        }
+    },
+    "dipy_fit_msmtcsd": {
+        "use_msmt": {"dest": "use_msmt", "action": "store_true", "default": True}
+    },
+    **{
+        f"dipy_fit_{method}": {
+            "method": {
+                "action": "store",
+                "dest": "method",
+                "metavar": "string",
+                "default": method,
+            }
+        }
+        for method in ("csa", "opdt", "qball")
+    },
+}
+
 
 def run():
     """Run scripts located in pyproject.toml."""
@@ -92,48 +116,5 @@ def run():
             "removed on later release. Please use the `dipy_convert_sh` CLI instead.",
         )
 
-    extra_args = {}
-    if script_name == "dipy_fit_dsid":
-        extra_args = {
-            "remove_convolution": {
-                "dest": "remove_convolution",
-                "action": "store_true",
-                "default": True,
-            }
-        }
-    elif script_name == "dipy_fit_msmtcsd":
-        extra_args = {
-            "use_msmt": {
-                "dest": "use_msmt",
-                "action": "store_true",
-                "default": True,
-            }
-        }
-    elif script_name == "dipy_fit_csa":
-        extra_args = {
-            "method": {
-                "action": "store",
-                "dest": "method",
-                "metavar": "string",
-                "default": "csa",
-            }
-        }
-    elif script_name == "dipy_fit_opdt":
-        extra_args = {
-            "method": {
-                "action": "store",
-                "dest": "method",
-                "metavar": "string",
-                "default": "opdt",
-            }
-        }
-    elif script_name == "dipy_fit_qball":
-        extra_args = {
-            "method": {
-                "action": "store",
-                "dest": "method",
-                "metavar": "string",
-                "default": "qball",
-            }
-        }
+    extra_args = cli_extra_args.get(script_name)
     run_flow(getattr(mod, flow_name)(), extra_args=extra_args)

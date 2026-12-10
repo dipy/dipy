@@ -9,6 +9,7 @@ import textwrap
 from dipy.utils.deprecator import check_deprecated_param
 from dipy.utils.logging import logger
 from dipy.workflows.docstring_parser import NumpyDocString
+from dipy.workflows.references import format_references, workflow_citation_keys
 
 _LATEX_SYMBOLS = {
     r"\pm": "±",
@@ -220,7 +221,7 @@ class IntrospectiveArgumentParser(argparse.ArgumentParser):
         self.doc = None
         self._deprecated_options = {}
 
-    def add_workflow(self, workflow):
+    def add_workflow(self, workflow, *, pinned=None):
         """Take a workflow object and use introspection to extract the
         parameters, types and docstrings of its run method. Then add these
         parameters to the current arparser's own params to parse. If the
@@ -231,6 +232,9 @@ class IntrospectiveArgumentParser(argparse.ArgumentParser):
         ----------
         workflow : dipy.workflows.workflow.Workflow
             Workflow from which to infer parameters.
+        pinned : dict, optional
+            Argument values fixed by the command line; references of the
+            branches they rule out are left out of the epilog.
 
         Returns
         -------
@@ -245,11 +249,18 @@ class IntrospectiveArgumentParser(argparse.ArgumentParser):
         extended = "\n".join(npds["Extended Summary"])
         self.description = f"{summary}\n\n{extended}"
 
-        if npds["References"]:
-            ref_text = [text or "\n" for text in npds["References"]]
+        hand_written = "\n".join(
+            line for line in npds["References"] if ".. footbibliography::" not in line
+        ).strip()
+        references = [hand_written] if hand_written else []
+        references += format_references(
+            workflow_citation_keys(type(workflow), pinned=pinned)
+        )
+        if references:
+            ref_text = "\n\n".join(references)
             ref_idx = self.epilog.find("References: \n") + len("References: \n")
             self.epilog = (
-                f"{self.epilog[:ref_idx]}{''.join(ref_text)}\n\n{self.epilog[ref_idx:]}"
+                f"{self.epilog[:ref_idx]}{ref_text}\n\n{self.epilog[ref_idx:]}"
             )
 
         self._output_params = [
