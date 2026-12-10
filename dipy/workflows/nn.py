@@ -6,12 +6,14 @@ import numpy as np
 from dipy.align.disco import synb0_syn
 from dipy.core.gradients import gradient_table
 from dipy.denoise.bias_correction import bias_field_correction
+from dipy.io.bids import phase_encoding_axis
 from dipy.io.gradients import read_bvals_bvecs
 from dipy.io.image import load_nifti, load_nifti_data, save_nifti
 from dipy.nn.deepn4 import DeepN4
 from dipy.nn.evac import EVACPlus
 from dipy.utils.deprecator import deprecated_params
 from dipy.utils.logging import logger
+from dipy.workflows.utils import handle_b0_idx
 from dipy.workflows.workflow import Workflow
 
 
@@ -324,6 +326,8 @@ class Synb0SynFlow(Workflow):
         out_dir="",
         out_corrected="corrected.nii.gz",
         out_field="field.nii.gz",
+        pe_direction=None,
+        bvalues_files=None,
     ):
         """Synb0-SyN distortion correction for diffusion MRI data.
 
@@ -373,11 +377,22 @@ class Synb0SynFlow(Workflow):
             Name for the saved distortion-corrected DWI image.
         out_field : string, optional
             Name for the saved estimated deformation field.
+        pe_direction : string, optional
+            Phase-encoding direction as BIDS writes it in
+            ``PhaseEncodingDirection``: 'i', 'j' or 'k', with or without a
+            trailing '-'. If given, it sets the phase-encoding axis in place
+            of ``pe_axis``.
+        bvalues_files : string or Path, optional
+            b-values file of the DWI. If given and volume ``b0_index`` is not
+            a b0, the first b0 is used.
 
         References
         ----------
         .. footbibliography::
         """
+        if pe_direction:
+            pe_axis = phase_encoding_axis(direction=pe_direction)
+        b0_index = handle_b0_idx(b0_index, bvalues_files)
         io_it = self.get_io_iterator()
 
         for dwi_path, t1_path, ocorrected, ofield in io_it:

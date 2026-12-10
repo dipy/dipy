@@ -2,7 +2,7 @@ import numpy as np
 import numpy.testing as npt
 
 import dipy.utils.parallel as para
-from dipy.utils.parallel import _available_ram, auto_ray_chunk_size
+from dipy.utils.parallel import auto_ray_chunk_size, available_ram
 
 
 def power_it(num, n=2):
@@ -65,7 +65,7 @@ def test_paramap_sequence_kwargs():
 
 
 def test_available_ram():
-    ram = _available_ram()
+    ram = available_ram()
     assert isinstance(ram, int)
     assert ram > 0
     # Sanity: at least 64 MB, at most 64 TiB
@@ -157,3 +157,65 @@ def test_threadpool_controller():
     with controller.limit(limits=1, user_api="blas"):
         for lib in controller.select(user_api="blas").lib_controllers:
             assert lib.num_threads == 1
+
+
+def test_blas_single_thread(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    controller = para.threadpool_controller()
+    before = [
+        lib.num_threads for lib in controller.select(user_api="blas").lib_controllers
+    ]
+
+    with para.blas_single_thread():
+        for lib in controller.select(user_api="blas").lib_controllers:
+            assert lib.num_threads == 1
+
+    def worker(_):
+        with para.blas_single_thread(), para.blas_single_thread():
+            for lib in controller.select(user_api="blas").lib_controllers:
+                assert lib.num_threads == 1
+        return True
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert all(pool.map(worker, range(8)))
+
+    after = [
+        lib.num_threads for lib in controller.select(user_api="blas").lib_controllers
+    ]
+    assert after == before
+
+    # Verify per-thread OpenMP BLAS libraries restore independently per thread
+    class _FakeOmpBlas:
+        threading_layer = "openmp"
+
+        def __init__(self):
+            self._local = para.threading.local()
+
+        @property
+        def num_threads(self):
+            return getattr(self._local, "n", 4)
+
+        def set_num_threads(self, n):
+            self._local.n = n
+
+    fake_lib = _FakeOmpBlas()
+
+    class _FakeController:
+        lib_controllers = [fake_lib]
+
+        def select(self, user_api=None):
+            return self
+
+    monkeypatch.setattr(para, "threadpool_controller", lambda: _FakeController())
+
+    def omp_worker(_):
+        assert fake_lib.num_threads == 4
+        with para.blas_single_thread():
+            assert fake_lib.num_threads == 1
+        assert fake_lib.num_threads == 4
+        return True
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert all(pool.map(omp_worker, range(8)))
+    assert fake_lib.num_threads == 4

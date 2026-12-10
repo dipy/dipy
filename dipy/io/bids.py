@@ -425,6 +425,38 @@ def list_sessions(*, root, subject):
     )
 
 
+_NO_LABEL = object()
+
+
+def _inheritance_entities(*, filename):
+    """Extract BIDS entities before the suffix for sidecar inheritance matching.
+
+    As bids-validator does, a chunk that is not ``key-label`` (such as
+    ``rest2`` in ``rest2_bold.json``) is kept as an entity without a label so
+    that the sidecar applies only to files sharing that chunk.
+
+    Parameters
+    ----------
+    filename : str or Path
+        File name or path whose entities are parsed.
+
+    Returns
+    -------
+    dict
+        Mapping from entity key (or non-BIDS chunk) to label (or
+        ``_NO_LABEL``).
+    """
+    stem = split_extension(filename=filename)[0]
+    entities = {}
+    for chunk in stem.split("_")[:-1]:
+        match = _ENTITY_RE.match(chunk)
+        if match:
+            entities[match.group(1)] = match.group(2)
+        else:
+            entities[chunk] = _NO_LABEL
+    return entities
+
+
 def inherited_files(*, root, path, suffix, extension):
     """Apply the BIDS inheritance principle to find applicable files.
 
@@ -450,12 +482,7 @@ def inherited_files(*, root, path, suffix, extension):
     """
     root = Path(root).absolute()
     path = Path(path).absolute()
-    target = parse_entities(filename=path)
-    target_entities = {
-        key: value
-        for key, value in target.items()
-        if key not in ("suffix", "extension")
-    }
+    target_entities = _inheritance_entities(filename=path)
 
     matches = []
     directory = path.parent
@@ -470,11 +497,7 @@ def inherited_files(*, root, path, suffix, extension):
                 continue
             if found.get("extension") != extension:
                 continue
-            entities = {
-                key: value
-                for key, value in found.items()
-                if key not in ("suffix", "extension")
-            }
+            entities = _inheritance_entities(filename=candidate)
             if all(
                 target_entities.get(key) == value for key, value in entities.items()
             ):
@@ -513,9 +536,10 @@ def _read_json(*, path):
 def read_sidecar(*, root, path):
     """Read the JSON metadata that applies to a file.
 
-    The inheritance chain is merged from the most distant file to the
+    The BIDS inheritance chain is merged from the most distant file to the
     nearest one, so that nearer keys win. Within one directory level, the
-    file matching the most entities is merged last and wins.
+    file matching the most entities is merged last and wins. A name that is
+    not BIDS, such as ``PA_dwi.nii.gz``, reads only its own sidecar.
 
     Parameters
     ----------
@@ -530,13 +554,27 @@ def read_sidecar(*, root, path):
         Absolute path of the nearest JSON file, None when there is none.
     metadata : dict
         Merged metadata, empty when there is no JSON file.
+
+    See Also
+    --------
+    inherited_files : Return files matching BIDS inheritance for a target path.
+    phase_encoding_info : Collect acquisition metadata for distortion correction.
     """
-    suffix = parse_entities(filename=path).get("suffix", "")
-    chain = inherited_files(root=root, path=path, suffix=suffix, extension=".json")
+    if _NO_LABEL in _inheritance_entities(filename=path).values():
+        # unlike bids-validator, so that dwi.json cannot give PA_dwi the
+        # polarity of dwi; absolute, not resolve: annexed images are symlinks
+        path = Path(path).absolute()
+        own = path.with_name(f"{split_extension(filename=path.name)[0]}.json")
+        chain = [str(own)] if own.is_file() else []
+    else:
+        suffix = parse_entities(filename=path).get("suffix", "")
+        chain = inherited_files(root=root, path=path, suffix=suffix, extension=".json")
 
     metadata = {}
     for candidate in reversed(chain):
-        metadata.update(_read_json(path=candidate))
+        data = _read_json(path=candidate)
+        if isinstance(data, dict):
+            metadata.update(data)
 
     return (chain[0] if chain else None), metadata
 
@@ -758,6 +796,14 @@ def find_opposite_pe_fmap(*, root, dwi_path, dwi_metadata, entities):
     for candidate in candidates:
         _, metadata = read_sidecar(root=root, path=candidate)
         intended = _intended_for_paths(metadata=metadata)
+        # IntendedFor also names same-polarity fieldmaps: skip a known mismatch,
+        # judged by the sidecars, else by dir- labels both in OPPOSITE_PE
+        fmap_pe = metadata.get("PhaseEncodingDirection")
+        known = (dwi_pe, fmap_pe)
+        if not set(known) <= OPPOSITE_PE.keys():
+            known = (dwi_dir, parse_entities(filename=candidate).get("dir"))
+        if set(known) <= OPPOSITE_PE.keys() and known[1] != OPPOSITE_PE[known[0]]:
+            continue
         if any(
             entry in (dwi_relative, dwi_subject_relative)
             or entry.endswith(dwi_relative)
@@ -811,8 +857,46 @@ def find_opposite_pe_fmap(*, root, dwi_path, dwi_metadata, entities):
     return None, {}
 
 
+def phase_encoding_axis(*, direction):
+    """Return the voxel axis index of a BIDS ``PhaseEncodingDirection``.
+
+    Parses a BIDS phase-encoding direction string and maps ``'i'``, ``'j'``,
+    or ``'k'`` (with an optional trailing ``'-'``) to its 0-based voxel axis.
+
+    Parameters
+    ----------
+    direction : str
+        'i', 'j' or 'k', or one of them followed by a single '-'.
+
+    Returns
+    -------
+    int
+        0, 1 or 2. The polarity, which the trailing '-' gives, is dropped.
+
+    Raises
+    ------
+    ValueError
+        If ``direction`` is not a BIDS phase-encoding direction.
+
+    See Also
+    --------
+    phase_encoding_info : Collect acquisition metadata for distortion correction.
+    """
+    match = re.fullmatch(r"([ijk])-?", str(direction).strip())
+    if match is None:
+        raise ValueError(
+            "The phase-encoding direction must be 'i', 'j' or 'k', optionally "
+            f"followed by one '-', not {direction!r}"
+        )
+    return "ijk".index(match.group(1))
+
+
 def phase_encoding_info(*, run):
     """Collect the acquisition metadata a distortion correction would need.
+
+    Extracts keys listed in ``METADATA_KEYS`` from ``run.metadata`` and logs
+    warnings if an opposite-PE fieldmap is present without required sidecar
+    fields.
 
     Parameters
     ----------
@@ -823,6 +907,11 @@ def phase_encoding_info(*, run):
     -------
     dict
         The subset of ``METADATA_KEYS`` present in the run metadata.
+
+    See Also
+    --------
+    phase_encoding_axis : Map a BIDS ``PhaseEncodingDirection`` to an axis index.
+    read_sidecar : Read merged BIDS JSON metadata for a file.
     """
     info = {key: run.metadata[key] for key in METADATA_KEYS if key in run.metadata}
 

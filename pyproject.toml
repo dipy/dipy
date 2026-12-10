@@ -62,6 +62,7 @@ dipy_classify_tissue = "dipy.workflows.cli:run"
 dipy_cluster_streamlines = "dipy.workflows.cli:run"
 dipy_correct_biasfield = "dipy.workflows.cli:run"
 dipy_correct_motion = "dipy.workflows.cli:run"
+dipy_correct_sucor = "dipy.workflows.cli:run"
 dipy_correct_synb0_syn = "dipy.workflows.cli:run"
 dipy_denoise = "dipy.workflows.cli:run"
 dipy_denoise_nlmeans = "dipy.workflows.cli:run"
@@ -167,7 +168,7 @@ benchmark = [
 
 [project.optional-dependencies]
 viz = ["fury>=2.1.0", "imgui_bundle>=1.93.0", "wgpu>=0.33.0", "matplotlib"]
-ml = ["scikit_learn", "pandas", "statsmodels>=0.14.0", "tables", "torch", "wgpu>=0.31.0"]
+ml = ["scikit_learn", "pandas", "statsmodels>=0.14.0", "tables", "torch", "wgpu>=0.33.0"]
 cu13 = [
     "nvidia-cuda-runtime",
     "cuda-python<14",
@@ -181,7 +182,7 @@ cu12 = [
     "cuda-cccl[cu12]",
 ]
 metal = ["pyobjc-framework-Metal; sys_platform == 'darwin'"]
-webgpu = ["wgpu>=0.31.0"]
+webgpu = ["wgpu>=0.33.0"]
 optional = [
     "dipy[viz, ml]",
     "cvxpy",

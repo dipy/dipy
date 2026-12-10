@@ -1,12 +1,14 @@
 from collections.abc import Sequence
+import contextlib
 import functools
 import json
 import multiprocessing
 import shutil
 import tempfile
+import threading
 
 import numpy as np
-from threadpoolctl import ThreadpoolController
+from threadpoolctl import OpenBLASController, ThreadpoolController
 from tqdm.auto import tqdm
 
 from dipy.utils.deprecator import warning_for_keywords
@@ -18,6 +20,11 @@ joblib, has_joblib, _ = optional_package("joblib")
 dask, has_dask, _ = optional_package("dask")
 _RAY_TASK_OVERHEAD_MS = 3.0  # empirical fixed cost per Ray task (ms)
 _RAY_T_VOXEL_MS = 0.015  # conservative compute time per voxel (ms)
+
+
+_BLAS_LOCK = threading.Lock()
+_BLAS_DEPTH = 0
+_BLAS_SHARED_ORIG = None
 
 
 @functools.cache
@@ -34,6 +41,10 @@ def threadpool_controller():
     controller : threadpoolctl.ThreadpoolController
         Controller over the BLAS and OpenMP libraries loaded in the process.
 
+    See Also
+    --------
+    blas_single_thread : Thread-safe context manager limiting BLAS to one thread.
+
     Examples
     --------
     >>> from dipy.utils.parallel import threadpool_controller
@@ -43,7 +54,82 @@ def threadpool_controller():
     return ThreadpoolController()
 
 
-def _available_ram():
+def _clear_openblas_controlling_thread():
+    """Release OpenBLAS controlling-thread ownership in threadpoolctl >= 3.6.
+
+    On non-OpenMP OpenBLAS builds, threadpoolctl ignores ``set_num_threads``
+    calls from any thread other than the thread that last changed the limit
+    until ownership is cleared. Called only while holding ``_BLAS_LOCK``.
+    """
+    clear = getattr(OpenBLASController, "clear_controlling_thread", None)
+    if clear is not None:
+        clear(force=True)
+
+
+@contextlib.contextmanager
+def blas_single_thread():
+    """Run a block with loaded BLAS libraries limited to one thread.
+
+    Useful around threaded or OpenMP loops that make many small BLAS calls,
+    which would otherwise wake multithreaded BLAS worker pools and
+    oversubscribe CPU cores. Handles both per-thread OpenMP BLAS libraries
+    (such as conda-forge OpenBLAS, where each thread saves and restores its
+    own limit) and process-wide BLAS libraries (pthreads/Windows OpenBLAS
+    and Accelerate, coordinated via a lock and reference count).
+
+    Yields
+    ------
+    None
+        Control returns to the caller while BLAS is held to one thread.
+
+    See Also
+    --------
+    threadpool_controller : Process-wide threadpoolctl controller.
+
+    Examples
+    --------
+    >>> from dipy.utils.parallel import blas_single_thread
+    >>> with blas_single_thread():
+    ...     pass
+    """
+    global _BLAS_DEPTH, _BLAS_SHARED_ORIG
+    blas_libs = threadpool_controller().select(user_api="blas").lib_controllers
+    per_thread = [
+        lib for lib in blas_libs if getattr(lib, "threading_layer", None) == "openmp"
+    ]
+    shared = [
+        lib for lib in blas_libs if getattr(lib, "threading_layer", None) != "openmp"
+    ]
+
+    saved_local = [(lib, lib.num_threads) for lib in per_thread]
+    for lib, _ in saved_local:
+        lib.set_num_threads(1)
+
+    if shared:
+        with _BLAS_LOCK:
+            if _BLAS_DEPTH == 0:
+                _clear_openblas_controlling_thread()
+                _BLAS_SHARED_ORIG = [(lib, lib.num_threads) for lib in shared]
+                for lib, _ in _BLAS_SHARED_ORIG:
+                    lib.set_num_threads(1)
+            _BLAS_DEPTH += 1
+    try:
+        yield
+    finally:
+        if shared:
+            with _BLAS_LOCK:
+                _BLAS_DEPTH -= 1
+                if _BLAS_DEPTH == 0 and _BLAS_SHARED_ORIG is not None:
+                    _clear_openblas_controlling_thread()
+                    for lib, orig in _BLAS_SHARED_ORIG:
+                        lib.set_num_threads(orig)
+                    _clear_openblas_controlling_thread()
+                    _BLAS_SHARED_ORIG = None
+        for lib, orig in saved_local:
+            lib.set_num_threads(orig)
+
+
+def available_ram():
     """Estimate available RAM in bytes using stdlib only.
 
     * **Linux** — reads ``MemAvailable`` from ``/proc/meminfo`` (accurate).
@@ -51,6 +137,15 @@ def _available_ram():
     * **macOS / other POSIX** — returns half of total physical RAM via
       ``os.sysconf`` (conservative approximation).
     * **Fallback** — 4 GiB when none of the above succeed.
+
+    Returns
+    -------
+    int
+        Estimated available RAM in bytes.
+
+    See Also
+    --------
+    auto_ray_chunk_size : Compute a memory-aware chunk size for Ray jobs.
     """
     import platform
 
@@ -87,7 +182,8 @@ def _available_ram():
             pages = os.sysconf("SC_PHYS_PAGES")
             page_size = os.sysconf("SC_PAGE_SIZE")
             return (pages * page_size) // 2
-    except Exception:
+    except (OSError, ValueError, AttributeError):
+        # no /proc/meminfo, no such sysconf name, or no such library call
         pass
     return 4 * 1024**3
 
@@ -127,7 +223,7 @@ def auto_ray_chunk_size(
           N_par = n_vox // (n_jobs * 8)   (only applied when n_vox is given)
 
     Final result: ``clamp(min(N_mem, N_par), lo=N_min)``.  Available RAM
-    is detected via :func:`_available_ram` (stdlib only, no extra
+    is detected via :func:`available_ram` (stdlib only, no extra
     dependencies).
 
     Parameters
@@ -158,7 +254,7 @@ def auto_ray_chunk_size(
 
     n_jobs = determine_num_processes(n_jobs if n_jobs != 0 else 1)
 
-    available = _available_ram()
+    available = available_ram()
 
     ray_budget = max(available * ram_fraction - shared_obj_nbytes, 0)
     bytes_per_voxel = n_gradients * 4 + output_bytes_per_voxel
