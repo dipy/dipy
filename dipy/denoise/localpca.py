@@ -6,13 +6,13 @@ from scipy.linalg import eigh
 from scipy.linalg.lapack import dgesvd as real_svd, zgesvd as complex_svd
 from scipy.ndimage import maximum_filter
 
+from dipy.accel.parallel import threadpool_controller
 from dipy.denoise._localpca import (
     local_pca_denoise,
     pca_classifier as _pca_classifier,
 )
 from dipy.denoise.pca_noise_estimate import pca_noise_estimate
 from dipy.utils.deprecator import warning_for_keywords
-from dipy.utils.parallel import threadpool_controller
 
 
 def dimensionality_problem_message(arr, num_samples, spr):

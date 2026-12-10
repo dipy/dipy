@@ -15,7 +15,7 @@ from dipy.tracking._utils import _iter_chunk
 from dipy.tracking.stopping_criterion cimport StoppingCriterion
 from dipy.utils cimport fast_numpy
 from dipy.utils.deprecator import deprecated_params
-from dipy.utils.omp import determine_num_threads
+from dipy.accel.omp import determine_num_threads
 
 from dipy.tracking.stopping_criterion cimport (StreamlineStatus,
                                                StoppingCriterion,

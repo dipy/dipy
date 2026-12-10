@@ -9,8 +9,8 @@ from scipy.spatial import KDTree
 from scipy.interpolate import interp1d
 
 from dipy.utils.logging import logger
-from dipy.utils.omp import determine_num_threads
-from dipy.utils.omp cimport set_num_threads, restore_default_num_threads
+from dipy.accel.omp import determine_num_threads
+from dipy.accel.omp cimport set_num_threads, restore_default_num_threads
 
 cdef class FBCMeasures:
 

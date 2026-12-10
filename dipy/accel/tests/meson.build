@@ -1,5 +1,8 @@
 python_sources = [
   '__init__.py',
+  'test_multiproc.py',
+  'test_omp.py',
+  'test_parallel.py',
   'test_webgpu.py',
   ]
 

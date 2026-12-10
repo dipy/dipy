@@ -9,6 +9,7 @@ import warnings
 import numpy as np
 import scipy.optimize as opt
 
+from dipy.accel.parallel import paramap
 from dipy.core.geometry import vector_norm
 from dipy.core.gradients import gradient_table
 from dipy.core.onetime import auto_attr
@@ -20,7 +21,6 @@ from dipy.reconst.weights_method import (
     weights_method_wls_m_est,
 )
 from dipy.utils.deprecator import warning_for_keywords
-from dipy.utils.parallel import paramap
 
 
 def lower_triangular_to_cholesky(tensor_elements):

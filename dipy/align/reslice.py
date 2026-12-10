@@ -4,8 +4,8 @@ import warnings
 import numpy as np
 from scipy.ndimage import affine_transform
 
+from dipy.accel.multiproc import determine_num_processes
 from dipy.utils.deprecator import warning_for_keywords
-from dipy.utils.multiproc import determine_num_processes
 
 
 def _affine_transform(kwargs):

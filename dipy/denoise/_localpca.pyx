@@ -27,8 +27,8 @@ from scipy.linalg.cython_lapack cimport (
     ssyevd,
 )
 
-from dipy.utils.omp import determine_num_threads
-from dipy.utils.omp cimport restore_default_num_threads, set_num_threads
+from dipy.accel.omp import determine_num_threads
+from dipy.accel.omp cimport restore_default_num_threads, set_num_threads
 
 cnp.import_array()
 
@@ -480,7 +480,7 @@ def local_pca_denoise(arr, mask, patch_radius, tau_factor, *, sigma2=None,
         If True, also accumulate the estimated noise variance.
     num_threads : int, optional
         Number of OpenMP threads. See
-        :func:`dipy.utils.omp.determine_num_threads`.
+        :func:`dipy.accel.omp.determine_num_threads`.
 
     Returns
     -------

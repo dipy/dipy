@@ -15,7 +15,7 @@ from dipy.core.interpolation cimport (_interpolate_scalar_2d,
                                       _interpolate_vector_3d,
                                       _interpolate_scalar_nn_2d,
                                       _interpolate_scalar_nn_3d)
-from dipy.utils.omp import determine_num_threads
+from dipy.accel.omp import determine_num_threads
 
 
 cdef extern from "dpy_math.h" nogil:

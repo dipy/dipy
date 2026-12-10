@@ -25,6 +25,7 @@ import tempfile
 
 import numpy as np
 
+from dipy.accel.multiproc import determine_num_processes
 from dipy.data import default_sphere
 from dipy.reconst.bingham import _single_bingham_to_sf as bingham_to_sf
 from dipy.sims._force_core import (
@@ -34,7 +35,6 @@ from dipy.sims._force_core import (
 from dipy.sims.voxel import all_tensor_evecs
 from dipy.utils.deprecator import deprecated_params, warning_for_keywords
 from dipy.utils.logging import logger
-from dipy.utils.multiproc import determine_num_processes
 
 # Reference ODI sampling grid. The library samples orientation-dispersion
 # values from ``linspace(*odi_range, num_odi_values)``; these constants define

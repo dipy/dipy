@@ -13,8 +13,8 @@ from cython.parallel import prange, threadid
 from libc.stdlib cimport malloc, free
 from libc.math cimport sqrt
 
-from dipy.utils.omp import determine_num_threads
-from dipy.utils.omp cimport set_num_threads, restore_default_num_threads
+from dipy.accel.omp import determine_num_threads
+from dipy.accel.omp cimport set_num_threads, restore_default_num_threads
 
 cdef cnp.dtype f64_dt = np.dtype(np.float64)
 

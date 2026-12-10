@@ -5,11 +5,11 @@ import importlib
 from nibabel.affines import apply_affine
 import numpy as np
 
+from dipy.accel.omp import determine_num_threads
 from dipy.core.sphere import HemiSphere
 from dipy.data import default_sphere
 from dipy.direction.pmf import SimplePmfGen, pmf_peaks
 from dipy.tracking.tractogen import SLINE_BUFFER_BYTES, finalize_chunk, seed_batches
-from dipy.utils.omp import determine_num_threads
 
 
 @dataclass(frozen=True)

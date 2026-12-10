@@ -9,8 +9,8 @@ import numpy as np
 from threadpoolctl import ThreadpoolController
 from tqdm.auto import tqdm
 
+from dipy.accel.multiproc import determine_num_processes
 from dipy.utils.deprecator import warning_for_keywords
-from dipy.utils.multiproc import determine_num_processes
 from dipy.utils.optpkg import optional_package
 
 ray, has_ray, _ = optional_package("ray")
@@ -36,7 +36,7 @@ def threadpool_controller():
 
     Examples
     --------
-    >>> from dipy.utils.parallel import threadpool_controller
+    >>> from dipy.accel.parallel import threadpool_controller
     >>> with threadpool_controller().limit(limits=1, user_api="blas"):
     ...     pass
     """

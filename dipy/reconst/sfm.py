@@ -21,6 +21,7 @@ try:
 except ImportError:
     from scipy.stats import nanmean
 
+from dipy.accel.multiproc import determine_num_processes
 import dipy.core.gradients as grad
 from dipy.core.onetime import auto_attr
 import dipy.core.optimize as opt
@@ -29,7 +30,6 @@ from dipy.reconst.base import ReconstFit, ReconstModel
 from dipy.reconst.cache import Cache
 import dipy.sims.voxel as sims
 from dipy.utils.deprecator import warning_for_keywords
-from dipy.utils.multiproc import determine_num_processes
 from dipy.utils.optpkg import optional_package
 
 joblib, has_joblib, _ = optional_package("joblib")
