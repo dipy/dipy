@@ -43,6 +43,7 @@ import webbrowser
 
 import numpy as np
 
+from dipy.align.imaffine import AffineMap
 from dipy.data import fetch_30_bundle_atlas_hcp842
 from dipy.desktop.constants import MAX_FILES
 from dipy.desktop.environment import missing_viz_requirements, open_in_skyline
@@ -61,7 +62,8 @@ from dipy.io.bids import (
     validate_dataset,
     write_dataset_description,
 )
-from dipy.io.image import load_nifti, load_nifti_data
+from dipy.io.image import load_nifti, load_nifti_data, save_nifti
+from dipy.io.utils import is_header_compatible, split_filename_extension
 from dipy.utils.logging import file_handler, logger
 from dipy.utils.optpkg import optional_package
 from dipy.workflows import interactive, report, templates
@@ -763,6 +765,9 @@ def resolve_stage_parameters(
     def resolve_value(value):
         """Recursively resolve variables."""
         if isinstance(value, str):
+            whole = re.fullmatch(r"\$\{io\.([^}]+)\}", value)
+            if whole:  # a lone [io] reference keeps the type of the value
+                return io_config.get(whole.group(1), "")
             matches = re.findall(r"\$\{([^}]+)\}", value)
             for match in matches:
                 parts = match.split(".")
@@ -1826,6 +1831,92 @@ def _downstream_stages(*, stage_name, dependencies):
     return found
 
 
+def _check_user_mask_grid(*, mask_file, io_config):
+    """Check that a user-provided mask is on the grid of the input DWI.
+
+    A mask on another grid, e.g. made from a T1, is not resampled: that would
+    hide a misalignment. It is rejected before any stage runs.
+
+    Parameters
+    ----------
+    mask_file : str
+        Path to the user-provided mask.
+    io_config : dict
+        IO configuration, whose ``dwi`` entry is the input DWI.
+
+    Raises
+    ------
+    PipelineError
+        If the shape or affine of the mask differ from those of the DWI.
+    """
+    dwi_file = io_config.get("dwi")
+    if not isinstance(dwi_file, (str, os.PathLike)) or not Path(dwi_file).is_file():
+        return
+    if not is_header_compatible(mask_file, dwi_file):
+        raise PipelineError(
+            f"User-provided mask {mask_file} is not on the grid of the input DWI "
+            f"{dwi_file}. Resample or register the mask to the DWI first."
+        )
+
+
+def _user_mask_on_grid(
+    *, mask_file, stage_name, stage_config, resolved_outputs, io_config
+):
+    """Bring a user-provided mask onto the grid of the data of a mask stage.
+
+    The user mask is on the grid of the input DWI; when an earlier stage
+    reslices the DWI, it is resampled onto the new grid (nearest neighbour).
+
+    Parameters
+    ----------
+    mask_file : str
+        Path to the user-provided mask.
+    stage_name : str
+        Name of the mask stage the user mask replaces.
+    stage_config : dict
+        Configuration of that stage.
+    resolved_outputs : dict
+        Mapping of stage_name -> {output_param -> file_path}.
+    io_config : dict
+        IO configuration.
+
+    Returns
+    -------
+    str
+        ``mask_file`` when it is already on the grid of the data, or when the
+        input of the stage is not a single file. Otherwise the resampled mask,
+        written to the output directory as ``<mask name>_<stage name>``.
+    """
+    params = _stage_run_params(
+        resolved_config=resolve_stage_parameters(
+            stage_config, resolved_outputs, io_config
+        )
+    )
+    data_file = params.get("input_files")
+    if not isinstance(data_file, (str, os.PathLike)) or not Path(data_file).is_file():
+        return mask_file
+    if is_header_compatible(mask_file, data_file):
+        return mask_file
+
+    _, data_affine, data_img = load_nifti(data_file, return_img=True, as_ndarray=False)
+    mask, mask_affine = load_nifti(mask_file)
+
+    on_grid = AffineMap(
+        np.eye(4),
+        domain_grid_shape=data_img.shape[:3],
+        domain_grid2world=data_affine,
+        codomain_grid_shape=mask.shape[:3],
+        codomain_grid2world=mask_affine,
+    ).transform(mask.astype(np.float64), interpolation="nearest")
+    name, ext = split_filename_extension(mask_file)
+    out_file = str(Path(io_config.get("out_dir", ".")) / f"{name}_{stage_name}{ext}")
+    save_nifti(out_file, (on_grid > 0).astype(np.uint8), data_affine)
+    logger.info(
+        f"Resampled the user-provided mask onto the grid of {data_file}: {out_file}"
+    )
+    return out_file
+
+
 def _stage_params_fingerprint(
     *, stage_config, resolved_outputs, io_config, known_stages
 ):
@@ -2168,7 +2259,9 @@ def execute_semantic_pipeline(
     # =====================================================================
 
     user_mask_stages = set()
-    if io_config.get("mask"):
+    user_mask = io_config.get("mask")
+    if user_mask:
+        _check_user_mask_grid(mask_file=user_mask, io_config=io_config)
         for stage in pipeline_stages:
             cli_name = stage.get("cli", "")
             if not cli_name:
@@ -2179,11 +2272,19 @@ def execute_semantic_pipeline(
                 continue
             if "out_mask" in stage_outputs:
                 sname = stage["name"]
-                resolved_outputs.setdefault(sname, {})["out_mask"] = io_config["mask"]
+                mask = user_mask
+                if sname not in execution_order:  # skipped by --start: data on disk
+                    mask = _user_mask_on_grid(
+                        mask_file=user_mask,
+                        stage_name=sname,
+                        stage_config=stage,
+                        resolved_outputs=resolved_outputs,
+                        io_config=io_config,
+                    )
+                resolved_outputs.setdefault(sname, {})["out_mask"] = mask
                 user_mask_stages.add(sname)
                 logger.info(
-                    f"Skipping stage '{sname}' — using user-provided mask: "
-                    f"{io_config['mask']}"
+                    f"Skipping stage '{sname}' — using user-provided mask: {user_mask}"
                 )
 
     executed = set()
@@ -2208,6 +2309,14 @@ def execute_semantic_pipeline(
             continue
 
         if stage_name in user_mask_stages:
+            # the data of the stage exists only now, e.g. a resliced DWI
+            resolved_outputs[stage_name]["out_mask"] = _user_mask_on_grid(
+                mask_file=user_mask,
+                stage_name=stage_name,
+                stage_config=stage_config,
+                resolved_outputs=resolved_outputs,
+                io_config=io_config,
+            )
             stages_info.append(
                 {
                     "name": stage_name,
@@ -2832,8 +2941,10 @@ def _validate_io_refs(*, config, io_config):
     """Check that every ``${io.x}`` reference of a pipeline resolves to a file.
 
     Keys listed in ``_NON_PATH_IO_KEYS`` hold scalar metadata rather than
-    paths and are never checked against the filesystem. An empty entry used
-    only by optional stages is not an error: those stages are skipped.
+    paths and are never checked against the filesystem, nor are values that
+    are not strings, such as numbers given to stage parameters. An empty
+    entry used only by optional stages is not an error: those stages are
+    skipped.
 
     Parameters
     ----------
@@ -2868,7 +2979,10 @@ def _validate_io_refs(*, config, io_config):
     invalid = []
 
     for ref, io_key in sorted(required_refs | optional_refs):
-        path = str(io_config.get(io_key, "") or "")
+        value = io_config.get(io_key, "")
+        if value is not None and not isinstance(value, (str, os.PathLike)):
+            continue  # a number or a list, e.g. a parameter value, is no path
+        path = str(value or "")
         if not path.strip():
             if (ref, io_key) in required_refs:
                 missing.append((ref, io_key))
