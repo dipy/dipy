@@ -665,8 +665,6 @@ def _patch2self_version1(
                 b0_model, _ = _fit_denoising_model(
                     train_b0, vol_idx, model, alpha=alpha
                 )
-                # Predict from a fresh split: an estimator created with
-                # copy_X=False centres the array it was fitted on in place.
                 cur_x, _ = _vol_split(train_b0, vol_idx)
                 denoised_b0s[..., vol_idx] = b0_model.predict(cur_x.T).reshape(
                     data_b0s.shape[0], data_b0s.shape[1], data_b0s.shape[2]
@@ -702,7 +700,6 @@ def _patch2self_version1(
     else:
         for vol_idx in range(0, data_dwi.shape[3]):
             dwi_model, _ = _fit_denoising_model(train_dwi, vol_idx, model, alpha=alpha)
-            # Predict from a fresh split, as for the b0 volumes above.
             cur_x, _ = _vol_split(train_dwi, vol_idx)
             denoised_dwi[..., vol_idx] = dwi_model.predict(cur_x.T).reshape(
                 data_dwi.shape[0], data_dwi.shape[1], data_dwi.shape[2]

@@ -534,8 +534,6 @@ def test_patch2self_v3_small_spatial_uses_minimum_chunk_size(rng=None):
 
 
 def _leave_one_volume_out_reference(data, bvals, make_model):
-    # Independent Patch2Self v1 reference for patch_radius=0: each volume is
-    # predicted from the other volumes of its group (b0 or DWI).
     out = np.empty(data.shape, dtype=np.float64)
     for idx in (np.flatnonzero(bvals <= 50), np.flatnonzero(bvals > 50)):
         X = data[..., idx].reshape(-1, idx.size)
@@ -547,8 +545,6 @@ def _leave_one_volume_out_reference(data, bvals, make_model):
 
 
 def _offset_volumes(rng):
-    # Every volume has a different, non-zero mean, so predicting from centred
-    # predictors shifts each denoised volume by a large constant.
     data = 100 + 20 * rng.standard_normal((6, 6, 6, 12)) + 50 * np.arange(12)
     bvals = np.concatenate([np.zeros(2), np.full(10, 1000.0)])
     return data, bvals
@@ -578,9 +574,6 @@ def test_patch2self_v1_ols_matches_linear_regression(gram):
 @needs_sklearn
 @pytest.mark.parametrize("copy_X", [True, False])
 def test_patch2self_v1_custom_estimator_matches_reference(copy_X):
-    # Regression test: an estimator created with copy_X=False centres the
-    # predictors in place while fitting. Predicting from that same array
-    # returned every denoised volume shifted by a constant.
     from sklearn.linear_model import LinearRegression
 
     rng = np.random.default_rng(2026)
