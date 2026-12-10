@@ -10,21 +10,22 @@ from warnings import warn
 def determine_num_processes(num_processes):
     """Determine the effective number of processes for parallelization.
 
-    - For `num_processes = None`` return the maximum number of cores retrieved
-    by cpu_count().
-
+    - For ``num_processes = None``, return the number of cores from
+      ``cpu_count()``.
     - For ``num_processes > 0``, return this value.
-
-    - For ``num_processes < 0``, return the maximal number of cores minus
-    ``num_processes + 1``. In particular ``num_processes = -1`` will use as
-    many cores as possible.
-
-    - For ``num_processes = 0`` a ValueError is raised.
+    - For ``num_processes < 0``, return ``cpu_count() + num_processes + 1``, so
+      ``num_processes = -1`` uses all cores.
+    - For ``num_processes = 0``, raise a ValueError.
 
     Parameters
     ----------
     num_processes : int or None
         Desired number of processes to be used.
+
+    Returns
+    -------
+    int
+        Number of processes to use.
     """
     if not isinstance(num_processes, int) and num_processes is not None:
         raise TypeError("num_processes must be an int or None")
