@@ -18,7 +18,7 @@ from libc.math cimport sqrt
 
 from dipy.nn.conv3d cimport conv_taps, conv_taps_packed
 from dipy.nn.unet3d import weight_from_state
-from dipy.utils.omp import determine_num_threads
+from dipy.accel.omp import determine_num_threads
 
 
 cdef float LAYER_NORM_EPS = <float>1e-5

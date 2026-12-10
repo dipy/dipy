@@ -1,12 +1,10 @@
 cython_sources = [
   'fast_numpy',
-  'omp',
   ]
 
 cython_headers = [
   'constants.pxd',
   'fast_numpy.pxd',
-  'omp.pxd',
   ]
 
 foreach ext: cython_sources
@@ -34,6 +32,7 @@ python_sources = [
   'histeq.py',
   'logging.py',
   'multiproc.py',
+  'omp.py',
   'optpkg.py',
   'parallel.py',
   'tractogram.py',

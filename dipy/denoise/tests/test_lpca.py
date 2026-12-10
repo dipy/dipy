@@ -9,6 +9,7 @@ from numpy.testing import (
 )
 import scipy.special as sps
 
+from dipy.accel.parallel import threadpool_controller
 from dipy.core.gradients import generate_bvecs, gradient_table
 from dipy.denoise.localpca import (
     _local_pca_loop,
@@ -25,7 +26,6 @@ from dipy.denoise.localpca import (
 from dipy.sims.voxel import multi_tensor
 from dipy.testing import assert_warns
 from dipy.testing.decorators import set_random_number_generator
-from dipy.utils.parallel import threadpool_controller
 
 
 def setup_module():

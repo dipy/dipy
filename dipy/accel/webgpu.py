@@ -1,4 +1,4 @@
-"""WebGPU devices for DIPY's GPU code (tracking, MeshNet, Skyline)."""
+"""WebGPU devices for DIPY's GPU code (tracking, MeshNet)."""
 
 from dipy.utils.optpkg import optional_package
 

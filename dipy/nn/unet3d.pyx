@@ -20,7 +20,7 @@ from libc.math cimport sqrt
 from scipy.linalg.cython_blas cimport sgemm
 
 from dipy.nn.conv3d cimport conv_taps
-from dipy.utils.omp import determine_num_threads
+from dipy.accel.omp import determine_num_threads
 
 
 cdef float INSTANCE_NORM_EPS = <float>1e-5

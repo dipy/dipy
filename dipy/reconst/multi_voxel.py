@@ -7,17 +7,17 @@ import multiprocessing
 import numpy as np
 from tqdm import tqdm
 
+from dipy.accel.multiproc import determine_num_processes
+from dipy.accel.parallel import auto_ray_chunk_size, paramap
 from dipy.core.ndindex import ndindex
 from dipy.reconst.base import ReconstFit
 from dipy.reconst.quick_squash import quick_squash as _squash
 from dipy.utils.logging import logger
-from dipy.utils.multiproc import determine_num_processes
-from dipy.utils.parallel import auto_ray_chunk_size, paramap
 
 ORCHESTRATION_KWARGS = ("engine", "n_jobs", "vox_per_chunk", "verbose", "inflight_cap")
 """
 Keyword arguments that configure parallelization/orchestration for the ``multi_voxel_fit`` decorator
-and :func:`dipy.utils.parallel.paramap`.
+and :func:`dipy.accel.parallel.paramap`.
 """
 
 _PARAMAP_KWARGS = tuple(
@@ -26,7 +26,7 @@ _PARAMAP_KWARGS = tuple(
     if name in inspect.signature(paramap).parameters
 )
 """
-The subset of :data:`ORCHESTRATION_KWARGS` that :func:`dipy.utils.parallel.paramap`
+The subset of :data:`ORCHESTRATION_KWARGS` that :func:`dipy.accel.parallel.paramap`
 actually declares, resolved once at import. Private: ``doc/tools/apigen.py``
 documents any public module-level name bound to a call as a function, and then
 Sphinx fails the build asking a tuple for its signature.

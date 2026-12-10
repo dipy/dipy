@@ -8,7 +8,7 @@ cimport numpy as cnp
 
 from dipy.core.sphere import Sphere
 from dipy.reconst import shm
-from dipy.utils.omp import determine_num_threads
+from dipy.accel.omp import determine_num_threads
 
 from dipy.core.interpolation cimport (
     _trilinear_interpolation_iso,

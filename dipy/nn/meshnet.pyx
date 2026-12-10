@@ -6,7 +6,7 @@
 
 import numpy as np
 
-from dipy.utils.omp import determine_num_threads
+from dipy.accel.omp import determine_num_threads
 
 
 cdef extern from "meshnet_cpu.h" nogil:

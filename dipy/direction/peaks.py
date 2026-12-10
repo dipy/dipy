@@ -8,6 +8,7 @@ from nibabel.affines import apply_affine
 import numpy as np
 import scipy.optimize as opt
 
+from dipy.accel.multiproc import determine_num_processes
 from dipy.core.ndindex import ndindex
 from dipy.core.sphere import Sphere
 from dipy.data import default_sphere
@@ -22,7 +23,6 @@ from dipy.reconst.recspeed import (
 )
 from dipy.reconst.shm import sh_to_sf_matrix
 from dipy.utils.deprecator import deprecated_params, warning_for_keywords
-from dipy.utils.multiproc import determine_num_processes
 
 
 @warning_for_keywords()

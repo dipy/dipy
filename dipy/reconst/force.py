@@ -7,6 +7,7 @@ import warnings
 
 import numpy as np
 
+from dipy.accel.multiproc import get_usable_cpu_affinity
 from dipy.core.gradients import unique_bvals_tolerance
 from dipy.direction.peaks import PeaksAndMetrics, _pam_from_attrs
 from dipy.reconst._force_search import search_inner_product as _cython_search
@@ -28,7 +29,6 @@ from dipy.sims.force import (
     save_force_simulations,
 )
 from dipy.utils.logging import logger
-from dipy.utils.multiproc import get_usable_cpu_affinity
 from dipy.utils.optpkg import optional_package
 
 ray, has_ray, _ = optional_package("ray")

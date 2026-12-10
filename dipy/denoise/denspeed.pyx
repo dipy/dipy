@@ -14,8 +14,8 @@ cimport numpy as cnp
 cimport cython
 
 from cython.parallel import parallel, prange, threadid
-from dipy.utils.omp import determine_num_threads
-from dipy.utils.omp cimport set_num_threads, restore_default_num_threads
+from dipy.accel.omp import determine_num_threads
+from dipy.accel.omp cimport set_num_threads, restore_default_num_threads
 
 from libc.math cimport sqrt, exp
 from libc.stdlib cimport malloc, free

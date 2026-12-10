@@ -1,8 +1,8 @@
 import numpy as np
 import numpy.testing as npt
 
-import dipy.utils.parallel as para
-from dipy.utils.parallel import _available_ram, auto_ray_chunk_size
+import dipy.accel.parallel as para
+from dipy.accel.parallel import _available_ram, auto_ray_chunk_size
 
 
 def power_it(num, n=2):
@@ -80,7 +80,7 @@ def test_auto_ray_chunk_size_returns_positive_int():
 
 def test_auto_ray_chunk_size_efficiency_floor():
     # Even with zero RAM budget the result must not fall below N_min
-    from dipy.utils.parallel import _RAY_TASK_OVERHEAD_MS, _RAY_T_VOXEL_MS
+    from dipy.accel.parallel import _RAY_TASK_OVERHEAD_MS, _RAY_T_VOXEL_MS
 
     n_min = int(_RAY_TASK_OVERHEAD_MS / (0.10 * _RAY_T_VOXEL_MS))
     chunk = auto_ray_chunk_size(
@@ -120,7 +120,7 @@ def test_auto_ray_chunk_size_memory_scales_with_ram():
 
 def test_auto_ray_chunk_size_negative_n_jobs():
     # n_jobs=-1 must behave the same as the resolved worker count
-    from dipy.utils.multiproc import determine_num_processes
+    from dipy.accel.multiproc import determine_num_processes
 
     n_vox = 100_000
     resolved_jobs = determine_num_processes(-1)

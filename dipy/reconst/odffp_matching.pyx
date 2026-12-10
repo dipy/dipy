@@ -27,8 +27,8 @@ cimport numpy as cnp
 from libc.math cimport log, INFINITY
 from cython.parallel import parallel, prange
 
-from dipy.utils.omp import determine_num_threads
-from dipy.utils.omp cimport set_num_threads, restore_default_num_threads
+from dipy.accel.omp import determine_num_threads
+from dipy.accel.omp cimport set_num_threads, restore_default_num_threads
 
 cnp.import_array()
 

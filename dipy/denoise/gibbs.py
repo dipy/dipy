@@ -4,8 +4,8 @@ from functools import partial
 import numpy as np
 import scipy.fft
 
+from dipy.accel.multiproc import determine_num_processes
 from dipy.utils.deprecator import warning_for_keywords
-from dipy.utils.multiproc import determine_num_processes
 
 _fft = scipy.fft
 
