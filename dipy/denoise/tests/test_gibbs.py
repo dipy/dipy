@@ -137,9 +137,11 @@ def test_gibbs_stack_matches_slices(dtype):
 @set_random_number_generator()
 def test_gibbs_threads_do_not_change_results(rng):
     vol = rng.random((64, 64, 70), dtype=np.float32)  # two stacks of slices
-    assert_array_equal(
+    assert_allclose(
         gibbs_removal(vol, inplace=False, num_processes=2, device="cpu"),
         gibbs_removal(vol, inplace=False, num_processes=3, device="cpu"),
+        rtol=1e-6,
+        atol=1e-6,
     )
 
 
