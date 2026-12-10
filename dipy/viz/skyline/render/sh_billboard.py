@@ -14,7 +14,6 @@ from typing import ClassVar
 
 import numpy as np
 
-from dipy.accel.webgpu import request_device
 from dipy.utils.logging import logger
 from dipy.utils.optpkg import optional_package
 from dipy.viz.skyline.wgsl import load_dipy_wgsl
@@ -78,7 +77,8 @@ def _get_gpu_max_buffer_size():
         return _gpu_cache["max_buffer_size"]
 
     try:
-        device = request_device(allow_software=True)
+        adapter = wgpu.gpu.request_adapter_sync(power_preference="high-performance")
+        device = adapter.request_device_sync()
         limits = device.limits
         max_size = limits.get("max-storage-buffer-binding-size", 128 * 1024 * 1024)
         _gpu_cache["max_buffer_size"] = max_size
@@ -755,7 +755,13 @@ def _populate_hermite_lut_cube_gpu(
     cache = _gpu_cache
     if "device" not in cache:
         shader_src = load_dipy_wgsl("sh_cube_hermite_lut_compute.wgsl")
-        device = request_device(allow_software=True)
+        adapter = wgpu.gpu.request_adapter_sync(power_preference="high-performance")
+        device = adapter.request_device_sync(
+            required_limits={
+                "max-storage-buffer-binding-size": (_get_gpu_max_buffer_size()),
+                "max-buffer-size": _get_gpu_max_buffer_size(),
+            }
+        )
         shader_module = device.create_shader_module(code=shader_src)
         bind_group_layout = device.create_bind_group_layout(
             entries=[

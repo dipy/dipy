@@ -12,11 +12,8 @@ import struct
 
 import numpy as np
 
-from dipy.accel.webgpu import request_device
+from dipy.accel.webgpu import have_wgpu, request_device, wgpu
 from dipy.nn.meshnet import pack_meshnet_kernels
-from dipy.utils.optpkg import optional_package
-
-wgpu, have_wgpu, _ = optional_package("wgpu", min_version="0.31.0")
 
 STRIDE = 16
 VOXELS_PER_THREAD = 2

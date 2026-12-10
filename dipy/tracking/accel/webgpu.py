@@ -7,17 +7,9 @@ from time import time
 
 import numpy as np
 
-from dipy.accel.webgpu import request_device
+from dipy.accel.webgpu import have_wgpu, request_device, wgpu
 from dipy.tracking.accel.tracker import ceil_div, kernel_params
 from dipy.utils.logging import logger
-from dipy.utils.optpkg import optional_package
-
-wgpu, have_wgpu, _ = optional_package(
-    "wgpu",
-    trip_msg=(
-        'WebGPU tracking requires wgpu. Install it with: pip install "dipy[webgpu]"'
-    ),
-)
 
 KERNEL_DTYPE = np.float32
 THREADS_PER_STREAMLINE = 32
