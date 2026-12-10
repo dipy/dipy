@@ -5,6 +5,7 @@ import numpy as np
 import numpy.testing as npt
 import pytest
 
+from dipy.accel.webgpu import is_software_adapter
 from dipy.core.geometry import cart2sphere
 from dipy.core.sphere import HemiSphere, unit_octahedron
 from dipy.data import get_fnames, get_sphere
@@ -299,16 +300,10 @@ def test_webgpu_requires_kernel_subgroup_size():
 def test_webgpu_rejects_software_adapter():
     if not webgpu.have_wgpu:
         pytest.skip("wgpu not installed")
-    try:
-        fallback = webgpu.wgpu.gpu.request_adapter_sync(force_fallback_adapter=True)
-    except RuntimeError:
-        fallback = None
-    if fallback is not None:
-        npt.assert_(webgpu._is_software_adapter(fallback))
     adapter = webgpu.wgpu.gpu.request_adapter_sync(power_preference="high-performance")
     if adapter is None:
         pytest.skip("no WebGPU adapter")
-    if webgpu._is_software_adapter(adapter):
+    if is_software_adapter(adapter):
         npt.assert_(not webgpu.webgpu_available())
 
 

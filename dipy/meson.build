@@ -437,6 +437,7 @@ cython_gen_cpp = generator(cython,
 # Add subfolders
 # ------------------------------------------------------------------------
 
+subdir('accel')
 subdir('align')
 subdir('core')
 subdir('data')

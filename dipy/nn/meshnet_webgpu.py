@@ -12,10 +12,8 @@ import struct
 
 import numpy as np
 
+from dipy.accel.webgpu import have_wgpu, request_device, wgpu
 from dipy.nn.meshnet import pack_meshnet_kernels
-from dipy.utils.optpkg import optional_package
-
-wgpu, have_wgpu, _ = optional_package("wgpu", min_version="0.31.0")
 
 STRIDE = 16
 VOXELS_PER_THREAD = 2
@@ -310,18 +308,8 @@ def webgpu_device(*, allow_software=False):
     if not have_wgpu:
         return None
     try:
-        adapter = wgpu.gpu.request_adapter_sync(power_preference="high-performance")
-        if adapter is None:
-            return None
-        if adapter.info.get("adapter_type") == "CPU" and not allow_software:
-            return None
-        features = [f for f in ("shader-f16",) if f in adapter.features]
-        limits = {
-            name: adapter.limits[name]
-            for name in ("max-storage-buffer-binding-size", "max-buffer-size")
-        }
-        return adapter.request_device_sync(
-            required_features=features, required_limits=limits
+        return request_device(
+            optional_features=("shader-f16",), allow_software=allow_software
         )
     except (RuntimeError, wgpu.GPUError):
         return None
