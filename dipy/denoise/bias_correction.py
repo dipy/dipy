@@ -292,11 +292,11 @@ def _bending_penalty(*, n_control):
     """
     K = int(np.prod(n_control))
     penalty = np.zeros((K, K), dtype=np.float64)
-    eyes = [sparse.identity(n, format="csr") for n in n_control]
+    eyes = [sparse.eye_array(n, format="csr") for n in n_control]
     for axis, n in enumerate(n_control):
         if n < 3:
             continue
-        diff = sparse.diags([1.0, -2.0, 1.0], [0, 1, 2], shape=(n - 2, n))
+        diff = sparse.diags_array([1.0, -2.0, 1.0], offsets=[0, 1, 2], shape=(n - 2, n))
         factors = [diff if i == axis else eyes[i] for i in range(3)]
         full = sparse.kron(sparse.kron(factors[0], factors[1]), factors[2])
         penalty += (full.T @ full).toarray()
@@ -458,7 +458,7 @@ def _build_bspline_design_matrix_py(*, log_b0_shape, n_control, mask_flat):
 
     Returns
     -------
-    X : scipy.sparse.csr_matrix
+    X : scipy.sparse.csr_array
         Design matrix, shape (N_masked, K_ctrl_total).
     """
     S, R, C = log_b0_shape
@@ -531,7 +531,7 @@ def _build_bspline_design_matrix_py(*, log_b0_shape, n_control, mask_flat):
         & (cx[:, np.newaxis, np.newaxis, :] < nc)
     )
 
-    return sparse.csr_matrix(
+    return sparse.csr_array(
         (vals[valid], (rows[valid], cols[valid])),
         shape=(N, K),
         dtype=np.float64,
@@ -552,7 +552,7 @@ def _build_bspline_design_matrix(*, log_b0_shape, n_control, mask_flat):
 
     Returns
     -------
-    X : scipy.sparse.csr_matrix
+    X : scipy.sparse.csr_array
         Design matrix, shape (N_masked, K_ctrl_total).
     """
     if _HAVE_CYTHON:
@@ -596,7 +596,7 @@ def _build_bspline_design_matrix(*, log_b0_shape, n_control, mask_flat):
         col_idx = col_idx[:nnz]
         values = values[:nnz]
 
-        return sparse.csr_matrix(
+        return sparse.csr_array(
             (values, col_idx, row_ptr),
             shape=(N_actual, K),
             dtype=np.float64,
@@ -687,7 +687,7 @@ def _gram_matrix(*, X, weights):
 
     Parameters
     ----------
-    X : ndarray or scipy.sparse.csr_matrix
+    X : ndarray or scipy.sparse.csr_array
         Design matrix, shape (N, K).
     weights : ndarray
         Non-negative regression weights, shape (N,).

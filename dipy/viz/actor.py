@@ -415,11 +415,11 @@ def _taubin_smooth(vertices, faces, iterations, *, lam=0.5, mu=-0.53):
     n_vertices = len(vertices)
     rows = faces[:, [0, 1, 2, 1, 2, 0]].ravel()
     cols = faces[:, [1, 2, 0, 0, 1, 2]].ravel()
-    adjacency = sparse.coo_matrix(
+    adjacency = sparse.coo_array(
         (np.ones(len(rows)), (rows, cols)), shape=(n_vertices, n_vertices)
     ).tocsr()
     adjacency.data[:] = 1
-    neighbor_mean = sparse.diags(1 / np.ravel(adjacency.sum(axis=1))) @ adjacency
+    neighbor_mean = sparse.diags_array(1 / adjacency.sum(axis=1)) @ adjacency
 
     smoothed = np.array(vertices, dtype=float)
     for _ in range(iterations):
