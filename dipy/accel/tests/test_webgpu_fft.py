@@ -6,19 +6,17 @@ import pytest
 import scipy.fft
 
 from dipy.accel import webgpu_fft
-from dipy.accel.webgpu import default_device, have_wgpu
+from dipy.accel.webgpu import default_device
 
 LENGTHS = (1, 2, 3, 5, 8, 12, 30, 96, 127, 145, 174, 256, 512)
 
 
 @pytest.fixture(scope="module")
 def device():
-    if not have_wgpu:
-        pytest.skip("wgpu not installed")
-    try:
-        return default_device()
-    except RuntimeError as e:
-        pytest.skip(str(e))
+    device = default_device(required=False)
+    if device is None:
+        pytest.skip("no WebGPU GPU available")
+    return device
 
 
 def _random(shape, rng, *, complex_=True):

@@ -5,11 +5,10 @@ import numpy as np
 import scipy.fft
 
 from dipy.accel.multiproc import determine_num_processes
-from dipy.accel.webgpu import default_device, have_wgpu
+from dipy.accel.webgpu import default_device
 from dipy.accel.webgpu_fft import MAX_LENGTH
 from dipy.denoise.gibbs_webgpu import gibbs_removal_webgpu
 from dipy.utils.deprecator import warning_for_keywords
-from dipy.utils.logging import logger
 
 _fft = scipy.fft
 
@@ -269,18 +268,6 @@ def _gibbs_removal_2d(image, *, n_points=3, G0=None, G1=None):
     return imagec
 
 
-def _select_device(shape):
-    """Return 'webgpu' if a GPU can correct images of ``shape``, else 'cpu'."""
-    if not have_wgpu or max(shape) > MAX_LENGTH:
-        return "cpu"
-    try:
-        default_device()
-    except RuntimeError as e:
-        logger.info(f"Gibbs ringing removal runs on the CPU: {e}")
-        return "cpu"
-    return "webgpu"
-
-
 def _gibbs_removal_chunk(sl, *, vol, n_points, G0, G1):
     """Suppress Gibbs ringing of the slices ``vol[sl]`` in place."""
     vol[sl] = _gibbs_removal_2d(vol[sl], n_points=n_points, G0=G0, G1=G1)
@@ -374,7 +361,8 @@ def gibbs_removal(
     # Produce weighting functions for 2D Gibbs removal
     shap = vol.shape
     if device == "auto":
-        device = _select_device(shap[-2:])
+        fits = max(shap[-2:]) <= MAX_LENGTH
+        device = "webgpu" if fits and default_device(required=False) else "cpu"
     G0, G1 = _weights(shap[-2:])
 
     # Copy data if not inplace

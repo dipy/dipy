@@ -2,6 +2,7 @@
 
 import functools
 
+from dipy.utils.logging import logger
 from dipy.utils.optpkg import optional_package
 
 wgpu, have_wgpu, _ = optional_package(
@@ -75,19 +76,70 @@ def request_device(*, features=(), optional_features=(), allow_software=False):
     )
 
 
+def find_device(*, features=(), optional_features=(), allow_software=False):
+    """Request a WebGPU device as :func:`request_device`, or return None.
+
+    Parameters
+    ----------
+    features : sequence of str, optional
+        Features the device must support.
+    optional_features : sequence of str, optional
+        Features enabled when the adapter supports them.
+    allow_software : bool, optional
+        Whether to accept an adapter that emulates a GPU on the CPU.
+
+    Returns
+    -------
+    device : wgpu.GPUDevice or None
+        None, with the reason logged, if ``wgpu`` is not installed or no
+        suitable adapter is found.
+    """
+    if not have_wgpu:
+        logger.info("WebGPU is unavailable: wgpu is not installed.")
+        return None
+    try:
+        return request_device(
+            features=features,
+            optional_features=optional_features,
+            allow_software=allow_software,
+        )
+    except (RuntimeError, wgpu.GPUError) as e:
+        logger.info(f"WebGPU is unavailable: {e}")
+        return None
+
+
 @functools.cache
-def default_device():
+def _shared_device():
+    return find_device()
+
+
+def default_device(*, required=True):
     """Return the WebGPU device shared by DIPY's GPU functions.
 
     Pipelines and constant buffers are cached per device, so functions that
     take ``device=None`` use this one rather than requesting a new device on
     each call.
 
+    Parameters
+    ----------
+    required : bool, optional
+        Whether to raise when no GPU is available, rather than return None.
+
     Returns
     -------
-    device : wgpu.GPUDevice
+    device : wgpu.GPUDevice or None
+
+    Raises
+    ------
+    RuntimeError
+        If ``required`` and no GPU is available.
     """
-    return request_device()
+    device = _shared_device()
+    if device is None and required:
+        raise RuntimeError(
+            "No WebGPU GPU is available; the log at info level gives the reason."
+        )
+    return device
 
 
 def encode_dispatch(encoder, pipeline, buffers, *, device, n_workgroups):

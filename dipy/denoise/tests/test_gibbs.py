@@ -9,7 +9,7 @@ from numpy.testing import (
 )
 import pytest
 
-from dipy.accel.webgpu import default_device, have_wgpu
+from dipy.accel.webgpu import default_device
 from dipy.denoise.gibbs import (
     _gibbs_removal_1d,
     _gibbs_removal_2d,
@@ -301,12 +301,10 @@ def test_non_square_image():
 
 @pytest.fixture(scope="module")
 def webgpu():
-    if not have_wgpu:
-        pytest.skip("wgpu not installed")
-    try:
-        default_device()
-    except RuntimeError as e:
-        pytest.skip(str(e))
+    device = default_device(required=False)
+    if device is None:
+        pytest.skip("no WebGPU GPU available")
+    return device
 
 
 @pytest.mark.parametrize("slice_axis", [0, 2])
