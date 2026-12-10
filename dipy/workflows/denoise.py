@@ -731,6 +731,7 @@ class GibbsRingingFlow(Workflow):
         slice_axis=2,
         n_points=3,
         num_processes=1,
+        device="auto",
         out_dir="",
         out_unring="dwi_unring.nii.gz",
     ):
@@ -755,6 +756,11 @@ class GibbsRingingFlow(Workflow):
             3D or 4D `data` arrays. If < 0 the maximal number of cores minus
             ``num_processes + 1`` is used (enter -1 to use as many cores as
             possible). 0 raises an error.
+        device : string, optional
+            Where the correction runs: 'auto', 'cpu' or 'webgpu'. 'webgpu'
+            runs it on any GPU, in single precision; 'auto' uses it when a GPU
+            is available, else the CPU. Use 'cpu' for the results of previous
+            releases.
         out_dir : string or Path, optional
             Output directory.
         out_unring : string, optional
@@ -775,6 +781,7 @@ class GibbsRingingFlow(Workflow):
                 slice_axis=slice_axis,
                 n_points=n_points,
                 num_processes=num_processes,
+                device=device,
             )
 
             save_nifti(ounring, unring_data, affine, hdr=image.header)

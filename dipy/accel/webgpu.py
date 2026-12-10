@@ -1,5 +1,7 @@
 """WebGPU devices for DIPY's GPU code (tracking, MeshNet)."""
 
+import functools
+
 from dipy.utils.optpkg import optional_package
 
 wgpu, have_wgpu, _ = optional_package(
@@ -71,3 +73,47 @@ def request_device(*, features=(), optional_features=(), allow_software=False):
         required_features=enabled,
         required_limits={k: adapter.limits[k] for k in _BUFFER_LIMITS},
     )
+
+
+@functools.cache
+def default_device():
+    """Return the WebGPU device shared by DIPY's GPU functions.
+
+    Pipelines and constant buffers are cached per device, so functions that
+    take ``device=None`` use this one rather than requesting a new device on
+    each call.
+
+    Returns
+    -------
+    device : wgpu.GPUDevice
+    """
+    return request_device()
+
+
+def encode_dispatch(encoder, pipeline, buffers, *, device, n_workgroups):
+    """Record one compute pass of ``pipeline`` into ``encoder``.
+
+    Parameters
+    ----------
+    encoder : wgpu.GPUCommandEncoder
+        Command encoder that records the pass.
+    pipeline : wgpu.GPUComputePipeline
+        Pipeline whose bind group 0 is filled with ``buffers``.
+    buffers : dict
+        Buffer bound to each binding index of group 0.
+    device : wgpu.GPUDevice
+        Device owning the pipeline and the buffers.
+    n_workgroups : int
+        Workgroups to run, split over two grid dimensions when there are
+        more than one dimension allows (65535).
+    """
+    group = device.create_bind_group(
+        layout=pipeline.get_bind_group_layout(0),
+        entries=[{"binding": i, "resource": {"buffer": b}} for i, b in buffers.items()],
+    )
+    x = min(n_workgroups, 65535)
+    cpass = encoder.begin_compute_pass()
+    cpass.set_pipeline(pipeline)
+    cpass.set_bind_group(0, group)
+    cpass.dispatch_workgroups(x, -(-n_workgroups // x), 1)
+    cpass.end()

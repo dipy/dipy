@@ -91,6 +91,13 @@ DIPY 1.13.0 changes
   ``n_points + 1`` along an in-plane axis. Previous releases failed with an
   ``IndexError`` or, for 2-pixel images, ran without error.
 
+- ``gibbs_removal`` takes a ``device`` keyword: ``'auto'`` (default), ``'cpu'``
+  or ``'webgpu'``. ``'auto'`` runs the correction on the GPU through WebGPU when
+  the ``wgpu`` package finds one and the images have at most 512 voxels per
+  side, in single precision. Results then differ slightly from previous
+  releases: float32 rounding can change the sub-voxel shift picked for a few
+  voxels. Pass ``device='cpu'`` for the previous results.
+
 **Workflows**
 
 - ``dipy_denoise_mppca``, ``dipy_denoise_lpca`` and ``dipy_denoise`` take
@@ -98,6 +105,10 @@ DIPY 1.13.0 changes
   original values. The workflow exits with an error when the number of mask
   files differs from the number of input volumes, or when a mask does not match
   the spatial shape of its input volume.
+
+- ``dipy_gibbs_ringing`` takes ``--device`` (``auto``, ``cpu`` or ``webgpu``),
+  as ``gibbs_removal``. The default ``auto`` uses a GPU when one is available;
+  pass ``--device cpu`` for the results of previous releases.
 
 - ``dipy_reslice`` (``ResliceFlow``) changed how it picks the voxel size when
   ``--new_vox_size`` is not given. The old rule interpolated between the two

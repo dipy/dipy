@@ -41,6 +41,12 @@ threads that helps depends on the CPU of the computer, so users are expected
 to set an appropriate value based on their platform. Set ``num_processes`` to
 ``-1`` to use all available cores.
 
+By default (``--device auto``), the correction runs on the GPU when the
+``wgpu`` package finds one, and on the CPU otherwise; ``num_processes`` only
+applies to the CPU. Pass ``--device cpu`` to get exactly the results of the CPU
+implementation: the GPU computes in single precision, which can change the
+correction of a few voxels slightly.
+
 To run the Gibbs unringing on the data it suffices to execute the
 ``dipy_gibbs_ringing`` command, e.g.::
 

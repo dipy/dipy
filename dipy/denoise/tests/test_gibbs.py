@@ -4,10 +4,12 @@ from numpy.testing import (
     assert_allclose,
     assert_array_almost_equal,
     assert_array_equal,
+    assert_array_less,
     assert_raises,
 )
 import pytest
 
+from dipy.accel.webgpu import default_device, have_wgpu
 from dipy.denoise.gibbs import (
     _gibbs_removal_1d,
     _gibbs_removal_2d,
@@ -60,17 +62,27 @@ def test_parallel():
     input_4d = np.stack([input_3d, input_3d], axis=3)
 
     # Test 3d case
-    output_3d_parallel = gibbs_removal(input_3d, inplace=False, num_processes=2)
-    output_3d_no_parallel = gibbs_removal(input_3d, inplace=False, num_processes=1)
+    output_3d_parallel = gibbs_removal(
+        input_3d, inplace=False, num_processes=2, device="cpu"
+    )
+    output_3d_no_parallel = gibbs_removal(
+        input_3d, inplace=False, num_processes=1, device="cpu"
+    )
     assert_array_almost_equal(output_3d_parallel, output_3d_no_parallel)
 
     # Test 4d case
-    output_4d_parallel = gibbs_removal(input_4d, inplace=False, num_processes=2)
-    output_4d_no_parallel = gibbs_removal(input_4d, inplace=False, num_processes=1)
+    output_4d_parallel = gibbs_removal(
+        input_4d, inplace=False, num_processes=2, device="cpu"
+    )
+    output_4d_no_parallel = gibbs_removal(
+        input_4d, inplace=False, num_processes=1, device="cpu"
+    )
     assert_array_almost_equal(output_4d_parallel, output_4d_no_parallel)
 
     # Test num_processes=None case
-    output_4d_all_cpu = gibbs_removal(input_4d, inplace=False, num_processes=None)
+    output_4d_all_cpu = gibbs_removal(
+        input_4d, inplace=False, num_processes=None, device="cpu"
+    )
     assert_array_almost_equal(output_4d_all_cpu, output_4d_no_parallel)
 
 
@@ -109,7 +121,7 @@ def test_gibbs_2d():
     assert_(diff_raw > diff_cor)
 
     # Test if gibbs_removal works for 2D data
-    image_cor2 = gibbs_removal(image_gibbs, inplace=False)
+    image_cor2 = gibbs_removal(image_gibbs, inplace=False, device="cpu")
     assert_array_almost_equal(image_cor2, image_cor)
 
 
@@ -126,8 +138,8 @@ def test_gibbs_stack_matches_slices(dtype):
 def test_gibbs_threads_do_not_change_results(rng):
     vol = rng.random((64, 64, 70), dtype=np.float32)  # two stacks of slices
     assert_array_equal(
-        gibbs_removal(vol, inplace=False, num_processes=2),
-        gibbs_removal(vol, inplace=False, num_processes=3),
+        gibbs_removal(vol, inplace=False, num_processes=2, device="cpu"),
+        gibbs_removal(vol, inplace=False, num_processes=3, device="cpu"),
     )
 
 
@@ -144,7 +156,7 @@ def test_gibbs_3d():
     image3d[:, :, 0] = image_gibbs
     image3d[:, :, 1] = image_gibbs
 
-    image3d_cor = gibbs_removal(image3d, slice_axis=2)
+    image3d_cor = gibbs_removal(image3d, slice_axis=2, device="cpu")
     assert_array_almost_equal(image3d_cor[:, :, 0], image_cor)
     assert_array_almost_equal(image3d_cor[:, :, 1], image_cor)
 
@@ -156,7 +168,7 @@ def test_gibbs_4d():
     image4d[:, :, 0, 1] = image_gibbs
     image4d[:, :, 1, 1] = image_gibbs
 
-    image4d_cor = gibbs_removal(image4d)
+    image4d_cor = gibbs_removal(image4d, device="cpu")
     assert_array_almost_equal(image4d_cor[:, :, 0, 0], image_cor)
     assert_array_almost_equal(image4d_cor[:, :, 1, 0], image_cor)
     assert_array_almost_equal(image4d_cor[:, :, 0, 1], image_cor)
@@ -166,13 +178,13 @@ def test_gibbs_4d():
 def test_swapped_gibbs_2d():
     # 2D case: In this case slice_axis is a dummy variable. Since data is
     # already a single 2D image, to axis swapping is required
-    image_cor0 = gibbs_removal(image_gibbs, slice_axis=0, inplace=False)
+    image_cor0 = gibbs_removal(image_gibbs, slice_axis=0, inplace=False, device="cpu")
     assert_array_almost_equal(image_cor0, image_cor)
 
-    image_cor1 = gibbs_removal(image_gibbs, slice_axis=1, inplace=False)
+    image_cor1 = gibbs_removal(image_gibbs, slice_axis=1, inplace=False, device="cpu")
     assert_array_almost_equal(image_cor1, image_cor)
 
-    image_cor2 = gibbs_removal(image_gibbs, slice_axis=2, inplace=False)
+    image_cor2 = gibbs_removal(image_gibbs, slice_axis=2, inplace=False, device="cpu")
     assert_array_almost_equal(image_cor2, image_cor)
 
 
@@ -181,7 +193,7 @@ def test_swapped_gibbs_3d():
     image3d[:, 0, :] = image_gibbs
     image3d[:, 1, :] = image_gibbs
 
-    image3d_cor = gibbs_removal(image3d, slice_axis=1)
+    image3d_cor = gibbs_removal(image3d, slice_axis=1, device="cpu")
     assert_array_almost_equal(image3d_cor[:, 0, :], image_cor)
     assert_array_almost_equal(image3d_cor[:, 1, :], image_cor)
 
@@ -189,7 +201,7 @@ def test_swapped_gibbs_3d():
     image3d[0, :, :] = image_gibbs
     image3d[1, :, :] = image_gibbs
 
-    image3d_cor = gibbs_removal(image3d, slice_axis=0)
+    image3d_cor = gibbs_removal(image3d, slice_axis=0, device="cpu")
     assert_array_almost_equal(image3d_cor[0, :, :], image_cor)
     assert_array_almost_equal(image3d_cor[1, :, :], image_cor)
 
@@ -201,7 +213,7 @@ def test_swapped_gibbs_4d():
     image4d[0, :, :, 1] = image_gibbs
     image4d[1, :, :, 1] = image_gibbs
 
-    image4d_cor = gibbs_removal(image4d, slice_axis=0)
+    image4d_cor = gibbs_removal(image4d, slice_axis=0, device="cpu")
     assert_array_almost_equal(image4d_cor[0, :, :, 0], image_cor)
     assert_array_almost_equal(image4d_cor[1, :, :, 0], image_cor)
     assert_array_almost_equal(image4d_cor[0, :, :, 1], image_cor)
@@ -285,3 +297,44 @@ def test_non_square_image():
     diff_raw = np.mean(abs(img_gibbs - img_gt))
     diff_cor = np.mean(abs(img_cor - img_gt))
     assert_(diff_raw > diff_cor)
+
+
+@pytest.fixture(scope="module")
+def webgpu():
+    if not have_wgpu:
+        pytest.skip("wgpu not installed")
+    try:
+        default_device()
+    except RuntimeError as e:
+        pytest.skip(str(e))
+
+
+@pytest.mark.parametrize("slice_axis", [0, 2])
+def test_gibbs_webgpu_matches_cpu(webgpu, slice_axis):
+    image = image_gibbs[:, 3:]
+    vol = np.stack([image, 2 * image[::-1], 3 * image[:, ::-1]], axis=slice_axis)
+    vol = np.stack([vol, vol + 1], axis=3)
+    cpu = gibbs_removal(vol, slice_axis=slice_axis, inplace=False, device="cpu")
+    gpu = gibbs_removal(vol, slice_axis=slice_axis, inplace=False, device="webgpu")
+    # float32 rounding can flip the shift picked for a near tie
+    diff = np.abs(gpu - cpu) / np.abs(cpu).max()
+    assert_array_less(np.median(diff), 1e-5)
+    assert_array_less(np.percentile(diff, 99), 1e-3)
+
+
+def test_gibbs_webgpu_2d(webgpu):
+    image_gpu = gibbs_removal(image_gibbs, inplace=False, device="webgpu")
+    assert_allclose(image_gpu, image_cor, atol=1e-2)
+
+
+def test_gibbs_device_errors():
+    assert_raises(ValueError, gibbs_removal, image_gibbs, device="cuda")
+    assert_raises(ValueError, gibbs_removal, np.ones((8, 513)), device="webgpu")
+
+
+def test_gibbs_auto_uses_cpu_for_large_images():
+    image = np.tile(image_gibbs[:8], (1, 6))[:, :520]
+    assert_array_equal(
+        gibbs_removal(image, inplace=False),
+        gibbs_removal(image, inplace=False, device="cpu"),
+    )
