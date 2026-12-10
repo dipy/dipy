@@ -28,6 +28,19 @@ DIPY 1.13.0 changes
 
       from dipy.utils.deprecator import warning_for_keywords
 
+- ``dipy.utils.parallel``, ``dipy.utils.multiproc`` and ``dipy.utils.omp`` moved
+  to ``dipy.accel.parallel``, ``dipy.accel.multiproc`` and ``dipy.accel.omp``.
+  Their public functions still resolve from the old modules, but using them raises
+  a ``DeprecationWarning`` and the old modules are removed in 1.15. Cython code
+  must ``cimport`` ``set_num_threads`` and ``restore_default_num_threads`` from
+  ``dipy.accel.omp``::
+
+      from dipy.utils.parallel import paramap  # deprecated
+
+  becomes::
+
+      from dipy.accel.parallel import paramap
+
 **Align**
 
 - ``dipy.align.reslice.reslice`` now takes ``new_zooms`` as an optional

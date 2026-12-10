@@ -25,6 +25,7 @@ python_sources = [
   'test_deprecator.py',
   'test_histeq.py',
   'test_logging.py',
+  'test_moved_to_accel.py',
   'test_optpkg.py',
   'test_tractogram.py',
   'test_tripwire.py',
