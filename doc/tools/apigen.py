@@ -18,11 +18,12 @@ is an MIT-licensed project.
 """
 
 import ast
+from functools import partial
 from importlib import import_module
-from inspect import getmodule, ismethod
+from inspect import getmodule, ismethod, isroutine
 import os
 import re
-from types import BuiltinFunctionType, FunctionType
+from types import BuiltinFunctionType, FunctionType, ModuleType
 
 # suppress print statements (warnings for empty files)
 DEBUG = True
@@ -91,6 +92,7 @@ class ApiDocWriter:
         self.module_skip_patterns = module_skip_patterns
         self.object_skip_patterns = object_skip_patterns
         self.other_defines = other_defines
+        self._parsing_all = set()
 
     def get_package_name(self):
         return self._package_name
@@ -286,6 +288,10 @@ class ApiDocWriter:
                         print(n.targets[0])
                         print(str(e))
 
+            is_package = os.path.basename(mod.__file__) == "__init__.py"
+            if is_package and not (functions or classes or constants):
+                functions, classes, constants = self._parse_all(mod, pat)
+
             return functions, classes, constants
         else:
             # find all public objects in the module.
@@ -417,6 +423,79 @@ class ApiDocWriter:
 
         return head, body
 
+    def _parse_all(self, mod, pat):
+        """Classify the names a module re-exports through ``__all__``.
+
+        Used for packages whose ``__init__.py`` only imports from submodules,
+        so that their public API is documented under the name callers import
+        rather than under the private module where the objects are defined.
+
+        Parameters
+        ----------
+        mod : module
+            The imported module.
+        pat : compiled regexp
+            The ``object_skip_patterns`` matcher.
+
+        Returns
+        -------
+        functions : list of str
+        classes : list of str
+        constants : list of str
+
+        """
+        functions = []
+        classes = []
+        constants = []
+        self._parsing_all.add(mod.__name__)
+        try:
+            for name in getattr(mod, "__all__", []):
+                if name.startswith("_") or pat.search(name):
+                    continue
+                obj = getattr(mod, name, None)
+                if obj is None or isinstance(obj, ModuleType):
+                    continue
+                home = getattr(obj.func if isinstance(obj, partial) else obj,
+                               "__module__", None)
+                if isinstance(home, str):
+                    if not (home == self.package_name
+                            or home.startswith(f"{self.package_name}.")):
+                        continue
+                    if self._documents(home, getattr(obj, "__name__", name)):
+                        continue
+                if isinstance(obj, type):
+                    classes.append(name)
+                elif isroutine(obj) or isinstance(obj, partial):
+                    functions.append(name)
+                else:
+                    constants.append(name)
+        finally:
+            self._parsing_all.discard(mod.__name__)
+        return functions, classes, constants
+
+    def _documents(self, uri, name):
+        """Return True if the page generated for module *uri* documents *name*.
+
+        Parameters
+        ----------
+        uri : str
+            Dotted module name.
+        name : str
+            Object name to look for on that module's page.
+
+        Returns
+        -------
+        bool
+            False when *uri* gets no page (private, or removed by a skip
+            pattern), when its parser does not emit *name*, or when *uri* is
+            the module currently being classified.
+
+        """
+        if uri in self._parsing_all or uri not in self.discover_modules():
+            return False
+        functions, classes, constants = self._parse_module_with_import(uri)
+        return name in functions or name in classes or name in constants
+
     def _survives_exclude(self, matchstr, match_type):
         r"""Return True if *matchstr* does not match patterns.
 
@@ -498,7 +577,11 @@ class ApiDocWriter:
             for subpkg_name in dirnames + filenames:
                 package_uri = ".".join((root_uri, subpkg_name))
                 package_path = self._uri2path(package_uri)
-                if package_path and self._survives_exclude(package_uri, "package"):
+                if (
+                    package_path
+                    and self._survives_exclude(package_uri, "package")
+                    and self._survives_exclude(package_uri, "module")
+                ):
                     modules.append(package_uri)
 
         return sorted(modules)
