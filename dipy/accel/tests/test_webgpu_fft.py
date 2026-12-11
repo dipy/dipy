@@ -6,7 +6,7 @@ import pytest
 import scipy.fft
 
 from dipy.accel import webgpu_fft
-from dipy.accel.webgpu import default_device
+from dipy.accel.webgpu import default_device, wgpu
 
 LENGTHS = (1, 2, 3, 5, 8, 12, 30, 96, 127, 145, 174, 256, 512)
 
@@ -37,6 +37,68 @@ def test_factorize(n):
     radices = webgpu_fft.factorize(n)
     npt.assert_equal(math.prod(radices), n)
     npt.assert_(all(r == 4 or all(r % d for d in range(2, r)) for r in radices))
+
+
+@pytest.mark.parametrize(
+    "shape, axis, expected",
+    [((4, 5, 6), 0, (30, 30)), ((4, 5, 6), 1, (24, 6)), ((4, 5, 6), -1, (20, 1))],
+)
+def test_line_params(shape, axis, expected):
+    npt.assert_equal(webgpu_fft.line_params(shape, axis), expected)
+
+
+@pytest.mark.parametrize(
+    "n, expected", [(1, 32), (32, 32), (33, 64), (145, 160), (256, 256), (512, 256)]
+)
+def test_workgroup_size(n, expected):
+    npt.assert_equal(webgpu_fft.workgroup_size(n), expected)
+
+
+@pytest.mark.parametrize("n", [2, 7, 512])
+def test_twiddles(n):
+    actual = webgpu_fft.twiddles(n)
+    npt.assert_equal(actual.dtype, np.complex64)
+    npt.assert_allclose(actual, scipy.fft.fft(np.eye(n)[1]), atol=1e-6)
+
+
+@pytest.mark.parametrize("n", [1, 8, 12, 145])
+def test_stockham_wgsl(n):
+    code, result = webgpu_fft.stockham_wgsl(n)
+    stages = len(webgpu_fft.factorize(n))
+    npt.assert_equal(code.count("workgroupBarrier();"), stages)
+    npt.assert_equal(result, f"buf{stages % 2}")
+
+
+def test_twiddle_buffer(device):
+    buffer = webgpu_fft.twiddle_buffer(device, 12)
+    npt.assert_(webgpu_fft.twiddle_buffer(device, 12) is buffer)
+    npt.assert_equal(buffer.size, 12 * 8)
+
+
+@pytest.mark.parametrize("inverse", [False, True])
+def test_encode_fft_pair_magnitude(device, inverse):
+    rng = np.random.default_rng(2)
+    a, b = (rng.standard_normal((3, 12)).astype(np.float32) for _ in range(2))
+    usage = wgpu.BufferUsage.STORAGE
+    src = tuple(device.create_buffer_with_data(data=v, usage=usage) for v in (a, b))
+    dst = device.create_buffer(size=a.nbytes, usage=usage | wgpu.BufferUsage.COPY_SRC)
+    encoder = device.create_command_encoder()
+    webgpu_fft.encode_fft(
+        encoder,
+        src,
+        dst,
+        device=device,
+        shape=a.shape,
+        axis=1,
+        inverse=inverse,
+        scale=0.5,
+        magnitude=True,
+    )
+    device.queue.submit([encoder.finish()])
+    actual = np.frombuffer(device.queue.read_buffer(dst), np.float32).reshape(a.shape)
+    z = a + 1j * b
+    spectrum = 12 * scipy.fft.ifft(z, axis=1) if inverse else scipy.fft.fft(z, axis=1)
+    _assert_close(actual, 0.5 * np.abs(spectrum))
 
 
 @pytest.mark.parametrize("n", LENGTHS)
