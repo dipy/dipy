@@ -1,7 +1,14 @@
 import numpy.testing as npt
 import pytest
 
-from dipy.accel.webgpu import have_wgpu, is_software_adapter, request_device, wgpu
+from dipy.accel.webgpu import (
+    default_device,
+    find_device,
+    have_wgpu,
+    is_software_adapter,
+    request_device,
+    wgpu,
+)
 
 needs_wgpu = pytest.mark.skipif(not have_wgpu, reason="wgpu not installed")
 
@@ -63,3 +70,19 @@ def test_request_device_rejects_software():
     if not is_software_adapter(_adapter()):
         pytest.skip("default adapter is a hardware GPU")
     npt.assert_raises(RuntimeError, request_device)
+
+
+@needs_wgpu
+def test_find_device():
+    _adapter()
+    npt.assert_(find_device(features=("dipy-no-such-feature",)) is None)
+    npt.assert_(find_device(allow_software=True) is not None)
+
+
+@needs_wgpu
+def test_default_device_is_shared():
+    device = default_device(required=False)
+    if device is None:
+        npt.assert_raises(RuntimeError, default_device)
+    else:
+        npt.assert_(default_device() is device)

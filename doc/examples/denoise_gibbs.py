@@ -183,6 +183,11 @@ data_slices = data[:, :, 40:42, :]
 data_corrected = gibbs_removal(data_slices, slice_axis=2, num_processes=-1)
 
 ###############################################################################
+# With the default ``device="auto"``, the correction runs on the GPU when the
+# ``wgpu`` package finds one, and ``num_processes`` is then not used. Set
+# ``device="cpu"`` to run it on the CPU, in double precision for float64 data.
+
+###############################################################################
 # Due to the high dimensionality of diffusion-weighted data, we recommend
 # that you specify which is the axis of data matrix that corresponds to
 # different slices in the above step. This is done by using the optional

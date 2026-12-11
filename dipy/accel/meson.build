@@ -22,6 +22,7 @@ python_sources = [
   'multiproc.py',
   'parallel.py',
   'webgpu.py',
+  'webgpu_fft.py',
   ]
 
 py3.install_sources(

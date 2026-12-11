@@ -5,6 +5,9 @@ import numpy as np
 import scipy.fft
 
 from dipy.accel.multiproc import determine_num_processes
+from dipy.accel.webgpu import default_device
+from dipy.accel.webgpu_fft import MAX_LENGTH
+from dipy.denoise.gibbs_webgpu import gibbs_removal_webgpu
 from dipy.utils.deprecator import warning_for_keywords
 
 _fft = scipy.fft
@@ -14,6 +17,8 @@ _fft = scipy.fft
 # memory of a chunk (about 20 arrays of its size) and to give several chunks
 # per volume. float64 stacks hold half the voxels of float32 ones.
 _CHUNK_BYTES = 2**20
+
+_SHIFTS = np.linspace(0.02, 0.9, num=45)
 
 
 def _tv_last_axis(x, ptv, ntv, *, pad, diff):
@@ -118,7 +123,7 @@ def _gibbs_removal_1d(x, *, axis=0, n_points=3):
     """
     dtype_float = np.promote_types(x.real.dtype, np.float32)
 
-    ssamp = np.linspace(0.02, 0.9, num=45, dtype=dtype_float)
+    ssamp = _SHIFTS.astype(dtype_float)
 
     xs = x.copy() if axis else np.swapaxes(x, -1, -2).copy()
     if xs.dtype.kind == "u":
@@ -271,7 +276,9 @@ def _gibbs_removal_chunk(sl, *, vol, n_points, G0, G1):
 
 
 @warning_for_keywords()
-def gibbs_removal(vol, *, slice_axis=2, n_points=3, inplace=True, num_processes=1):
+def gibbs_removal(
+    vol, *, slice_axis=2, n_points=3, inplace=True, num_processes=1, device="auto"
+):
     """Suppresses Gibbs ringing artefacts of images volumes.
 
     See :footcite:p:`Kellner2016` and :footcite:p:`NetoHenriques2018` for
@@ -293,6 +300,9 @@ def gibbs_removal(vol, *, slice_axis=2, n_points=3, inplace=True, num_processes=
         3D or 4D `data` arrays. If < 0 the maximal number of cores minus
         ``num_processes + 1`` is used (enter -1 to use as many cores as
         possible). 0 raises an error.
+    device : {'auto', 'cpu', 'webgpu'}, optional
+        'webgpu': GPU, float32, real images up to 512 voxels per side;
+        'auto': 'webgpu' when a GPU is available and it applies, else 'cpu'.
 
     Returns
     -------
@@ -321,6 +331,9 @@ def gibbs_removal(vol, *, slice_axis=2, n_points=3, inplace=True, num_processes=
     if not isinstance(inplace, bool):
         raise TypeError("inplace must be a boolean.")
 
+    if device not in ("auto", "cpu", "webgpu"):
+        raise ValueError(f"device must be 'auto', 'cpu' or 'webgpu', got {device!r}.")
+
     num_processes = determine_num_processes(num_processes)
 
     # check the axis corresponding to different slices
@@ -346,6 +359,9 @@ def gibbs_removal(vol, *, slice_axis=2, n_points=3, inplace=True, num_processes=
 
     # Produce weighting functions for 2D Gibbs removal
     shap = vol.shape
+    if device == "auto":
+        fits = max(shap[-2:]) <= MAX_LENGTH and not np.iscomplexobj(vol)
+        device = "webgpu" if fits and default_device(required=False) else "cpu"
     G0, G1 = _weights(shap[-2:])
 
     # Copy data if not inplace
@@ -353,7 +369,12 @@ def gibbs_removal(vol, *, slice_axis=2, n_points=3, inplace=True, num_processes=
         vol = vol.copy()
 
     # Run Gibbs removal of 2D images
-    if nd == 2:
+    if device == "webgpu":
+        stack = vol[None] if nd == 2 else vol
+        stack[...] = gibbs_removal_webgpu(
+            stack, G0=G0, G1=G1, shifts=_SHIFTS, n_points=n_points
+        )
+    elif nd == 2:
         vol[:, :] = _gibbs_removal_2d(vol, n_points=n_points, G0=G0, G1=G1)
     else:
         n_slices = shap[0]

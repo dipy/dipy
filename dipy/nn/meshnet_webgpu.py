@@ -12,7 +12,7 @@ import struct
 
 import numpy as np
 
-from dipy.accel.webgpu import have_wgpu, request_device, wgpu
+from dipy.accel.webgpu import find_device, wgpu
 from dipy.nn.meshnet import pack_meshnet_kernels
 
 STRIDE = 16
@@ -305,14 +305,7 @@ def webgpu_device(*, allow_software=False):
         The device, or None if ``wgpu`` is not installed or no suitable
         adapter was found.
     """
-    if not have_wgpu:
-        return None
-    try:
-        return request_device(
-            optional_features=("shader-f16",), allow_software=allow_software
-        )
-    except (RuntimeError, wgpu.GPUError):
-        return None
+    return find_device(optional_features=("shader-f16",), allow_software=allow_software)
 
 
 def meshnet_forward_webgpu(
