@@ -55,7 +55,6 @@ var<workgroup> buf1: array<vec2<f32>, N>;
 var<workgroup> lut: array<vec2<f32>, N>;
 // lines shifted by +s in [0, N), by -s in [N, 2N)
 var<workgroup> img: array<f32, 2u * N>;
-var<workgroup> nyquist: f32;
 """
     + WGSL_CMUL
     + """
@@ -104,6 +103,8 @@ fn gibbs_lines(
   }
   workgroupBarrier();
 @FORWARD@
+  // read by every thread rather than shared, to fit N = 512 in 16 KiB
+  let nyquist = @SPECTRUM@[N / 2u].x;
   // enforce the Hermitian symmetry of the spectrum of a real line, so that
   // the inverse transforms of its shifted copies are exactly real
   for (var q = 0u; q < TPT; q++) {
@@ -112,9 +113,6 @@ fn gibbs_lines(
       let a = @SPECTRUM@[t];
       let b = @SPECTRUM@[(N - t) % N];
       spec[q] = 0.5 * vec2<f32>(a.x + b.x, a.y - b.y);
-      if (EVEN && t == N / 2u) {
-        nyquist = spec[q].x;
-      }
       let v = tv(0u, t);
       tvp[q] = v;
       tvn[q] = v;
@@ -311,7 +309,14 @@ def gibbs_removal_webgpu(stack, *, G0, G1, shifts, n_points, device=None):
     Returns
     -------
     corrected : ndarray (S, M, N) of float32
+
+    Raises
+    ------
+    TypeError
+        If ``stack`` is complex.
     """
+    if np.iscomplexobj(stack):
+        raise TypeError("WebGPU Gibbs ringing removal needs real images.")
     n_slices, m, n = stack.shape
     check_length(m)
     check_length(n)

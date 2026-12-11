@@ -757,8 +757,8 @@ class GibbsRingingFlow(Workflow):
             ``num_processes + 1`` is used (enter -1 to use as many cores as
             possible). 0 raises an error.
         device : string, optional
-            'cpu', 'webgpu' (GPU, float32, images up to 512 voxels per side) or
-            'auto' ('webgpu' when available and the images fit, else 'cpu').
+            'cpu', 'webgpu' (GPU, float32, real images up to 512 voxels per
+            side) or 'auto' ('webgpu' when available and it applies, else 'cpu').
         out_dir : string or Path, optional
             Output directory.
         out_unring : string, optional

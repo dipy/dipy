@@ -93,8 +93,8 @@ DIPY 1.13.0 changes
 
 - ``gibbs_removal`` takes a ``device`` keyword: ``'auto'`` (default), ``'cpu'``
   or ``'webgpu'``. ``'auto'`` runs the correction on the GPU through WebGPU when
-  the ``wgpu`` package finds one and the images have at most 512 voxels per
-  side, in single precision. Results then differ slightly from previous
+  the ``wgpu`` package finds one and the images are real with at most 512 voxels
+  per side, in single precision. Results then differ slightly from previous
   releases: float32 rounding can change the sub-voxel shift picked for a few
   voxels. Pass ``device='cpu'`` for the previous results.
 

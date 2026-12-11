@@ -330,10 +330,15 @@ def test_gibbs_webgpu_2d(webgpu):
 def test_gibbs_device_errors():
     assert_raises(ValueError, gibbs_removal, image_gibbs, device="cuda")
     assert_raises(ValueError, gibbs_removal, np.ones((8, 513)), device="webgpu")
+    assert_raises(TypeError, gibbs_removal, image_gibbs + 1j, device="webgpu")
 
 
-def test_gibbs_auto_uses_cpu_for_large_images():
-    image = np.tile(image_gibbs[:8], (1, 6))[:, :520]
+@pytest.mark.parametrize("case", ["large", "complex"])
+def test_gibbs_auto_uses_cpu(case):
+    if case == "large":
+        image = np.tile(image_gibbs[:8], (1, 6))[:, :520]
+    else:
+        image = image_gibbs * np.exp(0.5j)
     assert_array_equal(
         gibbs_removal(image, inplace=False),
         gibbs_removal(image, inplace=False, device="cpu"),

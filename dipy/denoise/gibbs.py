@@ -301,8 +301,8 @@ def gibbs_removal(
         ``num_processes + 1`` is used (enter -1 to use as many cores as
         possible). 0 raises an error.
     device : {'auto', 'cpu', 'webgpu'}, optional
-        'webgpu': GPU, float32, images up to 512 voxels per side; 'auto':
-        'webgpu' when a GPU is available and the images fit, else 'cpu'.
+        'webgpu': GPU, float32, real images up to 512 voxels per side;
+        'auto': 'webgpu' when a GPU is available and it applies, else 'cpu'.
 
     Returns
     -------
@@ -360,7 +360,7 @@ def gibbs_removal(
     # Produce weighting functions for 2D Gibbs removal
     shap = vol.shape
     if device == "auto":
-        fits = max(shap[-2:]) <= MAX_LENGTH
+        fits = max(shap[-2:]) <= MAX_LENGTH and not np.iscomplexobj(vol)
         device = "webgpu" if fits and default_device(required=False) else "cpu"
     G0, G1 = _weights(shap[-2:])
 
