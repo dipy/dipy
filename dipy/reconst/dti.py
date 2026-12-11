@@ -1299,7 +1299,7 @@ class TensorFit:
             evals = self.evals
             evecs = self.evecs
         lower = 4 * np.pi * np.sqrt(np.prod(evals, -1))
-        projection = np.dot(sphere.vertices, evecs)
+        projection = np.tensordot(sphere.vertices, evecs, axes=(-1, -2))
         projection /= np.sqrt(evals)
         result = ((vector_norm(projection) ** -3) / lower).T
         if len(self.evals.shape) > 1:
