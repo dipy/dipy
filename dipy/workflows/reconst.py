@@ -27,6 +27,7 @@ from dipy.io.peaks import (
     niftis_to_pam,
     pam_to_niftis,
     save_pam,
+    save_sh_coeffs,
     tensor_to_pam,
 )
 from dipy.io.utils import nifti1_symmat
@@ -68,6 +69,7 @@ from dipy.reconst.shm import (
     anisotropic_power,
     normalize_data,
     order_from_ncoef,
+    sf_to_sh,
     smooth_pinv,
     sph_harm_lookup,
 )
@@ -102,6 +104,7 @@ class ReconstMAPMRIFlow(Workflow):
         min_separation_angle=25,
         npeaks=5,
         normalize_peaks=False,
+        sh_order_max=8,
         extract_pam_values=False,
         out_dir="",
         out_rtop="rtop.nii.gz",
@@ -114,6 +117,7 @@ class ReconstMAPMRIFlow(Workflow):
         out_perng="perng.nii.gz",
         out_parng="parng.nii.gz",
         out_pam="mapmri_peaks.pam5",
+        out_shm="shm.nii.gz",
         out_peaks_dir="mapmri_peaks_dirs.nii.gz",
         out_peaks_values="mapmri_peaks_values.nii.gz",
         out_peaks_indices="mapmri_peaks_indices.nii.gz",
@@ -175,6 +179,8 @@ class ReconstMAPMRIFlow(Workflow):
             Maximum number of peaks found.
         normalize_peaks : bool, optional
             If true, all peak values are calculated relative to `max(odf)`.
+        sh_order_max : int, optional
+            Spherical harmonics order (l) of the saved ODF coefficients.
         extract_pam_values : bool, optional
             Save or not to save pam volumes as single nifti files.
         out_dir : string or Path, optional
@@ -199,6 +205,8 @@ class ReconstMAPMRIFlow(Workflow):
             Name of the Non-Gaussianity parallel to be saved.
         out_pam : string, optional
             Name of the peaks volume to be saved.
+        out_shm : string, optional
+            Name of the spherical harmonics volume to be saved.
         out_peaks_dir : string, optional
             Name of the peaks directions volume to be saved.
         out_peaks_values : string, optional
@@ -222,6 +230,7 @@ class ReconstMAPMRIFlow(Workflow):
             out_perng,
             out_parng,
             opam,
+            oshm,
             opeaks_dir,
             opeaks_values,
             opeaks_indices,
@@ -331,6 +340,9 @@ class ReconstMAPMRIFlow(Workflow):
                 affine, peak_dirs, peak_values, peak_indices, odf=odf, sphere=sphere
             )
             save_pam(opam, pam)
+            save_sh_coeffs(
+                oshm, sf_to_sh(odf, sphere, sh_order_max=sh_order_max), affine
+            )
 
             if extract_pam_values:
                 pam_to_niftis(
@@ -991,13 +1003,14 @@ class ReconstDsiFlow(Workflow):
             peaks_dsi.affine = affine
 
             save_pam(opam, peaks_dsi)
+            save_sh_coeffs(oshm, peaks_dsi.shm_coeff, affine)
 
             logger.info("DSI computation completed.")
 
             if extract_pam_values:
                 pam_to_niftis(
                     peaks_dsi,
-                    fname_shm=oshm,
+                    fname_shm=None,
                     fname_peaks_dir=opeaks_dir,
                     fname_peaks_values=opeaks_values,
                     fname_peaks_indices=opeaks_indices,
@@ -1383,13 +1396,14 @@ class ReconstCSDFlow(Workflow):
             peaks_csd.affine = affine
 
             save_pam(opam, peaks_csd)
+            save_sh_coeffs(oshm, peaks_csd.shm_coeff, affine)
 
             logger.info("CSD computation completed.")
 
             if extract_pam_values:
                 pam_to_niftis(
                     peaks_csd,
-                    fname_shm=oshm,
+                    fname_shm=None,
                     fname_peaks_dir=opeaks_dir,
                     fname_peaks_values=opeaks_values,
                     fname_peaks_indices=opeaks_indices,
@@ -1607,13 +1621,14 @@ class ReconstQBallBaseFlow(Workflow):
             peaks_qballbase.affine = affine
 
             save_pam(opam, peaks_qballbase)
+            save_sh_coeffs(oshm, peaks_qballbase.shm_coeff, affine)
 
             logger.info(f"Finished {method.upper()} {dwi}")
 
             if extract_pam_values:
                 pam_to_niftis(
                     peaks_qballbase,
-                    fname_shm=oshm,
+                    fname_shm=None,
                     fname_peaks_dir=opeaks_dir,
                     fname_peaks_values=opeaks_values,
                     fname_peaks_indices=opeaks_indices,
@@ -2306,11 +2321,12 @@ class ReconstRUMBAFlow(Workflow):
             rumba_peaks.affine = affine
 
             save_pam(opam, rumba_peaks)
+            save_sh_coeffs(oshm, rumba_peaks.shm_coeff, affine)
 
             if extract_pam_values:
                 pam_to_niftis(
                     rumba_peaks,
-                    fname_shm=oshm,
+                    fname_shm=None,
                     fname_peaks_dir=opeaks_dir,
                     fname_peaks_values=opeaks_values,
                     fname_peaks_indices=opeaks_indices,
@@ -2531,13 +2547,14 @@ class ReconstSDTFlow(Workflow):
             peaks_sdt.affine = affine
 
             save_pam(opam, peaks_sdt)
+            save_sh_coeffs(oshm, peaks_sdt.shm_coeff, affine)
 
             logger.info("SDT computation completed.")
 
             if extract_pam_values:
                 pam_to_niftis(
                     peaks_sdt,
-                    fname_shm=oshm,
+                    fname_shm=None,
                     fname_peaks_dir=opeaks_dir,
                     fname_peaks_values=opeaks_values,
                     fname_peaks_indices=opeaks_indices,
@@ -2745,13 +2762,14 @@ class ReconstSFMFlow(Workflow):
             peaks_sfm.affine = affine
 
             save_pam(opam, peaks_sfm)
+            save_sh_coeffs(oshm, peaks_sfm.shm_coeff, affine)
 
             logger.info("SFM computation completed.")
 
             if extract_pam_values:
                 pam_to_niftis(
                     peaks_sfm,
-                    fname_shm=oshm,
+                    fname_shm=None,
                     fname_peaks_dir=opeaks_dir,
                     fname_peaks_values=opeaks_values,
                     fname_peaks_indices=opeaks_indices,
@@ -2948,13 +2966,14 @@ class ReconstGQIFlow(Workflow):
             peaks_gqi.affine = affine
 
             save_pam(opam, peaks_gqi)
+            save_sh_coeffs(oshm, peaks_gqi.shm_coeff, affine)
 
             logger.info("GQI computation completed.")
 
             if extract_pam_values:
                 pam_to_niftis(
                     peaks_gqi,
-                    fname_shm=oshm,
+                    fname_shm=None,
                     fname_peaks_dir=opeaks_dir,
                     fname_peaks_values=opeaks_values,
                     fname_peaks_indices=opeaks_indices,
@@ -3161,13 +3180,14 @@ class ReconstForecastFlow(Workflow):
             peaks_forecast.affine = affine
 
             save_pam(opam, peaks_forecast)
+            save_sh_coeffs(oshm, peaks_forecast.shm_coeff, affine)
 
             logger.info("FORECAST computation completed.")
 
             if extract_pam_values:
                 pam_to_niftis(
                     peaks_forecast,
-                    fname_shm=oshm,
+                    fname_shm=None,
                     fname_peaks_dir=opeaks_dir,
                     fname_peaks_values=opeaks_values,
                     fname_peaks_indices=opeaks_indices,
@@ -3519,6 +3539,7 @@ class ReconstForceFlow(Workflow):
         out_entropy="entropy.nii.gz",
         out_predicted_signal="predicted_signal.nii.gz",
         out_pam="peaks.pam5",
+        out_shm="shm.nii.gz",
         out_micro_uncertainty_dir="microstructure_uncertainty",
         out_micro_ambiguity_dir="microstructure_ambiguity",
     ):
@@ -3648,6 +3669,8 @@ class ReconstForceFlow(Workflow):
             Name of the predicted signal volume to be saved.
         out_pam : string, optional
             Name of the peaks file to be saved (in .pam5 format).
+        out_shm : string, optional
+            Name of the spherical harmonics volume to be saved.
         out_micro_uncertainty_dir : string, optional
             Name of the subdirectory for per-microstructure uncertainty maps
             (weighted IQR of posterior density, normalized by prior range).
@@ -3744,6 +3767,7 @@ class ReconstForceFlow(Workflow):
             oentropy,
             opredicted_signal,
             opeaks,
+            oshm,
             omicro_unc_dir,
             omicro_amb_dir,
         ) in io_it:
@@ -3801,6 +3825,10 @@ class ReconstForceFlow(Workflow):
             res_peaks = force_peaks(force_fit, mask=mask)
 
             save_pam(opeaks, res_peaks, affine=affine)
+            if res_peaks.shm_coeff is None:
+                logger.info("The FORCE library has no ODFs: SH coefficients not saved.")
+            else:
+                save_sh_coeffs(oshm, res_peaks.shm_coeff, affine)
 
             always_metrics = [
                 "fa",
@@ -4229,6 +4257,7 @@ class ReconstOdffpFlow(Workflow):
             )
             peaks.affine = affine
             save_pam(opam, peaks, affine=affine)
+            save_sh_coeffs(oshm, peaks.shm_coeff, affine)
             logger.info("ODF-FP matching completed.")
 
             # Microstructure of the matched fingerprints.
@@ -4249,7 +4278,6 @@ class ReconstOdffpFlow(Workflow):
             save_nifti(opredicted_signal, predicted.astype(np.float32), affine)
 
             if extract_pam_values:
-                save_nifti(oshm, peaks.shm_coeff, affine)
                 save_nifti(opeaks_dir, reshape_peaks_for_visualization(peaks), affine)
                 save_nifti(opeaks_values, peaks.peak_values, affine)
                 save_nifti(opeaks_indices, peaks.peak_indices, affine)

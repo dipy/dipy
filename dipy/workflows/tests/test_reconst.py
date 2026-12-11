@@ -1,6 +1,9 @@
+import json
 import logging
+import re
 import warnings
 
+import nibabel as nib
 import numpy as np
 import numpy.testing as npt
 import pytest
@@ -11,19 +14,29 @@ from dipy.io.gradients import read_bvals_bvecs
 from dipy.io.image import load_nifti, load_nifti_data, save_nifti
 from dipy.io.peaks import load_pam
 from dipy.reconst.shm import descoteaux07_legacy_msg, sph_harm_ind_list
+from dipy.sims.force import (
+    DEFAULT_FORCE_SEED,
+    DEFAULT_NUM_ODI_VALUES,
+    DEFAULT_ODI_RANGE,
+    get_default_diffusivity_config,
+)
 from dipy.sims.voxel import multi_tensor
+from dipy.testing.decorators import set_random_number_generator
 from dipy.utils.optpkg import optional_package
 from dipy.workflows.reconst import (
+    ReconstCSDFlow,
     ReconstForceFlow,
     ReconstForecastFlow,
     ReconstGQIFlow,
     ReconstOdffpFlow,
     ReconstPowermapFlow,
+    ReconstQBallBaseFlow,
     ReconstRUMBAFlow,
     ReconstSFMFlow,
 )
 
 _, has_sklearn, _ = optional_package("sklearn")
+_, has_ray, _ = optional_package("ray")
 logging.getLogger().setLevel(logging.INFO)
 
 
@@ -89,6 +102,33 @@ def test_reconst_forecast(tmp_path):
         reconst_flow_core(tmp_path, ReconstForecastFlow, use_multishell_data=True)
 
 
+@pytest.mark.parametrize("flow", [ReconstGQIFlow, ReconstCSDFlow, ReconstQBallBaseFlow])
+def test_reconst_default_sh_coeffs(tmp_path, flow):
+    """The SH coefficients are written by default, tagged as ODF SH."""
+    data_path, bval_path, bvec_path = get_fnames(name="small_64D")
+    volume, affine = load_nifti(data_path)
+    volume = volume[:5, :5, :5]
+    data_path = tmp_path / "tmp_data.nii.gz"
+    save_nifti(data_path, volume, affine)
+    mask_path = tmp_path / "tmp_mask.nii.gz"
+    save_nifti(mask_path, np.ones(volume.shape[:3], dtype=np.uint8), affine)
+
+    reconst_flow = flow()
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=descoteaux07_legacy_msg,
+            category=PendingDeprecationWarning,
+        )
+        reconst_flow.run(data_path, bval_path, bvec_path, mask_path, out_dir=tmp_path)
+
+    sh_img = nib.load(tmp_path / "shm.nii.gz")
+    npt.assert_equal(sh_img.header["intent_name"], b"dipy_odf_sh")
+    pam = load_pam(tmp_path / "peaks.pam5")
+    npt.assert_allclose(sh_img.get_fdata(), pam.shm_coeff, atol=1e-6)
+    assert not (tmp_path / "peaks_dirs.nii.gz").exists()
+
+
 def reconst_flow_core(tmp_path, flow, *, use_multishell_data=None, **kwargs):
     data_path, bval_path, bvec_path = get_fnames(name="small_64D")
     if use_multishell_data:
@@ -152,6 +192,7 @@ def reconst_flow_core(tmp_path, flow, *, use_multishell_data=None, **kwargs):
 
         shm_path = reconst_flow.last_generated_outputs["out_shm"]
         shm_data = load_nifti_data(shm_path)
+        npt.assert_equal(nib.load(shm_path).header["intent_name"], b"dipy_odf_sh")
         # Test that the number of coefficients is what you would expect
         # given the order of the sh basis:
         npt.assert_equal(
@@ -391,316 +432,206 @@ def test_reconst_powermap_edge_cases(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def _make_fake_simulations(n_gradients, *, n_sims=100):
-    """Build a minimal simulations dict for FORCE tests.
-
-    Parameters
-    ----------
-    n_gradients : int
-        Number of DWI gradients (determines signal length).
-    n_sims : int
-        Number of library entries.
-
-    Returns
-    -------
-    sims : dict
-        Minimal simulations dict accepted by FORCEModel._prepare_library.
-    """
-    rng = np.random.default_rng(42)
-    n_dirs = len(default_sphere.vertices)
-    sims = {
-        "signals": rng.random((n_sims, n_gradients)).astype(np.float32),
-        "fa": rng.random(n_sims).astype(np.float32),
-        "md": rng.random(n_sims).astype(np.float32) * 3e-3,
-        "rd": rng.random(n_sims).astype(np.float32) * 1e-3,
-        "wm_fraction": rng.random(n_sims).astype(np.float32),
-        "gm_fraction": rng.random(n_sims).astype(np.float32),
-        "csf_fraction": rng.random(n_sims).astype(np.float32),
-        "num_fibers": rng.integers(0, 3, n_sims).astype(np.float32),
-        "dispersion": rng.random(n_sims).astype(np.float32),
-        "nd": rng.random(n_sims).astype(np.float32),
-        "labels": rng.integers(0, 2, (n_sims, n_dirs)).astype(np.int8),
-        "fraction_array": rng.random((n_sims, 3)).astype(np.float32),
-    }
-    return sims
+_FORCE_NUM_SIMULATIONS = 100
+_FORCE_SHAPE = (3, 3, 2)
+_FORCE_METRICS = [
+    "fa",
+    "md",
+    "rd",
+    "wm_fraction",
+    "gm_fraction",
+    "csf_fraction",
+    "num_fibers",
+    "dispersion",
+    "nd",
+    "uncertainty",
+    "ambiguity",
+]
 
 
-def _make_fake_simulations_dki(n_gradients, *, n_sims=100):
-    """Like _make_fake_simulations but with DKI fields."""
-    sims = _make_fake_simulations(n_gradients, n_sims=n_sims)
-    rng = np.random.default_rng(99)
-    sims.update(
-        {
-            "ak": rng.random(n_sims).astype(np.float32),
-            "rk": rng.random(n_sims).astype(np.float32),
-            "mk": rng.random(n_sims).astype(np.float32),
-            "kfa": rng.random(n_sims).astype(np.float32),
-        }
-    )
-    return sims
+def _save_force_inputs(tmp_path, dwi, affine, bval_path, bvec_path):
+    """Save ``dwi`` and a full mask; return the positional arguments of the flow."""
+    dwi_path = tmp_path / "dwi.nii.gz"
+    mask_path = tmp_path / "mask.nii.gz"
+    save_nifti(dwi_path, dwi, affine)
+    save_nifti(mask_path, np.ones(dwi.shape[:3], dtype=np.uint8), affine)
+    return str(dwi_path), str(bval_path), str(bvec_path), str(mask_path)
 
 
-def _patch_generate(monkeypatch, fake_sims):
-    """Patch FORCEModel.generate to inject fake_sims without running simulations."""
-
-    def _fake_generate(self, **kwargs):
-        self.simulations = fake_sims
-        self._prepare_library()
-        return self
-
-    monkeypatch.setattr("dipy.reconst.force.FORCEModel.generate", _fake_generate)
+@pytest.fixture
+def force_registry(tmp_path, monkeypatch):
+    """Registry file of a FORCE library cache private to the test."""
+    home = tmp_path / "dipy_home"
+    home.mkdir()
+    monkeypatch.setenv("DIPY_HOME", str(home))
+    return home / "force_simulations" / "cache_registry.json"
 
 
-def test_reconst_force_basic(monkeypatch, tmp_path):
-    """ReconstForceFlow runs and produces expected output files."""
+@pytest.fixture
+def force_args(tmp_path, force_registry):
+    """Flow arguments for a small ``small_64D`` crop, with an isolated cache."""
     data_path, bval_path, bvec_path = get_fnames(name="small_64D")
     volume, affine = load_nifti(data_path)
-    mask = np.ones(volume.shape[:3], dtype=np.uint8)
-    mask_path = tmp_path / "mask.nii.gz"
-    save_nifti(mask_path, mask, affine)
-
-    bvals, _ = read_bvals_bvecs(bval_path, bvec_path)
-    n_gradients = len(bvals)
-
-    _patch_generate(monkeypatch, _make_fake_simulations(n_gradients))
-
-    flow = ReconstForceFlow()
-    flow.run(
-        str(data_path),
-        str(bval_path),
-        str(bvec_path),
-        str(mask_path),
-        n_neighbors=5,
-        engine="serial",
-        out_dir=str(tmp_path),
+    return _save_force_inputs(
+        tmp_path, volume[:3, :3, :2], affine, bval_path, bvec_path
     )
 
-    for metric in [
-        "fa",
-        "md",
-        "rd",
-        "wm_fraction",
-        "gm_fraction",
-        "csf_fraction",
-        "num_fibers",
-        "dispersion",
-        "nd",
-        "uncertainty",
-        "ambiguity",
-    ]:
-        out_path = flow.last_generated_outputs[f"out_{metric}"]
+
+def _run_force(args, out_dir, **kwargs):
+    kwargs.setdefault("num_simulations", _FORCE_NUM_SIMULATIONS)
+    kwargs.setdefault("num_cpus", 1)
+    kwargs.setdefault("engine", "serial")
+    flow = ReconstForceFlow()
+    with pytest.warns(
+        PendingDeprecationWarning, match=re.escape(descoteaux07_legacy_msg)
+    ):
+        flow.run(*args, n_neighbors=5, out_dir=str(out_dir), **kwargs)
+    return flow.last_generated_outputs
+
+
+def test_reconst_force_basic(force_args, force_registry, tmp_path):
+    """ReconstForceFlow generates a library, fits it and writes the outputs."""
+    outputs = _run_force(force_args, tmp_path)
+
+    for metric in _FORCE_METRICS:
+        out_path = outputs[f"out_{metric}"]
         assert out_path.exists(), f"Missing output: {metric}"
         data_arr = load_nifti_data(out_path)
-        npt.assert_equal(data_arr.shape, volume.shape[:3])
+        npt.assert_equal(data_arr.shape, _FORCE_SHAPE)
         assert np.isfinite(data_arr).all(), f"Non-finite values in {metric}"
 
+    registry = json.loads(force_registry.read_text())
+    assert [e["num_simulations"] for e in registry] == [_FORCE_NUM_SIMULATIONS]
+    assert [e["seed"] for e in registry] == [DEFAULT_FORCE_SEED]
 
-def test_reconst_force_select_metrics(monkeypatch, tmp_path):
+
+def test_reconst_force_sh_coeffs(force_args, tmp_path):
+    """The SH coefficients of the library ODFs are saved next to the peaks."""
+    outputs = _run_force(force_args, tmp_path)
+
+    sh_img = nib.load(outputs["out_shm"])
+    npt.assert_equal(sh_img.shape, _FORCE_SHAPE + (45,))
+    npt.assert_equal(sh_img.header["intent_name"], b"dipy_odf_sh")
+    pam = load_pam(outputs["out_pam"])
+    npt.assert_allclose(sh_img.get_fdata(), pam.shm_coeff, atol=1e-6)
+
+
+def test_reconst_force_select_metrics(force_args, tmp_path):
     """save_metrics limits which output files are written."""
-    data_path, bval_path, bvec_path = get_fnames(name="small_64D")
-    volume, affine = load_nifti(data_path)
-    mask = np.ones(volume.shape[:3], dtype=np.uint8)
-    mask_path = tmp_path / "mask.nii.gz"
-    save_nifti(mask_path, mask, affine)
-
-    bvals, _ = read_bvals_bvecs(bval_path, bvec_path)
-    _patch_generate(monkeypatch, _make_fake_simulations(len(bvals)))
-
-    flow = ReconstForceFlow()
-    flow.run(
-        str(data_path),
-        str(bval_path),
-        str(bvec_path),
-        str(mask_path),
-        n_neighbors=5,
-        engine="serial",
+    outputs = _run_force(
+        force_args,
+        tmp_path,
         save_metrics=["fa", "md"],
-        out_dir=str(tmp_path),
         out_fa="only_fa.nii.gz",
         out_md="only_md.nii.gz",
     )
 
-    assert flow.last_generated_outputs["out_fa"].exists()
-    assert flow.last_generated_outputs["out_md"].exists()
+    assert outputs["out_fa"].exists()
+    assert outputs["out_md"].exists()
 
 
-def test_reconst_force_dki_metrics(monkeypatch, tmp_path):
-    """DKI metrics are saved when compute_kurtosis=True."""
-    data_path, bval_path, bvec_path = get_fnames(name="small_64D")
-    volume, affine = load_nifti(data_path)
-    mask = np.ones(volume.shape[:3], dtype=np.uint8)
-    mask_path = tmp_path / "mask.nii.gz"
-    save_nifti(mask_path, mask, affine)
+@set_random_number_generator()
+def test_reconst_force_dki_metrics(force_registry, tmp_path, rng=None):
+    """DKI metrics are saved when compute_kurtosis=True on two-shell data."""
+    n_dirs = 6
+    dirs = default_sphere.vertices[:n_dirs]
+    bvals = np.array([0.0] + [1000.0] * n_dirs + [2000.0] * n_dirs)
+    bvecs = np.vstack(([0.0, 0.0, 0.0], dirs, dirs))
+    bval_path = tmp_path / "dwi.bval"
+    bvec_path = tmp_path / "dwi.bvec"
+    np.savetxt(bval_path, bvals[None], fmt="%g")
+    np.savetxt(bvec_path, bvecs.T, fmt="%.8f")
+    dwi = rng.uniform(0.2, 1.0, _FORCE_SHAPE + (len(bvals),))
+    args = _save_force_inputs(tmp_path, dwi, np.eye(4), bval_path, bvec_path)
 
-    bvals, _ = read_bvals_bvecs(bval_path, bvec_path)
-    _patch_generate(monkeypatch, _make_fake_simulations_dki(len(bvals)))
-
-    flow = ReconstForceFlow()
-    flow.run(
-        str(data_path),
-        str(bval_path),
-        str(bvec_path),
-        str(mask_path),
-        n_neighbors=5,
-        engine="serial",
-        compute_kurtosis=True,
-        out_dir=str(tmp_path),
-    )
+    outputs = _run_force(args, tmp_path, compute_kurtosis=True)
 
     for metric in ["mk", "ak", "rk", "kfa"]:
-        out_path = flow.last_generated_outputs[f"out_{metric}"]
+        out_path = outputs[f"out_{metric}"]
         assert out_path.exists(), f"Missing DKI output: {metric}"
         data_arr = load_nifti_data(out_path)
-        npt.assert_equal(data_arr.shape, volume.shape[:3])
+        npt.assert_equal(data_arr.shape, _FORCE_SHAPE)
+        assert np.isfinite(data_arr).all(), f"Non-finite values in {metric}"
 
 
-def test_reconst_force_ray_fallback(monkeypatch, tmp_path):
+@pytest.mark.skipif(has_ray, reason="ray is installed, so no fallback happens")
+def test_reconst_force_ray_fallback(force_args, tmp_path):
     """engine='ray' falls back to serial when ray is not available."""
-    data_path, bval_path, bvec_path = get_fnames(name="small_64D")
-    volume, affine = load_nifti(data_path)
-    mask = np.ones(volume.shape[:3], dtype=np.uint8)
-    mask_path = tmp_path / "mask.nii.gz"
-    save_nifti(mask_path, mask, affine)
+    outputs = _run_force(force_args, tmp_path, engine="ray", save_metrics=["fa"])
 
-    bvals, _ = read_bvals_bvecs(bval_path, bvec_path)
-    _patch_generate(monkeypatch, _make_fake_simulations(len(bvals)))
-
-    # Simulate ray being unavailable
-    monkeypatch.setattr(
-        "dipy.utils.optpkg.optional_package",
-        lambda name, *a, **kw: (
-            (None, False, None) if name == "ray" else optional_package(name, *a, **kw)
-        ),
-    )
-
-    flow = ReconstForceFlow()
-    flow.run(
-        str(data_path),
-        str(bval_path),
-        str(bvec_path),
-        str(mask_path),
-        n_neighbors=5,
-        engine="ray",
-        save_metrics=["fa"],
-        out_dir=str(tmp_path),
-    )
-
-    out_path = flow.last_generated_outputs["out_fa"]
-    assert out_path.exists()
+    assert outputs["out_fa"].exists()
 
 
-def _patch_generate_capture(monkeypatch, fake_sims):
-    """Patch generate to record its kwargs and inject fake_sims."""
-    captured = {}
+@set_random_number_generator()
+def test_reconst_force_seed(force_args, force_registry, tmp_path, rng=None):
+    """The seed option reaches library generation and its cache key."""
+    seed = int(rng.integers(1, 2**31))
+    _run_force(force_args, tmp_path, seed=seed, save_metrics=["fa"])
 
-    def _fake_generate(self, **kwargs):
-        captured.update(kwargs)
-        self.simulations = fake_sims
-        self._prepare_library()
-        return self
-
-    monkeypatch.setattr("dipy.reconst.force.FORCEModel.generate", _fake_generate)
-    return captured
+    registry = json.loads(force_registry.read_text())
+    assert [e["seed"] for e in registry] == [seed]
 
 
-def test_reconst_force_prior_range_options(monkeypatch, tmp_path):
-    """CLI prior-range options are assembled and threaded into generate()."""
-    data_path, bval_path, bvec_path = get_fnames(name="small_64D")
-    volume, affine = load_nifti(data_path)
-    mask = np.ones(volume.shape[:3], dtype=np.uint8)
-    mask_path = tmp_path / "mask.nii.gz"
-    save_nifti(mask_path, mask, affine)
-
-    bvals, _ = read_bvals_bvecs(bval_path, bvec_path)
-    captured = _patch_generate_capture(monkeypatch, _make_fake_simulations(len(bvals)))
-
-    flow = ReconstForceFlow()
-    flow.run(
-        str(data_path),
-        str(bval_path),
-        str(bvec_path),
-        str(mask_path),
-        n_neighbors=5,
-        engine="serial",
+def test_reconst_force_prior_range_options(force_args, force_registry, tmp_path):
+    """CLI prior-range options shape the generated library."""
+    _run_force(
+        force_args,
+        tmp_path,
         odi_range=[0.01, 0.6],
         num_odi_values=8,
         wm_d_par_range=[0.0021, 0.0029],
         csf_d=0.0028,
-        tortuosity=True,
         save_metrics=["fa"],
-        out_dir=str(tmp_path),
     )
 
-    # ODI grid options are threaded through verbatim.
-    npt.assert_allclose(captured["odi_range"], (0.01, 0.6))
-    assert captured["num_odi_values"] == 8
-    assert captured["tortuosity"] is True
-
-    # diffusivity_config: overridden keys applied, unset keys keep defaults.
-    cfg = captured["diffusivity_config"]
+    (entry,) = json.loads(force_registry.read_text())
+    npt.assert_allclose(entry["odi_range"], (0.01, 0.6))
+    assert entry["num_odi_values"] == 8
+    cfg = entry["diffusivity_config"]
     npt.assert_allclose(cfg["wm_d_par_range"], (0.0021, 0.0029))
     npt.assert_allclose(cfg["csf_d"], 0.0028)
     npt.assert_allclose(cfg["wm_d_perp_range"], (0.3e-3, 1.5e-3))  # default kept
     npt.assert_allclose(cfg["gm_d_iso_range"], (0.7e-3, 1.2e-3))  # default kept
 
 
-def test_reconst_force_defaults_leave_priors_unset(monkeypatch, tmp_path):
-    """With no range options, generate() receives defaults (config=None)."""
-    data_path, bval_path, bvec_path = get_fnames(name="small_64D")
-    volume, affine = load_nifti(data_path)
-    mask = np.ones(volume.shape[:3], dtype=np.uint8)
-    mask_path = tmp_path / "mask.nii.gz"
-    save_nifti(mask_path, mask, affine)
+def test_reconst_force_defaults_leave_priors_unset(
+    force_args, force_registry, tmp_path
+):
+    """With no range options, the library uses the default priors."""
+    _run_force(force_args, tmp_path, save_metrics=["fa"])
 
-    bvals, _ = read_bvals_bvecs(bval_path, bvec_path)
-    captured = _patch_generate_capture(monkeypatch, _make_fake_simulations(len(bvals)))
-
-    flow = ReconstForceFlow()
-    flow.run(
-        str(data_path),
-        str(bval_path),
-        str(bvec_path),
-        str(mask_path),
-        n_neighbors=5,
-        save_metrics=["fa"],
-        out_dir=str(tmp_path),
-    )
-
-    # No overrides -> no explicit config or odi_range forwarded.
-    assert captured["diffusivity_config"] is None
-    assert captured["num_odi_values"] is None
-    assert "odi_range" not in captured
+    (entry,) = json.loads(force_registry.read_text())
+    npt.assert_allclose(entry["odi_range"], DEFAULT_ODI_RANGE)
+    assert entry["num_odi_values"] == DEFAULT_NUM_ODI_VALUES
+    for key, value in get_default_diffusivity_config().items():
+        npt.assert_allclose(entry["diffusivity_config"][key], value)
 
 
-def test_reconst_force_invalid_range_options(monkeypatch, tmp_path):
+def test_reconst_force_tortuosity(force_args, tmp_path):
+    """The tortuosity option changes the perpendicular diffusivities."""
+    rd = {}
+    for tortuosity in (False, True):
+        outputs = _run_force(
+            force_args,
+            tmp_path / f"tortuosity_{tortuosity}",
+            tortuosity=tortuosity,
+            use_cache=False,
+            save_metrics=["rd"],
+        )
+        rd[tortuosity] = load_nifti_data(outputs["out_rd"])
+
+    assert not np.allclose(rd[False], rd[True])
+
+
+def test_reconst_force_invalid_range_options(force_args, tmp_path):
     """Malformed range options raise a clear ValueError before fitting."""
-    data_path, bval_path, bvec_path = get_fnames(name="small_64D")
-    volume, affine = load_nifti(data_path)
-    mask_path = tmp_path / "mask.nii.gz"
-    save_nifti(mask_path, np.ones(volume.shape[:3], dtype=np.uint8), affine)
-
-    _patch_generate(monkeypatch, _make_fake_simulations(len(volume)))
     flow = ReconstForceFlow()
 
     with pytest.raises(ValueError, match="exactly two values"):
-        flow.run(
-            str(data_path),
-            str(bval_path),
-            str(bvec_path),
-            str(mask_path),
-            odi_range=[0.1],  # only one value
-            out_dir=str(tmp_path),
-        )
+        flow.run(*force_args, odi_range=[0.1], out_dir=str(tmp_path))  # one value
 
     with pytest.raises(ValueError, match="must not exceed max"):
-        flow.run(
-            str(data_path),
-            str(bval_path),
-            str(bvec_path),
-            str(mask_path),
-            wm_d_par_range=[0.003, 0.002],  # min > max
-            out_dir=str(tmp_path),
-        )
+        flow.run(*force_args, wm_d_par_range=[0.003, 0.002], out_dir=str(tmp_path))
 
 
 def test_reconst_odffp(tmp_path):
@@ -799,6 +730,9 @@ def test_reconst_odffp(tmp_path):
     npt.assert_array_equal(reused.peak_dirs, pam.peak_dirs)
     npt.assert_array_equal(reused.peak_values, pam.peak_values)
     npt.assert_array_equal(reused.shm_coeff, pam.shm_coeff)
+    sh_img = nib.load(flow.last_generated_outputs["out_shm"])
+    npt.assert_equal(sh_img.header["intent_name"], b"dipy_odf_sh")
+    npt.assert_allclose(sh_img.get_fdata(), reused.shm_coeff, atol=1e-6)
 
 
 def test_reconst_odffp_invalid_interval(tmp_path):

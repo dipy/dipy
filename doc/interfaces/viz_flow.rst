@@ -308,8 +308,9 @@ file. ::
 
 Peaks and ODFs can also come from NIfTI files. ``--peaks`` accepts volumes of
 shape (X, Y, Z, 3*N) or (X, Y, Z, N, 3), and ``--odfs`` accepts 4D volumes of
-SH coefficients, such as the ``peaks_dirs.nii.gz`` and ``shm.nii.gz`` files
-that ``dipy_fit_csd --extract_pam_values`` writes. ::
+SH coefficients, such as the ``peaks_dirs.nii.gz`` file that
+``dipy_fit_csd --extract_pam_values`` writes and the ``shm.nii.gz``
+file that ``dipy_fit_csd`` always writes. ::
 
   dipy_skyline --peaks recons_csd_output/peaks_dirs.nii.gz --odfs recons_csd_output/shm.nii.gz
 
