@@ -275,7 +275,9 @@ filterwarnings = [
     "ignore:.*np.find_common_type is deprecated.*:DeprecationWarning:scipy",
     "ignore:.*`product` is deprecated.*:DeprecationWarning:h5py",
     # DIPY's own TensorFlow backend, imported when collecting its doctests
-    "ignore:`dipy.nn.tf` module uses TensorFlow.*:DeprecationWarning"
+    "ignore:`dipy.nn.tf` module uses TensorFlow.*:DeprecationWarning",
+    # trx-python appends a Python int to an unsigned offsets array (NumPy 2.7)
+    "ignore:np.append converted Python numeric scalars.*:FutureWarning:trx.trx_file_memmap"
 ]
 
 [tool.cython-lint]
