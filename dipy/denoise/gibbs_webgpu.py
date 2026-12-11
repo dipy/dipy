@@ -28,15 +28,12 @@ from dipy.accel.webgpu_fft import (
 # times as much GPU memory.
 _CHUNK_BYTES = 2**25
 
-_SHIFTS = np.linspace(0.02, 0.9, num=45, dtype=np.float32)
-
 _LINES = (
     """
 const N: u32 = @N@u;
 const WG: u32 = @WG@u;
 const TPT: u32 = @TPT@u;
 const EVEN: bool = @EVEN@;
-const N_SHIFTS: u32 = @N_SHIFTS@u;
 const TWO_PI: f32 = 6.283185307179586;
 const PI: f32 = 3.141592653589793;
 
@@ -56,28 +53,18 @@ struct Params {
 var<workgroup> buf0: array<vec2<f32>, N>;
 var<workgroup> buf1: array<vec2<f32>, N>;
 var<workgroup> lut: array<vec2<f32>, N>;
-var<workgroup> imgp: array<f32, N>;
-var<workgroup> imgn: array<f32, N>;
+// lines shifted by +s in [0, N), by -s in [N, 2N)
+var<workgroup> img: array<f32, 2u * N>;
 var<workgroup> nyquist: f32;
 """
     + WGSL_CMUL
     + """
-fn tv_p(k: u32) -> f32 {
+fn tv(off: u32, k: u32) -> f32 {
   var right = 0.0;
   var left = 0.0;
   for (var m = 0u; m < p.n_points; m++) {
-    right += abs(imgp[(k + m + 1u) % N] - imgp[(k + m) % N]);
-    left += abs(imgp[(k + N - m) % N] - imgp[(k + 2u * N - m - 1u) % N]);
-  }
-  return min(right, left);
-}
-
-fn tv_n(k: u32) -> f32 {
-  var right = 0.0;
-  var left = 0.0;
-  for (var m = 0u; m < p.n_points; m++) {
-    right += abs(imgn[(k + m + 1u) % N] - imgn[(k + m) % N]);
-    left += abs(imgn[(k + N - m) % N] - imgn[(k + 2u * N - m - 1u) % N]);
+    right += abs(img[off + (k + m + 1u) % N] - img[off + (k + m) % N]);
+    left += abs(img[off + (k + N - m) % N] - img[off + (k + 2u * N - m - 1u) % N]);
   }
   return min(right, left);
 }
@@ -111,7 +98,7 @@ fn gibbs_lines(
       let v = src[base + t * p.inner];
       xs[q] = v;
       buf0[t] = vec2<f32>(v, 0.0);
-      imgp[t] = v;
+      img[t] = v;
       lut[t] = lut_in[t];
     }
   }
@@ -128,7 +115,7 @@ fn gibbs_lines(
       if (EVEN && t == N / 2u) {
         nyquist = spec[q].x;
       }
-      let v = tv_p(t);
+      let v = tv(0u, t);
       tvp[q] = v;
       tvn[q] = v;
       isp[q] = xs[q];
@@ -139,7 +126,7 @@ fn gibbs_lines(
   }
   workgroupBarrier();
 
-  for (var i = 0u; i < N_SHIFTS; i++) {
+  for (var i = 0u; i < arrayLength(&shifts); i++) {
     let s = shifts[i];
     // Z = A + iB, with A and B the spectrum shifted by +s and -s: the
     // inverse transform of Z, computed as conj(fft(conj(Z))) / N, holds the
@@ -173,24 +160,24 @@ fn gibbs_lines(
       let k = lid + q * WG;
       if (k < N) {
         let z = @SPECTRUM@[k] / nf;
-        imgp[k] = sqrt(z.x * z.x + q2);
-        imgn[k] = sqrt(z.y * z.y + q2);
+        img[k] = sqrt(z.x * z.x + q2);
+        img[N + k] = sqrt(z.y * z.y + q2);
       }
     }
     workgroupBarrier();
     for (var q = 0u; q < TPT; q++) {
       let k = lid + q * WG;
       if (k < N) {
-        let vp = tv_p(k);
+        let vp = tv(0u, k);
         if (tvp[q] > vp) {
           tvp[q] = vp;
-          isp[q] = imgp[k];
+          isp[q] = img[k];
           sp[q] = s;
         }
-        let vn = tv_n(k);
+        let vn = tv(N, k);
         if (tvn[q] > vn) {
           tvn[q] = vn;
-          isn[q] = imgn[k];
+          isn[q] = img[N + k];
           sn[q] = s;
         }
       }
@@ -263,7 +250,6 @@ def _lines_pipeline(device, n):
         ("WG", wg),
         ("TPT", -(-n // wg)),
         ("EVEN", str(n % 2 == 0).lower()),
-        ("N_SHIFTS", _SHIFTS.size),
         ("FORWARD", forward),
         ("SPECTRUM", spectrum),
     ):
@@ -282,35 +268,29 @@ def _combine_pipeline(device):
     )
 
 
-@functools.cache
-def _shift_buffer(device):
-    return device.create_buffer_with_data(data=_SHIFTS, usage="STORAGE")
-
-
 def _uniform(device, values):
     data = np.array(values, dtype=np.uint32)
     return device.create_buffer_with_data(data=data, usage="UNIFORM")
 
 
-def _encode_lines(encoder, src, dst, *, device, shape, axis, n_points):
+def _encode_lines(encoder, src, dst, *, device, shape, axis, shifts, n_points):
     n = shape[axis]
     lines, inner = line_params(shape, axis)
     buffers = {
         0: _uniform(device, (lines, inner, n_points, 0)),
         1: src,
         2: dst,
-        3: _shift_buffer(device),
+        3: shifts,
         4: twiddle_buffer(device, n),
     }
     pipeline = _lines_pipeline(device, n)
     encode_dispatch(encoder, pipeline, buffers, device=device, n_workgroups=lines)
 
 
-def gibbs_removal_webgpu(stack, *, G0, G1, n_points, device=None):
+def gibbs_removal_webgpu(stack, *, G0, G1, shifts, n_points, device=None):
     """Suppress Gibbs ringing of a stack of 2D images on the GPU.
 
-    Computes :func:`dipy.denoise.gibbs._gibbs_removal_2d` of each image, in
-    single precision.
+    Same correction as :func:`dipy.denoise.gibbs.gibbs_removal`, in float32.
 
     Parameters
     ----------
@@ -320,6 +300,8 @@ def gibbs_removal_webgpu(stack, *, G0, G1, n_points, device=None):
         Weights for the images corrected along axis 0.
     G1 : ndarray (M, N)
         Weights for the images corrected along axis 1.
+    shifts : ndarray (K,)
+        Sub-voxel shifts tried, in voxels.
     n_points : int
         Number of neighbours to access local TV.
     device : wgpu.GPUDevice, optional
@@ -343,6 +325,9 @@ def gibbs_removal_webgpu(stack, *, G0, G1, n_points, device=None):
     w0 = device.create_buffer_with_data(
         data=scipy.fft.ifftshift(G0).astype(np.float32), usage="STORAGE"
     )
+    shift_buffer = device.create_buffer_with_data(
+        data=np.asarray(shifts, dtype=np.float32), usage="STORAGE"
+    )
     size = min(n_slices, max(1, _CHUNK_BYTES // (4 * m * n)))
     nbytes = 4 * size * m * n
     storage = wgpu.BufferUsage.STORAGE
@@ -360,7 +345,12 @@ def gibbs_removal_webgpu(stack, *, G0, G1, n_points, device=None):
         shape = chunk.shape
         device.queue.write_buffer(src, 0, chunk)
         encoder = device.create_command_encoder()
-        lines = {"device": device, "shape": shape, "n_points": n_points}
+        lines = {
+            "device": device,
+            "shape": shape,
+            "shifts": shift_buffer,
+            "n_points": n_points,
+        }
         _encode_lines(encoder, src, img1, axis=2, **lines)
         _encode_lines(encoder, src, img0, axis=1, **lines)
         ffts = {"device": device, "shape": shape}

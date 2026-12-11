@@ -1,4 +1,4 @@
-"""WebGPU devices for DIPY's GPU code (tracking, MeshNet)."""
+"""WebGPU devices for DIPY's GPU code (tracking, MeshNet, FFTs, Gibbs)."""
 
 import functools
 

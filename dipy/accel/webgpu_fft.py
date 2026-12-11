@@ -96,13 +96,6 @@ def workgroup_size(n):
 def stockham_wgsl(n):
     """Return the WGSL of a forward FFT of length ``n`` run by one workgroup.
 
-    The code goes in a compute entry point that defines ``lid``, the local
-    invocation index; the constants ``N`` (``n``), ``WG`` (the workgroup size)
-    and ``TPT`` (``ceil(N / WG)``); the workgroup arrays ``buf0``, ``buf1`` and
-    ``lut`` of ``N`` ``vec2<f32>``, with :func:`twiddles` in ``lut``; and the
-    function ``cmul`` of :data:`WGSL_CMUL`. It reads its input from ``buf0``
-    and ends with a workgroup barrier.
-
     Parameters
     ----------
     n : int
@@ -111,7 +104,10 @@ def stockham_wgsl(n):
     Returns
     -------
     code : str
-        WGSL statements.
+        WGSL statements reading ``buf0`` and ending with a workgroup barrier.
+        They need ``lid``, constants ``N``, ``WG``, ``TPT = ceil(N / WG)``,
+        workgroup arrays ``buf0``, ``buf1``, ``lut`` (:func:`twiddles`) of
+        ``N`` ``vec2<f32>``, and ``cmul`` (:data:`WGSL_CMUL`).
     result : str
         Name of the workgroup array holding the spectrum, ``buf0`` or ``buf1``.
     """

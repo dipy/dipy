@@ -18,6 +18,8 @@ _fft = scipy.fft
 # per volume. float64 stacks hold half the voxels of float32 ones.
 _CHUNK_BYTES = 2**20
 
+_SHIFTS = np.linspace(0.02, 0.9, num=45)
+
 
 def _tv_last_axis(x, ptv, ntv, *, pad, diff):
     """Compute the TV of ``x`` along its last axis, from right and left
@@ -121,7 +123,7 @@ def _gibbs_removal_1d(x, *, axis=0, n_points=3):
     """
     dtype_float = np.promote_types(x.real.dtype, np.float32)
 
-    ssamp = np.linspace(0.02, 0.9, num=45, dtype=dtype_float)
+    ssamp = _SHIFTS.astype(dtype_float)
 
     xs = x.copy() if axis else np.swapaxes(x, -1, -2).copy()
     if xs.dtype.kind == "u":
@@ -299,11 +301,8 @@ def gibbs_removal(
         ``num_processes + 1`` is used (enter -1 to use as many cores as
         possible). 0 raises an error.
     device : {'auto', 'cpu', 'webgpu'}, optional
-        Where the correction runs. 'webgpu' runs it on the GPU in single
-        precision, for images of at most 512 voxels per side; results differ
-        from the CPU ones by float32 rounding, which can change the sub-voxel
-        shift picked for a few voxels. 'auto' uses 'webgpu' when a GPU is
-        available and the images fit, else 'cpu'.
+        'webgpu': GPU, float32, images up to 512 voxels per side; 'auto':
+        'webgpu' when a GPU is available and the images fit, else 'cpu'.
 
     Returns
     -------
@@ -372,7 +371,9 @@ def gibbs_removal(
     # Run Gibbs removal of 2D images
     if device == "webgpu":
         stack = vol[None] if nd == 2 else vol
-        stack[...] = gibbs_removal_webgpu(stack, G0=G0, G1=G1, n_points=n_points)
+        stack[...] = gibbs_removal_webgpu(
+            stack, G0=G0, G1=G1, shifts=_SHIFTS, n_points=n_points
+        )
     elif nd == 2:
         vol[:, :] = _gibbs_removal_2d(vol, n_points=n_points, G0=G0, G1=G1)
     else:
