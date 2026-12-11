@@ -988,7 +988,7 @@ class TensorModel(ReconstModel):
         return TensorFit(self, dti_params, model_S0=S0_params)
 
     @warning_for_keywords()
-    def predict(self, dti_params, *, S0=1.0):
+    def predict(self, dti_params, *, S0=1.0, mask=None):
         """
         Predict a signal for this TensorModel class instance given parameters.
 
@@ -1001,9 +1001,17 @@ class TensorModel(ReconstModel):
         S0 : float or ndarray, optional
             The non diffusion-weighted signal in every voxel, or across all
             voxels.
-
+        mask : ndarray, optional
+            Boolean array identifying voxels to predict. Voxels outside the
+            mask are set to zero.
         """
-        return tensor_prediction(dti_params, self.gtab, S0)
+        prediction = tensor_prediction(dti_params, self.gtab, S0)
+        if mask is not None:
+            mask = np.asarray(mask, dtype=bool)
+            if mask.shape != dti_params.shape[:-1]:
+                raise ValueError("Mask is not the same shape as tensor parameters.")
+            prediction[~mask] = 0
+        return prediction
 
 
 class TensorFit:
