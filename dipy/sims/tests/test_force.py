@@ -1,19 +1,28 @@
 """Tests for FORCE simulation module."""
 
 import numpy as np
+from numpy.polynomial import chebyshev
 import pytest
 
+from dipy.sims._force_core import (
+    FiberSignalTable,
+    generate_single_fiber,
+    set_diffusivity_ranges,
+)
 from dipy.sims.force import (
     DEFAULT_FORCE_SEED,
     DEFAULT_NUM_ODI_VALUES,
     DEFAULT_ODI_RANGE,
     dispersion_lut,
+    fiber_signal_table,
     get_default_diffusivity_config,
     init_worker,
     resolve_num_odi_values,
     smallest_shell_bval,
     validate_diffusivity_config,
 )
+from dipy.sims.voxel import all_tensor_evecs
+from dipy.testing.decorators import set_random_number_generator
 
 
 def test_init_worker_base_seed_deprecated():
@@ -45,6 +54,103 @@ def test_dispersion_lut_structure():
         assert isinstance(result[i], dict)
         for odi in odi_list:
             assert odi in result[i]
+
+
+@pytest.mark.parametrize("b_max", [3000.0, 10000.0])
+@set_random_number_generator(3)
+def test_fiber_signal_table_matches_tensor_sum(b_max, rng=None):
+    """Series reproduce stick and zeppelin sums over the dispersed ODF."""
+    sphere = rng.normal(size=(40, 3))
+    sphere /= np.linalg.norm(sphere, axis=1, keepdims=True)
+    odi_list = np.array([0.01, 0.1, 0.3])
+    lut = dispersion_lut(sphere, odi_list)
+    odfs = np.array(
+        [[lut[i][o] / np.sum(lut[i][o]) for o in odi_list] for i in range(40)]
+    )
+    bvals = np.r_[0.0, np.linspace(500.0, b_max, 20)]
+    bvecs = rng.normal(size=(21, 3))
+    bvecs /= np.linalg.norm(bvecs, axis=1, keepdims=True)
+    d_range = (-0.5e-3, 3e-3)
+
+    coef = fiber_signal_table(bvals, bvecs, sphere, odfs, d_range)
+
+    def series(i, j, d):
+        x = (2 * d - sum(d_range)) / (d_range[1] - d_range[0])
+        return chebyshev.chebval(x, coef[i, j].T)
+
+    # (direction, ODI index, d_par, d_perp); the last has d_perp > d_par.
+    cases = [(0, 0, 3e-3, 0.3e-3), (7, 1, 2e-3, 1.5e-3), (31, 2, 2.4e-3, 2.9e-3)]
+    for i, j, d_par, d_perp in cases:
+        stick = np.zeros(len(bvals))
+        zeppelin = np.zeros(len(bvals))
+        for n, v in enumerate(sphere):
+            R = all_tensor_evecs(v)
+            D = R @ np.diag([d_par, d_perp, d_perp]) @ R.T
+            stick += odfs[i, j, n] * np.exp(-bvals * d_par * (bvecs @ v) ** 2)
+            zeppelin += odfs[i, j, n] * np.exp(
+                -bvals * np.einsum("mi,ij,mj->m", bvecs, D, bvecs)
+            )
+        np.testing.assert_allclose(series(i, j, d_par), stick, rtol=0, atol=1e-9)
+        np.testing.assert_allclose(
+            np.exp(-bvals * d_perp) * series(i, j, d_par - d_perp),
+            zeppelin,
+            rtol=0,
+            atol=1e-9,
+        )
+
+
+@set_random_number_generator(5)
+def test_single_fiber_signal_matches_tensor_sum_non_unit_bvecs(rng=None):
+    """Tabulated fiber signal equals the multi-tensor sum it replaces.
+
+    Gradient directions from files are rarely unit length; the zeppelin must
+    still match ``g^T D g``.
+    """
+    sphere = rng.normal(size=(40, 3))
+    sphere /= np.linalg.norm(sphere, axis=1, keepdims=True)
+    odi_list = np.array([0.01, 0.1, 0.3])
+    lut = dispersion_lut(sphere, odi_list)
+    odfs = np.array(
+        [[lut[i][o] / np.sum(lut[i][o]) for o in odi_list] for i in range(40)]
+    )
+    bvals = np.r_[0.0, np.linspace(500.0, 3000.0, 20)]
+    bvecs = rng.normal(size=(21, 3))
+    bvecs /= np.linalg.norm(bvecs, axis=1, keepdims=True)
+    bvecs *= 1 + rng.uniform(-2e-5, 2e-5, size=(21, 1))
+    bvecs[0] = 0
+    d_range = (0.0, 3e-3)
+    table = FiberSignalTable(
+        fiber_signal_table(bvals, bvecs, sphere, odfs, d_range),
+        odfs,
+        bvals,
+        bvecs,
+        *d_range,
+    )
+
+    state = np.random.get_state()
+    try:
+        set_diffusivity_ranges()
+        for seed in range(5):
+            np.random.seed(seed)
+            signal = generate_single_fiber(sphere, table, odi_list, False)[0]
+            # Replay the generator's draws in order.
+            np.random.seed(seed)
+            f_in = np.random.uniform(0.6, 0.9)
+            d_par = np.random.uniform(2.0e-3, 3.0e-3)
+            d_perp = np.random.uniform(0.3e-3, 1.5e-3)
+            idx = np.random.randint(0, 40)
+            odi_idx = np.random.choice(len(odi_list))
+            expected = np.zeros(len(bvals))
+            compartments = (((d_par, 0, 0), f_in), ((d_par, d_perp, d_perp), 1 - f_in))
+            for n, v in enumerate(sphere):
+                R = all_tensor_evecs(v)
+                for evals, frac in compartments:
+                    D = R @ np.diag(evals) @ R.T
+                    quad = np.einsum("mi,ij,mj->m", bvecs, D, bvecs)
+                    expected += frac * odfs[idx, odi_idx, n] * np.exp(-bvals * quad)
+            np.testing.assert_allclose(signal, 100 * expected, rtol=0, atol=1e-7)
+    finally:
+        np.random.set_state(state)
 
 
 def test_validate_diffusivity_config_valid():

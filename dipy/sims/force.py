@@ -22,6 +22,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import time
 
 import numpy as np
 
@@ -110,6 +111,109 @@ def dispersion_lut(target_sphere, odi_list):
     return dispersion_sf_lut
 
 
+def fiber_signal_table(
+    bvals, bvecs, sphere_vertices, odfs, d_range, *, atol=1e-9, max_degree=128
+):
+    r"""Tabulate dispersed-fiber signals as Chebyshev series in diffusivity.
+
+    .. math:: F_{ij}(g_m; d) = \sum_n o_{ijn} \exp(-b_m d (g_m \cdot v_n)^2)
+
+    Sticks use ``d = d_par``; zeppelins use ``d = d_par - d_perp`` times
+    ``exp(-b |g|^2 d_perp)``. The degree grows until the series is within
+    ``atol`` of the direct sum.
+
+    Parameters
+    ----------
+    bvals : ndarray (M,)
+        B-values.
+    bvecs : ndarray (M, 3)
+        Gradient directions.
+    sphere_vertices : ndarray (N, 3)
+        Unit vertices the fiber ODFs are sampled on.
+    odfs : ndarray (N, n_odi, N)
+        Normalized ODF ``o_ij`` of the fiber along vertex ``i`` with ODI ``j``.
+    d_range : tuple of float
+        ``(d_min, d_max)`` diffusivity interval to cover.
+    atol : float, optional
+        Maximum error in units of the b=0 signal.
+    max_degree : int, optional
+        Highest degree tried before raising ``RuntimeError``.
+
+    Returns
+    -------
+    coef : ndarray (N, n_odi, M, degree + 1)
+        Chebyshev coefficients over ``d_range`` mapped onto [-1, 1].
+    """
+    d_min, d_max = (float(d) for d in d_range)
+    if not d_max > d_min:
+        raise ValueError(f"d_range must be increasing, got {d_range}")
+
+    bvals = np.asarray(bvals, dtype=np.float64)
+    bvecs = np.asarray(bvecs, dtype=np.float64)
+    b_cos2 = bvals[:, None] * (bvecs @ np.asarray(sphere_vertices).T) ** 2
+    n_dirs, n_odi = odfs.shape[:2]
+    weights = np.ascontiguousarray(odfs.reshape(n_dirs * n_odi, -1).T)
+    n_cols = weights.shape[1]
+    n_meas = b_cos2.shape[0]
+    block = 256
+
+    n_coef = 17
+    while True:
+        theta = np.pi * (np.arange(n_coef) + 0.5) / n_coef
+        mid, half = 0.5 * (d_max + d_min), 0.5 * (d_max - d_min)
+        # (n_coef, M, N) stack of exp(-b d (g.v)^2) at the nodes.
+        node_d = mid + half * np.cos(theta)
+        node_kernels = np.exp(-node_d[:, None, None] * b_cos2)
+        # Discrete Chebyshev transform: c_j = 2/n sum_k F(x_k) T_j(x_k).
+        transform = np.cos(np.outer(np.arange(n_coef), theta)) * (2.0 / n_coef)
+        transform[0] *= 0.5
+
+        check_theta = np.pi * np.arange(n_coef + 1) / n_coef
+        check_d = mid + half * np.cos(check_theta)
+        check_kernels = np.exp(-check_d[:, None, None] * b_cos2)
+        check_basis = np.cos(np.outer(check_theta, np.arange(n_coef)))
+
+        coef = np.empty((n_cols, n_meas, n_coef), dtype=np.float64)
+        max_err = 0.0
+        max_abs = 1.0
+        for start in range(0, n_cols, block):
+            w = weights[:, start : start + block]
+            values = node_kernels @ w  # (n_coef, M, cols)
+            c = np.tensordot(transform, values, axes=(1, 0))  # (n_coef, M, cols)
+            coef[start : start + block] = c.transpose(2, 1, 0)
+            exact = check_kernels @ w  # (n_check, M, cols)
+            approx = np.tensordot(check_basis, c, axes=(1, 0))
+            max_err = max(max_err, float(np.max(np.abs(approx - exact))))
+            max_abs = max(max_abs, float(np.max(np.abs(exact))))
+
+        if max_err <= atol * max_abs:
+            return coef.reshape(n_dirs, n_odi, n_meas, n_coef)
+        if n_coef - 1 >= max_degree:
+            raise RuntimeError(
+                f"Chebyshev table did not reach atol={atol:g} by degree "
+                f"{max_degree} (error {max_err:.3g}). Increase max_degree."
+            )
+        n_coef = min(n_coef + 8, max_degree + 1)
+
+
+def _value_range(val):
+    """Return the bounds of a diffusivity setting.
+
+    Parameters
+    ----------
+    val : float or tuple of float
+        Fixed value or ``(min, max)`` pair.
+
+    Returns
+    -------
+    bounds : tuple of float
+        ``(min, max)``.
+    """
+    if hasattr(val, "__len__"):
+        return float(val[0]), float(val[1])
+    return float(val), float(val)
+
+
 def smallest_shell_bval(bvals, *, b0_threshold=50, shell_tolerance=50, n=1):
     """Find the smallest non-zero b-value shell.
 
@@ -183,8 +287,7 @@ def _generate_batch_worker(
     batch_size,
     batch_seed,
     sphere,
-    evecs,
-    bingham,
+    table_info,
     odi,
     bval,
     bvec,
@@ -195,8 +298,21 @@ def _generate_batch_worker(
     min_crossing_angles,
 ):
     """Worker function for parallel batch generation."""
-    from dipy.sims._force_core import create_mixed_signal, set_diffusivity_ranges
-    from dipy.sims._multi_tensor_omp import multi_tensor
+    from dipy.sims._force_core import (
+        FiberSignalTable,
+        create_mixed_signal,
+        set_diffusivity_ranges,
+    )
+
+    coef_path, odfs_path, d_min, d_max = table_info
+    fiber_table = FiberSignalTable(
+        np.load(coef_path, mmap_mode="r"),
+        np.load(odfs_path, mmap_mode="r"),
+        bval,
+        bvec,
+        d_min,
+        d_max,
+    )
 
     if batch_seed is not None:
         np.random.seed(batch_seed)
@@ -319,12 +435,9 @@ def _generate_batch_worker(
         idx = start_idx + i
         res = create_mixed_signal(
             sphere,
-            evecs,
-            bingham,
+            fiber_table,
             odi,
             bval,
-            bvec,
-            multi_tensor,
             wm_thresh,
             tort,
             min_crossing_angles[0],
@@ -548,11 +661,6 @@ def generate_force_simulations(
     bvecs = np.ascontiguousarray(gtab.bvecs.astype(np.float64))
     n_bvals = bvals.shape[0]
 
-    # Pre-compute eigenvectors and dispersion lookup table
-    evecs = np.array(
-        [all_tensor_evecs(tuple(point)) for point in target_sphere],
-        dtype=np.float64,
-    )
     num_odi_values = resolve_num_odi_values(odi_range, num_odi_values=num_odi_values)
     odi_list = np.linspace(odi_range[0], odi_range[1], num_odi_values).astype(
         np.float64
@@ -562,7 +670,38 @@ def generate_force_simulations(
             f"ODI sampling grid: {num_odi_values} values over "
             f"[{odi_range[0]:.3g}, {odi_range[1]:.3g}]"
         )
+
+    # Normalized fiber ODF for every (direction, ODI) pair, and the signal
+    # table built from them. The table covers d_par and d_par - d_perp.
     dispersion_sf = dispersion_lut(target_sphere, odi_list)
+    fiber_odfs = np.empty((n_dirs, num_odi_values, n_dirs), dtype=np.float64)
+    for i in range(n_dirs):
+        for j, odi in enumerate(odi_list):
+            sf = np.ascontiguousarray(dispersion_sf[i][odi], dtype=np.float64)
+            fiber_odfs[i, j] = sf / np.sum(sf)
+    del dispersion_sf
+
+    d_par_min, d_par_max = _value_range(diffusivity_config["wm_d_par_range"])
+    _, d_perp_max = _value_range(diffusivity_config["wm_d_perp_range"])
+    table_range = (min(0.0, d_par_min - d_perp_max), d_par_max)
+    t_start = time.perf_counter()
+    table_coef = fiber_signal_table(
+        bvals, bvecs, target_sphere, fiber_odfs, table_range
+    )
+    if verbose:
+        logger.info(
+            f"Fiber signal table: degree {table_coef.shape[-1] - 1}, "
+            f"{table_coef.nbytes / 1e6:.0f} MB, "
+            f"built in {time.perf_counter() - t_start:.1f} s"
+        )
+    table_paths = (
+        Path(output_dir) / "fiber_table_coef.npy",
+        Path(output_dir) / "fiber_table_odfs.npy",
+    )
+    np.save(table_paths[0], table_coef)
+    np.save(table_paths[1], fiber_odfs)
+    del table_coef, fiber_odfs
+    table_info = (*table_paths, *table_range)
 
     label_dtype = np.uint8
 
@@ -705,8 +844,7 @@ def generate_force_simulations(
                     bs,
                     batch_seed,
                     target_sphere,
-                    evecs,
-                    dispersion_sf,
+                    table_info,
                     odi_list,
                     bvals,
                     bvecs,
@@ -738,8 +876,7 @@ def generate_force_simulations(
                         bs,
                         batch_seed,
                         target_sphere,
-                        evecs,
-                        dispersion_sf,
+                        table_info,
                         odi_list,
                         bvals,
                         bvecs,
@@ -779,8 +916,7 @@ def generate_force_simulations(
                     bs,
                     batch_seed,
                     target_sphere,
-                    evecs,
-                    dispersion_sf,
+                    table_info,
                     odi_list,
                     bvals,
                     bvecs,
@@ -902,7 +1038,7 @@ def generate_force_simulations(
         del mm
     gc.collect()
 
-    for path in memmap_paths.values():
+    for path in (*memmap_paths.values(), *table_paths):
         try:
             if path.exists():
                 os.remove(path)
