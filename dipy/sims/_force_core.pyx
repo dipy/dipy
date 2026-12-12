@@ -50,6 +50,11 @@ def set_diffusivity_ranges(
         Gray matter isotropic diffusivity range in mm^2/s.
     csf_d : float
         CSF isotropic diffusivity in mm^2/s.
+
+    Returns
+    -------
+    ranges : dict
+        ``(min, max)`` per range argument, and ``csf_d`` as a float.
     """
     global WM_D_PAR_MIN, WM_D_PAR_MAX, WM_D_PERP_MIN, WM_D_PERP_MAX
     global GM_D_MIN, GM_D_MAX, CSF_D
@@ -73,6 +78,12 @@ def set_diffusivity_ranges(
     ) = _validate_val_or_pair("wm_d_perp_range", wm_d_perp_range)
     GM_D_MIN, GM_D_MAX = _validate_val_or_pair("gm_d_iso_range", gm_d_iso_range)
     CSF_D = float(csf_d)
+    return {
+        "wm_d_par_range": (WM_D_PAR_MIN, WM_D_PAR_MAX),
+        "wm_d_perp_range": (WM_D_PERP_MIN, WM_D_PERP_MAX),
+        "gm_d_iso_range": (GM_D_MIN, GM_D_MAX),
+        "csf_d": CSF_D,
+    }
 
 
 cdef inline double get_dperp_extra(double d_par, double f_intra) noexcept:
