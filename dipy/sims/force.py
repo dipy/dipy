@@ -25,6 +25,7 @@ import tempfile
 import time
 
 import numpy as np
+from numpy.polynomial import chebyshev
 
 from dipy.accel.multiproc import determine_num_processes
 from dipy.data import default_sphere
@@ -157,21 +158,20 @@ def fiber_signal_table(
     n_meas = b_cos2.shape[0]
     block = 256
 
+    mid, half = 0.5 * (d_max + d_min), 0.5 * (d_max - d_min)
     n_coef = 17
     while True:
-        theta = np.pi * (np.arange(n_coef) + 0.5) / n_coef
-        mid, half = 0.5 * (d_max + d_min), 0.5 * (d_max - d_min)
+        nodes = chebyshev.chebpts1(n_coef)
         # (n_coef, M, N) stack of exp(-b d (g.v)^2) at the nodes.
-        node_d = mid + half * np.cos(theta)
-        node_kernels = np.exp(-node_d[:, None, None] * b_cos2)
-        # Discrete Chebyshev transform: c_j = 2/n sum_k F(x_k) T_j(x_k).
-        transform = np.cos(np.outer(np.arange(n_coef), theta)) * (2.0 / n_coef)
+        node_kernels = np.exp(-(mid + half * nodes)[:, None, None] * b_cos2)
+        # Discrete Chebyshev transform: c_j = 2/n sum_k F(x_k) T_j(x_k), c_0 halved.
+        transform = chebyshev.chebvander(nodes, n_coef - 1).T * (2.0 / n_coef)
         transform[0] *= 0.5
 
-        check_theta = np.pi * np.arange(n_coef + 1) / n_coef
-        check_d = mid + half * np.cos(check_theta)
-        check_kernels = np.exp(-check_d[:, None, None] * b_cos2)
-        check_basis = np.cos(np.outer(check_theta, np.arange(n_coef)))
+        # Chebyshev extrema, which include both ends of d_range.
+        check = chebyshev.chebpts2(n_coef + 1)
+        check_kernels = np.exp(-(mid + half * check)[:, None, None] * b_cos2)
+        check_basis = chebyshev.chebvander(check, n_coef - 1)
 
         coef = np.empty((n_cols, n_meas, n_coef), dtype=np.float64)
         max_err = 0.0
@@ -194,24 +194,6 @@ def fiber_signal_table(
                 f"{max_degree} (error {max_err:.3g}). Increase max_degree."
             )
         n_coef = min(n_coef + 8, max_degree + 1)
-
-
-def _value_range(val):
-    """Return the bounds of a diffusivity setting.
-
-    Parameters
-    ----------
-    val : float or tuple of float
-        Fixed value or ``(min, max)`` pair.
-
-    Returns
-    -------
-    bounds : tuple of float
-        ``(min, max)``.
-    """
-    if hasattr(val, "__len__"):
-        return float(val[0]), float(val[1])
-    return float(val), float(val)
 
 
 def smallest_shell_bval(bvals, *, b0_threshold=50, shell_tolerance=50, n=1):
@@ -642,7 +624,9 @@ def generate_force_simulations(
             "csf_d": 3.0e-3,
         }
 
-    set_diffusivity_ranges(**diffusivity_config)
+    ranges = set_diffusivity_ranges(**diffusivity_config)
+    d_par_min, d_par_max = ranges["wm_d_par_range"]
+    d_perp_max = ranges["wm_d_perp_range"][1]
 
     for name, angle in (
         ("two_fiber_min_angle", two_fiber_min_angle),
@@ -681,8 +665,6 @@ def generate_force_simulations(
             fiber_odfs[i, j] = sf / np.sum(sf)
     del dispersion_sf
 
-    d_par_min, d_par_max = _value_range(diffusivity_config["wm_d_par_range"])
-    _, d_perp_max = _value_range(diffusivity_config["wm_d_perp_range"])
     table_range = (min(0.0, d_par_min - d_perp_max), d_par_max)
     t_start = time.perf_counter()
     table_coef = fiber_signal_table(
