@@ -32,3 +32,17 @@ cdef void heap_finalize_parallel(
     float* out_distances,
     int64_t* out_indices
 ) noexcept nogil
+
+cdef void heap_push_one(
+    float* vals,
+    int64_t* ids,
+    size_t k,
+    float val,
+    int64_t idx
+) noexcept nogil
+
+cdef void heap_sort_one(
+    float* vals,
+    int64_t* ids,
+    size_t k
+) noexcept nogil

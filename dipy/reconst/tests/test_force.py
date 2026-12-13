@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import json
+import pickle
 import types
 import warnings
 
@@ -12,6 +13,12 @@ import pytest
 
 from dipy.core.gradients import gradient_table
 from dipy.data import default_sphere
+from dipy.reconst._force_search import (
+    inner_product_single,
+    prepare_pruned_search,
+    search_inner_product,
+    search_inner_product_pruned,
+)
 from dipy.reconst.force import (
     DEFAULT_FORCE_SEED,
     DEFAULT_NUM_ODI_VALUES,
@@ -32,6 +39,10 @@ from dipy.reconst.force import (
 )
 from dipy.reconst.multi_voxel import MultiVoxelFit
 from dipy.reconst.shm import descoteaux07_legacy_msg, sf_to_sh
+from dipy.testing.decorators import set_random_number_generator
+
+PRUNE_N = 16384
+PRUNE_DIM = 48
 
 
 def _make_gtab(shells):
@@ -609,3 +620,203 @@ def test_cache_registry_separates_min_crossing_angles(tmp_path, monkeypatch):
     )
     assert len(list(cache_dir.glob("force_sim_*.npz"))) == 2
     npt.assert_array_equal(again.simulations["signals"], relaxed.simulations["signals"])
+
+
+def _low_rank_library(rng, case):
+    """Rank-6 positive signals (a FORCE-like library) with a degenerate twist."""
+    n = PRUNE_N + 7 if case == "ragged_size" else PRUNE_N
+    coef = rng.random((n, 6))
+    basis = rng.random((6, PRUNE_DIM))
+    library = coef @ basis + 5e-3 * rng.standard_normal((n, PRUNE_DIM))
+    if case == "duplicated_rows":
+        library[1::2] = library[::2]
+    elif case == "zero_rows":
+        library[::100] = 0
+    elif case == "scaled_rows":
+        library *= rng.uniform(0.2, 5, (n, 1))
+    if case != "scaled_rows":
+        norms = np.linalg.norm(library, axis=1, keepdims=True)
+        library /= np.where(norms == 0, 1, norms)
+    return np.ascontiguousarray(library, dtype=np.float32)
+
+
+def _noisy_queries(rng, library, n):
+    """Library rows plus Gaussian noise."""
+    queries = library[rng.integers(0, len(library), n)]
+    queries = queries + 0.03 * rng.standard_normal(queries.shape)
+    return np.ascontiguousarray(queries, dtype=np.float32)
+
+
+def _assert_same_neighbors(queries, library, found, expected, *, tol=1e-6):
+    """Same scores, and same neighbours up to entries tied with the k-th score."""
+    npt.assert_allclose(found[0], expected[0], rtol=tol, atol=tol)
+    exact = queries.astype(np.float64) @ library.astype(np.float64).T
+    for i, (idx, ref_idx) in enumerate(zip(found[1], expected[1])):
+        swapped = np.setxor1d(idx, ref_idx)
+        npt.assert_allclose(exact[i, swapped], expected[0][i, -1], rtol=tol, atol=tol)
+
+
+@pytest.mark.parametrize("k", [1, 50])
+@pytest.mark.parametrize(
+    "case", ["low_rank", "ragged_size", "duplicated_rows", "zero_rows", "scaled_rows"]
+)
+@set_random_number_generator()
+def test_signal_index_pruned_matches_exhaustive(case, k, rng):
+    """Pruned search matches the exhaustive one on degenerate libraries."""
+    library = _low_rank_library(rng, case)
+    queries = _noisy_queries(rng, library, 64)
+    index = SignalIndex(PRUNE_DIM)
+    index.add(library)
+
+    found = index.search(queries, k)
+    expected = search_inner_product(queries, library, k)
+
+    assert found[0].shape == (64, k)
+    assert found[1].dtype == np.int64
+    _assert_same_neighbors(queries, library, found, expected)
+
+
+@set_random_number_generator()
+def test_signal_index_pruned_rescoring_uses_fvec_dot(rng):
+    """Returned scores are the SIMD dot products of the returned rows."""
+    library = _low_rank_library(rng, "low_rank")
+    queries = _noisy_queries(rng, library, 32)
+    index = SignalIndex(PRUNE_DIM)
+    index.add(library)
+
+    distances, indices = index.search(queries, 10)
+
+    expected = [
+        [inner_product_single(q, library[j]) for j in idx]
+        for q, idx in zip(queries, indices)
+    ]
+    npt.assert_array_equal(distances, np.asarray(expected, dtype=np.float32))
+
+
+@set_random_number_generator()
+def test_signal_index_pruned_degenerate_queries(rng):
+    """Zero, NaN and empty queries are handled like the exhaustive search."""
+    library = _low_rank_library(rng, "low_rank")
+    queries = _noisy_queries(rng, library, 4)
+    queries[0] = 0
+    queries[1] = np.nan
+    index = SignalIndex(PRUNE_DIM)
+    index.add(library)
+
+    found = index.search(queries, 10)
+    expected = search_inner_product(queries, library, 10)
+
+    npt.assert_array_equal(found[0][:2], expected[0][:2])
+    npt.assert_array_equal(found[1][:2], expected[1][:2])
+    _assert_same_neighbors(
+        queries[2:],
+        library,
+        (found[0][2:], found[1][2:]),
+        (expected[0][2:], expected[1][2:]),
+    )
+    empty = index.search(np.zeros((0, PRUNE_DIM), dtype=np.float32), 10)
+    assert empty[0].shape == (0, 10)
+    assert empty[1].shape == (0, 10)
+
+
+@set_random_number_generator()
+def test_signal_index_pickle_keeps_pruning(rng):
+    """A pickled index (Ray workers) gives the same results."""
+    library = _low_rank_library(rng, "low_rank")
+    queries = _noisy_queries(rng, library, 8)
+    index = SignalIndex(PRUNE_DIM)
+    index.add(library)
+
+    clone = pickle.loads(pickle.dumps(index))
+
+    for found, expected in zip(clone.search(queries, 10), index.search(queries, 10)):
+        npt.assert_array_equal(found, expected)
+
+
+@set_random_number_generator()
+def test_prepare_pruned_search_skips_unprunable_libraries(rng):
+    """Small, high-rank, low-dimensional and non-finite libraries are not pruned."""
+    low_rank = _low_rank_library(rng, "low_rank")
+    assert prepare_pruned_search(low_rank) is not None
+    assert prepare_pruned_search(low_rank[:500]) is None
+    full_rank = rng.standard_normal((PRUNE_N, PRUNE_DIM)).astype(np.float32)
+    assert prepare_pruned_search(full_rank) is None
+    assert prepare_pruned_search(low_rank[:, :6].copy()) is None
+    with_nan = low_rank.copy()
+    with_nan[5, 3] = np.nan
+    assert prepare_pruned_search(with_nan) is None
+
+
+@set_random_number_generator()
+def test_search_inner_product_pruned_fallback_count(rng):
+    """Zero and infinite queries use the exhaustive search and are counted."""
+    library = _low_rank_library(rng, "low_rank")
+    queries = _noisy_queries(rng, library, 6)
+    queries[1] = 0
+    queries[4] = np.inf
+    prune = prepare_pruned_search(library)
+
+    distances, indices, n_exhaustive = search_inner_product_pruned(
+        queries, library, prune, 10
+    )
+    expected = search_inner_product(queries, library, 10)
+
+    assert n_exhaustive == 2
+    _assert_same_neighbors(queries, library, (distances, indices), expected)
+
+
+@set_random_number_generator()
+def test_search_inner_product_pruned_large_k_is_exhaustive(rng):
+    """k close to the library size falls back to the exhaustive search."""
+    library = _low_rank_library(rng, "low_rank")
+    queries = _noisy_queries(rng, library, 3)
+    prune = prepare_pruned_search(library)
+    k = PRUNE_N - 3
+
+    distances, indices, n_exhaustive = search_inner_product_pruned(
+        queries, library, prune, k
+    )
+
+    assert n_exhaustive == 3
+    expected = search_inner_product(queries, library, k)
+    npt.assert_array_equal(distances, expected[0])
+    npt.assert_array_equal(indices, expected[1])
+
+
+@set_random_number_generator()
+def test_force_fit_pruned_best_match(rng):
+    """FORCEModel.fit returns the maps of the brute-force best match."""
+    n_vox = 24
+    signals = _low_rank_library(rng, "scaled_rows") * 100
+    sims = {
+        "signals": signals,
+        "labels": np.zeros((PRUNE_N, 4), dtype=np.uint8),
+        "fraction_array": rng.random((PRUNE_N, 3)).astype(np.float32),
+        "num_fibers": rng.integers(0, 4, PRUNE_N).astype(np.float32),
+    }
+    for name in (
+        "fa",
+        "md",
+        "rd",
+        "wm_fraction",
+        "gm_fraction",
+        "csf_fraction",
+        "dispersion",
+        "nd",
+    ):
+        sims[name] = rng.random(PRUNE_N).astype(np.float32)
+    data = _noisy_queries(rng, signals, n_vox)
+    model = FORCEModel(None, simulations=sims)
+
+    fit = model.fit(data)
+
+    library = normalize_signals(signals).astype(np.float64)
+    query = normalize_signals(data).astype(np.float64)
+    scores = query @ library.T
+    top = np.argsort(-scores, axis=1)[:, : model.n_neighbors]
+    penalised = np.take_along_axis(scores, top, 1) - (
+        model.penalty * sims["num_fibers"][top]
+    )
+    best = top[np.arange(n_vox), np.argmax(penalised, axis=1)]
+    for name in ("fa", "md", "wm_fraction", "nd"):
+        npt.assert_allclose(getattr(fit, name), sims[name][best], rtol=0, atol=1e-6)

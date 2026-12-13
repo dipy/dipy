@@ -10,7 +10,11 @@ import numpy as np
 from dipy.accel.multiproc import get_usable_cpu_affinity
 from dipy.core.gradients import unique_bvals_tolerance
 from dipy.direction.peaks import PeaksAndMetrics, _pam_from_attrs
-from dipy.reconst._force_search import search_inner_product as _cython_search
+from dipy.reconst._force_search import (
+    prepare_pruned_search,
+    search_inner_product as _cython_search,
+    search_inner_product_pruned,
+)
 from dipy.reconst.base import ReconstFit, ReconstModel
 from dipy.reconst.multi_voxel import MultiVoxelFit, multi_voxel_fit
 from dipy.reconst.shm import sf_to_sh, sh_to_sf_matrix
@@ -369,7 +373,9 @@ class SignalIndex:
     """Index for inner product similarity search.
 
     Uses optimized Cython BLAS for fast matrix multiplication
-    and streaming heap for memory-efficient top-k selection.
+    and streaming heap for memory-efficient top-k selection. Large low-rank
+    libraries are searched with a bound that discards most rows before they
+    are scored; scores are the exhaustive ones up to float32 rounding.
 
     Parameters
     ----------
@@ -383,6 +389,7 @@ class SignalIndex:
         self.d = int(d)
         self.ntotal = 0
         self._xb = None
+        self._prune = None
 
     def add(self, x):
         """Add vectors to the index.
@@ -421,6 +428,7 @@ class SignalIndex:
             self._xb = np.vstack([self._xb, x])
 
         self.ntotal = len(self._xb)
+        self._prune = prepare_pruned_search(self._xb)
 
     def search(self, x, k):
         """Search for k nearest neighbors by inner product.
@@ -470,14 +478,19 @@ class SignalIndex:
             )
             k = self.ntotal
 
-        # Use optimized Cython search (SciPy BLAS + streaming heap)
-        distances, indices = _cython_search(x, self._xb, k)
+        if self._prune is None:
+            distances, indices = _cython_search(x, self._xb, k)
+        else:
+            distances, indices, _ = search_inner_product_pruned(
+                x, self._xb, self._prune, k
+            )
 
         return distances, indices
 
     def reset(self):
         """Remove all vectors from the index."""
         self._xb = None
+        self._prune = None
         self.ntotal = 0
 
     def __repr__(self):

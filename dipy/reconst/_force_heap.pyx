@@ -223,3 +223,33 @@ cdef void heap_finalize_parallel(
         dist_out = out_distances + <size_t>i * k
         idx_out = out_indices + <size_t>i * k
         heap_reorder(dist_out, idx_out, k)
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+@cython.cdivision(True)
+cdef void heap_push_one(
+    float* vals,
+    int64_t* ids,
+    size_t k,
+    float val,
+    int64_t idx
+) noexcept nogil:
+    """
+    Push one element into a single min-heap of size k.
+    """
+    heap_push(vals, ids, k, val, idx)
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+@cython.cdivision(True)
+cdef void heap_sort_one(
+    float* vals,
+    int64_t* ids,
+    size_t k
+) noexcept nogil:
+    """
+    Sort a single heap of size k in descending order.
+    """
+    heap_reorder(vals, ids, k)
