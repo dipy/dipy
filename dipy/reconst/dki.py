@@ -2650,10 +2650,10 @@ def params_to_dki_params(result, *, min_diffusivity=0):
 
     Parameters
     ----------
-    results : array (21)
+    result : array (..., 22)
         Unique elements of the diffusion and kurtosis tensors in the following
-        order: 1) six unique lower triangular DT elements; and 2) Fifteen
-        unique elements of the kurtosis tensor.
+        order: 1) six unique lower triangular DT elements; 2) Fifteen
+        unique elements of the kurtosis tensor; and 3) -log(S0).
     min_diffusivity : float, optional
         Because negative eigenvalues are not physical and small eigenvalues,
         much smaller than the diffusion weighting, cause quite a lot of noise
@@ -2662,7 +2662,7 @@ def params_to_dki_params(result, *, min_diffusivity=0):
 
     Returns
     -------
-    dki_params : array (27)
+    dki_params : array (..., 28)
         All parameters estimated from the diffusion kurtosis model for all N
         voxels. Parameters are ordered as follows:
 
@@ -2670,26 +2670,99 @@ def params_to_dki_params(result, *, min_diffusivity=0):
             2) Three blocks of three elements, containing the first second and
                third coordinates of the diffusion tensor eigenvectors.
             3) Fifteen elements of the kurtosis tensor.
+            4) S0.
 
     """
 
     # Extracting the diffusion tensor parameters from solution
-    DT_elements = result[:6]
+    DT_elements = result[..., :6]
     evals, evecs = decompose_tensor(
         from_lower_triangular(DT_elements), min_diffusivity=min_diffusivity
     )
 
     # Extracting kurtosis tensor parameters from solution
-    MD_square = evals.mean(0) ** 2
-    KT_elements = result[6:21] / MD_square if MD_square else 0.0 * result[6:21]
-    S0 = np.exp(-result[[-1]])
+    MD_square = evals.mean(-1, keepdims=True) ** 2
+    KT_elements = 0.0 * result[..., 6:21]
+    np.divide(result[..., 6:21], MD_square, out=KT_elements, where=MD_square != 0)
+    S0 = np.exp(-result[..., [-1]])
 
     # Write output
     dki_params = np.concatenate(
-        (evals, evecs[0], evecs[1], evecs[2], KT_elements, S0), axis=0
+        (
+            evals,
+            evecs[..., 0, :],
+            evecs[..., 1, :],
+            evecs[..., 2, :],
+            KT_elements,
+            S0,
+        ),
+        axis=-1,
     )
 
     return dki_params
+
+
+def _stacked_ls_dki(design_matrix, y, inverse_design_matrix, weights, return_leverages):
+    """Solve the DKI least squares problem for a stack of voxels.
+
+    Parameters
+    ----------
+    design_matrix : array (g, 22)
+        DKI design matrix.
+    y : array (..., g)
+        Log signals.
+    inverse_design_matrix : array (22, g)
+        Pseudo-inverse of ``design_matrix``.
+    weights : bool or array (..., g)
+        As in :func:`ls_fit_dki`, with array weights given per voxel.
+    return_leverages : bool
+        True to also compute the leverages.
+
+    Returns
+    -------
+    result : array (..., 22)
+        Lower triangular diffusion tensor, kurtosis elements and -log(S0).
+    leverages : array (..., g) or None
+        Leverages when ``return_leverages`` is True.
+    """
+    ols = y @ inverse_design_matrix.T
+    if weights is False:
+        if not return_leverages:
+            return ols, None
+        leverages = np.einsum("ij,ji->i", design_matrix, inverse_design_matrix)
+        return ols, np.broadcast_to(leverages, y.shape)
+
+    if type(weights) is np.ndarray:
+        w2 = weights
+    else:
+        w2 = np.exp(2.0 * (ols @ design_matrix.T))
+
+    # Unit-norm columns: b and b^2 columns differ by ~1e3, which the normal
+    # equations below would square.
+    scale = np.linalg.norm(design_matrix, axis=0)
+    scale[scale == 0] = 1.0
+    a = design_matrix / scale
+    g, n = a.shape
+
+    if np.linalg.matrix_rank(a) < n:
+        # Rank-deficient design: the per-voxel pseudo-inverse, stacked.
+        w = np.sqrt(w2)
+        inv_w_a_w = np.linalg.pinv(w[..., :, None] * design_matrix) * w[..., None, :]
+        result = (inv_w_a_w @ y[..., None])[..., 0]
+        if not return_leverages:
+            return result, None
+        return result, np.einsum("mi,...im->...m", design_matrix, inv_w_a_w)
+
+    # Normal equations A^T W^2 A x = A^T W^2 y for every voxel.
+    outer = (a[:, :, None] * a[:, None, :]).reshape(g, n * n)
+    gram = (w2 @ outer).reshape(*w2.shape[:-1], n, n)
+    rhs = (w2 * y) @ a
+    result = np.linalg.solve(gram, rhs[..., None])[..., 0] / scale
+    if not return_leverages:
+        return result, None
+    # diag(A (W A)^+ W) = w_m^2 a_m^T (A^T W^2 A)^-1 a_m
+    h = np.linalg.solve(gram, np.broadcast_to(a.T, gram.shape[:-1] + (g,)))
+    return result, w2 * np.einsum("mi,...im->...m", a, h)
 
 
 @warning_for_keywords()
@@ -2714,13 +2787,14 @@ def ls_fit_dki(
     design_matrix : array (g, 22)
         Design matrix holding the covariants used to solve for the regression
         coefficients.
-    data : array (g)
-        Data or response variables holding the data.
+    data : array (g) or (..., g)
+        Data or response variables holding the data. Stacked voxels are
+        solved together through their normal equations.
     inverse_design_matrix : array (22, g)
         Inverse of the design matrix.
     return_S0_hat : bool, optional
         Boolean to return (True) or not (False) the S0 values for the fit.
-    weights : bool or array-like, shape (g,), optional
+    weights : bool or array-like, shape (g,) or (..., g), optional
         Parameter indicating whether per-voxel weights are used. If True,
         weights are estimated as the squared predicted signal from an initial
         OLS fit. If an array is provided, these weights must correspond to the
@@ -2738,7 +2812,7 @@ def ls_fit_dki(
 
     Returns
     -------
-    dki_params : array (27)
+    dki_params : array (..., 27)
         All parameters estimated from the diffusion kurtosis model for all N
         voxels. Parameters are ordered as follows:
 
@@ -2746,7 +2820,7 @@ def ls_fit_dki(
             2) Three blocks of three elements, containing the first second and
                third coordinates of the diffusion tensor eigenvectors.
             3) Fifteen elements of the kurtosis tensor.
-    leverages : array (g)
+    leverages : array (g) or (..., g)
         Leverages of the fitting problem (if return_leverages is True)
 
     References
@@ -2758,10 +2832,18 @@ def ls_fit_dki(
     A = design_matrix
     y = np.log(data)
 
-    # weights correspond to *squared* residuals
-    # define W = sqrt(weights), so that W are weights for residuals
-    # e.g. weights for WLS are diag(fn**2), so W are diag(fn)
-    if weights is not False:
+    if y.ndim > 1:
+        result, leverages = _stacked_ls_dki(
+            A,
+            y,
+            inverse_design_matrix,
+            weights=weights,
+            return_leverages=return_leverages,
+        )
+    elif weights is not False:
+        # weights correspond to *squared* residuals
+        # define W = sqrt(weights), so that W are weights for residuals
+        # e.g. weights for WLS are diag(fn**2), so W are diag(fn)
         if type(weights) is np.ndarray:  # user supplied weights
             W = np.diag(np.sqrt(weights))
         else:  # Define weights as diag(fn**2) (fn = fitted signal from OLS)
