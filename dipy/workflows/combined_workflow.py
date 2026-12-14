@@ -2176,6 +2176,44 @@ def _user_mask_on_grid(
     return out_file
 
 
+def _stages_missing_outputs(*, pipeline_stages, execution_order, start, discovered):
+    """Stages before ``start`` that must run again: a later stage reads an
+    output of theirs that is not on disk.
+
+    Parameters
+    ----------
+    pipeline_stages : list of dict
+        Stage configurations from the ``[[pipeline]]`` sections.
+    execution_order : list of str
+        Stage names in execution order.
+    start : str
+        Name of the stage the run starts from.
+    discovered : dict
+        Mapping of each stage before ``start`` to the outputs found on disk,
+        see :func:`discover_stage_outputs`.
+
+    Returns
+    -------
+    list of str
+        Names of the stages to run again, in execution order.
+    """
+    start_idx = execution_order.index(start)
+    refs = {s["name"]: _stage_references(stage=s) for s in pipeline_stages}
+    readers = set(execution_order[start_idx:])
+    rerun = []
+    for name in reversed(execution_order[:start_idx]):
+        needed = {
+            ref.split(".", 1)[1]
+            for reader in readers
+            for ref in refs[reader]
+            if ref.split(".", 1)[0] == name
+        }
+        if needed - discovered.get(name, {}).keys():
+            rerun.append(name)
+            readers.add(name)
+    return rerun[::-1]
+
+
 def _check_gates(*, pipeline_stages, execution_order):
     """Input checks each stage waits on, through the inputs they both read.
 
@@ -2572,8 +2610,28 @@ def execute_semantic_pipeline(
 
     if start:
         start_idx = execution_order.index(start)
-        skipped_stages = execution_order[:start_idx]
+        discovered_outputs = {
+            name: discover_stage_outputs(
+                stage_name=name,
+                stage_config=stage_map[name],
+                io_config=io_config,
+                record=stage_state.get(name, {}),
+            )
+            for name in execution_order[:start_idx]
+        }
+        rerun = _stages_missing_outputs(
+            pipeline_stages=pipeline_stages,
+            execution_order=execution_order,
+            start=start,
+            discovered=discovered_outputs,
+        )
+        skipped_stages = [s for s in execution_order[:start_idx] if s not in rerun]
 
+        if rerun:
+            logger.warning(
+                f"Running again before '{start}', since later stages read "
+                f"their missing outputs: {' → '.join(rerun)}"
+            )
         if skipped_stages:
             logger.info("=" * 60)
             logger.info(f"Resuming from stage '{start}'")
@@ -2586,12 +2644,7 @@ def execute_semantic_pipeline(
                     continue
                 stage_config = stage_map[skipped_stage]
                 record = stage_state.get(skipped_stage, {})
-                discovered = discover_stage_outputs(
-                    stage_name=skipped_stage,
-                    stage_config=stage_config,
-                    io_config=io_config,
-                    record=record,
-                )
+                discovered = discovered_outputs[skipped_stage]
                 if record.get("invalid"):
                     logger.warning(
                         f"The outputs of skipped stage '{skipped_stage}' are out "
@@ -2625,7 +2678,7 @@ def execute_semantic_pipeline(
                     stage_name=skipped_stage, qc=write_qc(record=stages_info[-1])
                 )
 
-        execution_order = execution_order[start_idx:]
+        execution_order = rerun + execution_order[start_idx:]
         logger.info(f"Executing stages: {' → '.join(execution_order)}")
         logger.info("")
 
@@ -2961,11 +3014,38 @@ _BIDS_DERIVATIVE_MAP = {
 }
 
 
+def _gradient_kind(*, path):
+    """Whether a file holds b-values or b-vectors, from its name.
+
+    Parameters
+    ----------
+    path : Path
+        File path.
+
+    Returns
+    -------
+    str or None
+        ``"bvals"``, ``"bvecs"`` or None. Besides the ``.bval(s)`` and
+        ``.bvec(s)`` extensions, names without extension or with ``.txt``
+        ending in ``bval(s)`` or ``bvec(s)`` count, such as the ``bval`` of
+        TractoFlow or the ``bvals`` of HCP.
+    """
+    suffix = path.suffix.lower()
+    for kind in ("bval", "bvec"):
+        names = (kind, f"{kind}s")
+        if suffix.lstrip(".") in names:
+            return f"{kind}s"
+        if suffix in ("", ".txt") and path.stem.lower().endswith(names):
+            return f"{kind}s"
+    return None
+
+
 def _classify_inputs(*, input_files, bids_mode):
     """Sort the positional arguments of ``dipy_auto`` by kind.
 
     Recognised by extension: ``.toml`` configurations, DWI NIfTI files,
-    b-value and b-vector files and HTML reports. A directory holding a
+    b-value and b-vector files (also ``bval(s)`` and ``bvec(s)`` names
+    without extension) and HTML reports. A directory holding a
     ``dataset_description.json`` or a ``sub-*`` entry is a BIDS dataset
     root; in BIDS mode a second directory is the output directory and the
     literal ``participant`` or ``group`` is the analysis level.
@@ -3006,9 +3086,9 @@ def _classify_inputs(*, input_files, bids_mode):
             found["config_file"] = entry
         elif full_suffix in (".nii.gz", ".nii"):
             found["dwi"] = entry
-        elif path.suffix.lower() in (".bval", ".bvals"):
+        elif _gradient_kind(path=path) == "bvals":
             found["bvals"] = entry
-        elif path.suffix.lower() in (".bvec", ".bvecs"):
+        elif _gradient_kind(path=path) == "bvecs":
             found["bvecs"] = entry
         elif name_lower in _ANALYSIS_LEVELS and not path.exists():
             found["analysis_level"] = name_lower

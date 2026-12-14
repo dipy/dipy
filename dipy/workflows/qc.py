@@ -512,8 +512,7 @@ def _load_volume(*, path, volumes=None):
     if volumes is None or img.ndim == 3:
         data = np.asarray(img.dataobj, dtype=np.float32)
     else:
-        data = np.stack([img.dataobj[..., i] for i in volumes], axis=-1)
-        data = data.astype(np.float32)
+        data = np.asanyarray(img.dataobj)[..., list(volumes)].astype(np.float32)
     ornt = nib.orientations.io_orientation(img.affine)
     affine = img.affine @ nib.orientations.inv_ornt_aff(ornt, img.shape[:3])
     return nib.orientations.apply_orientation(data, ornt), affine
@@ -1082,7 +1081,10 @@ def _profiles_figure(*, title, profiles, n_cols=4):
 
 
 def _nonfinite_metric(*, path):
-    """Count of NaN and infinite voxels of an image, read one volume at a time.
+    """Count of NaN and infinite voxels of an image.
+
+    The image is read in one pass: reading a gzipped volume by volume inflates
+    the file again from its start for every volume.
 
     Parameters
     ----------
@@ -1097,10 +1099,7 @@ def _nonfinite_metric(*, path):
     img = nib.load(_first_path(value=path))
     count = 0
     if np.issubdtype(img.get_data_dtype(), np.floating):
-        volumes = img.shape[3] if img.ndim == 4 else 1
-        for i in range(volumes):
-            data = img.dataobj[..., i] if img.ndim == 4 else img.dataobj
-            count += int(np.count_nonzero(~np.isfinite(np.asanyarray(data))))
+        count = int(np.count_nonzero(~np.isfinite(np.asanyarray(img.dataobj))))
     return _metric(
         name="Non-finite voxels (NaN or infinite)",
         value=count,
