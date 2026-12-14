@@ -3488,6 +3488,8 @@ class ReconstForceFlow(Workflow):
         match_dof=12,
         max_basis_condition=20.0,
         max_uncertainty=15.0,
+        fill_relative_peak_threshold=0.5,
+        fill_min_separation_angle=25.0,
         coherence_angle=5.0,
         robust_angle=25.0,
         continuity_alpha=0.25,
@@ -3582,6 +3584,11 @@ class ReconstForceFlow(Workflow):
         max_uncertainty : float, optional
             Peaks whose axis the data leave uncertain by more than this (RMS,
             in degrees) are not reported.
+        fill_relative_peak_threshold : float, optional
+            Relative peak threshold of the posterior-ODF peaks given to
+            white-matter voxels left without a peak.
+        fill_min_separation_angle : float, optional
+            Minimum angle, in degrees, between those posterior-ODF peaks.
         coherence_angle : float, optional
             Expected angle, in degrees, between a fiber and its continuation in
             the next voxel; sets the strength of the continuity term.
@@ -3845,8 +3852,11 @@ class ReconstForceFlow(Workflow):
             res_peaks = force_peaks(
                 force_fit,
                 mask=mask,
+                voxel_size=nib.affines.voxel_sizes(affine),
                 max_uncertainty=max_uncertainty,
                 wm_threshold=wm_threshold,
+                fill_relative_peak_threshold=fill_relative_peak_threshold,
+                fill_min_separation_angle=fill_min_separation_angle,
                 coherence_angle=coherence_angle,
                 robust_angle=robust_angle,
                 continuity_alpha=continuity_alpha,

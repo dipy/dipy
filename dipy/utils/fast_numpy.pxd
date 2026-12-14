@@ -35,19 +35,19 @@ cdef void scalar_multiplication_point(
         double scalar) noexcept nogil
 
 cdef double norm(
-        double * v) noexcept nogil
+        const double * v) noexcept nogil
 
 cdef double dot(
-        double * v1,
-        double * v2) noexcept nogil
+        const double * v1,
+        const double * v2) noexcept nogil
 
 cdef void normalize(
         double * v) noexcept nogil
 
 cdef void cross(
         double * out,
-        double * v1,
-        double * v2) noexcept nogil
+        const double * v1,
+        const double * v2) noexcept nogil
 
 cdef void random_vector(
         double * out,

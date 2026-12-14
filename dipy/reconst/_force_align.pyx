@@ -9,7 +9,7 @@ Inner loops of the FORCE fiber-alignment stage.
 
 The matched library entry of each voxel is kept frozen; only the axes of its
 fiber populations move.  This module holds the per-voxel kernels behind
-``FORCEModel.fit`` and :func:`dipy.reconst.force.postprocess_peaks`:
+``FORCEModel.fit`` and :func:`dipy.reconst.force.force_peaks`:
 
 - :func:`alignment_system` : Gauss-Newton system of the data term,
 - :func:`kernel_signal` : signal of the fiber kernels,
@@ -24,6 +24,8 @@ cimport numpy as cnp
 from cython.parallel cimport prange
 from libc.math cimport cos, exp, fabs, pow, sin, sqrt
 
+from dipy.utils.fast_numpy cimport cross, dot
+
 cdef enum:
     MAX_FIBERS = 3
     MAX_DOF = 6
@@ -31,10 +33,6 @@ cdef enum:
     N_NEIGHBORS = 26
 
 cdef double TINY = 1e-300
-
-
-cdef inline double _dot3(const double* a, const double* b) noexcept nogil:
-    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 
 
 cdef inline void _tangent_frame(
@@ -50,14 +48,12 @@ cdef inline void _tangent_frame(
         e1[0] = 0.0
         e1[1] = d[2]
         e1[2] = -d[1]
-    n = sqrt(_dot3(e1, e1))
+    n = sqrt(dot(e1, e1))
     if n > 0.0:
         e1[0] /= n
         e1[1] /= n
         e1[2] /= n
-    e2[0] = d[1] * e1[2] - d[2] * e1[1]
-    e2[1] = d[2] * e1[0] - d[0] * e1[2]
-    e2[2] = d[0] * e1[1] - d[1] * e1[0]
+    cross(e2, d, e1)
 
 
 cdef void _voxel_system(
@@ -135,8 +131,8 @@ cdef void _voxel_system(
                     val = val * u + p[q]
                 sig += val
                 w = 2.0 * der * t
-                col[2 * k] = w * _dot3(g, frames + 6 * k)
-                col[2 * k + 1] = w * _dot3(g, frames + 6 * k + 3)
+                col[2 * k] = w * dot(g, frames + 6 * k)
+                col[2 * k + 1] = w * dot(g, frames + 6 * k + 3)
         yi = y[i]
         ss += sig * sig
         ys += yi * sig
@@ -425,7 +421,7 @@ def fiber_edges(
                 best_j = -1
                 for j in range(n_fib):
                     if keep[n, j]:
-                        c = fabs(_dot3(&dirs[v, k, 0], &dirs[n, j, 0]))
+                        c = fabs(dot(&dirs[v, k, 0], &dirs[n, j, 0]))
                         if c > best:
                             best = c
                             best_j = j
@@ -435,17 +431,17 @@ def fiber_edges(
                 best_k = k
                 for kk in range(n_fib):
                     if keep[v, kk] and kk != k:
-                        c = fabs(_dot3(&dirs[v, kk, 0], &dirs[n, best_j, 0]))
+                        c = fabs(dot(&dirs[v, kk, 0], &dirs[n, best_j, 0]))
                         if c > best or (c == best and kk < k):
                             best_k = kk
                             break
                 if best_k != k:
                     continue
                 kv = alpha + (1.0 - alpha) * pow(
-                    fabs(_dot3(&unit[o, 0], &dirs[v, k, 0])), power
+                    fabs(dot(&unit[o, 0], &dirs[v, k, 0])), power
                 )
                 kn = alpha + (1.0 - alpha) * pow(
-                    fabs(_dot3(&unit[o, 0], &dirs[n, best_j, 0])), power
+                    fabs(dot(&unit[o, 0], &dirs[n, best_j, 0])), power
                 )
                 partner_v[v, o, k] = <signed char>best_j
                 weight_v[v, o, k] = <float>(gweight[o] * sqrt(kv * kn))
@@ -532,16 +528,16 @@ cdef double _update_voxel(
                 continue
             n = nbr[v, o]
             p = &dirs[n, j, 0]
-            c0 = _dot3(p, &base[v, k, 0])
+            c0 = dot(p, &base[v, k, 0])
             sgn = 1.0
             if c0 < 0.0:
                 sgn = -1.0
                 c0 = -c0
-            cur = _dot3(p, &dirs[v, k, 0])
+            cur = dot(p, &dirs[v, k, 0])
             wt = two_mu * weight[v, o, k] * exp(-(1.0 - cur * cur) * inv_2s2)
             diag += wt * c0 * c0
-            r1 += wt * c0 * sgn * _dot3(p, &frames[v, k, 0, 0])
-            r2 += wt * c0 * sgn * _dot3(p, &frames[v, k, 1, 0])
+            r1 += wt * c0 * sgn * dot(p, &frames[v, k, 0, 0])
+            r2 += wt * c0 * sgn * dot(p, &frames[v, k, 1, 0])
         h[(2 * k) * ndof + 2 * k] += diag
         h[(2 * k + 1) * ndof + 2 * k + 1] += diag
         b[2 * k] += r1
@@ -602,7 +598,7 @@ cdef double _update_voxel(
             nrm = sqrt(nrm)
             for q in range(3):
                 new[q] = cos_cone * ref[v, k, q] + sin_cone * perp[q] / nrm
-        c = 1.0 - fabs(_dot3(new, &dirs[v, k, 0]))
+        c = 1.0 - fabs(dot(new, &dirs[v, k, 0]))
         if c > move:
             move = c
         for q in range(3):

@@ -163,6 +163,16 @@ def test_hemisphere_find_closest():
         nt.assert_equal(hemisphere1.find_closest(hemisphere1.vertices[ii] * 2), ii)
 
 
+def test_find_closest_stacked():
+    sphere1 = unit_octahedron.subdivide(n=4)
+    hemisphere1 = hemi_icosahedron.subdivide(n=4)
+    for sph, sign in ((sphere1, 1.0), (hemisphere1, -1.0)):
+        n = len(sph.vertices) // 2 * 2
+        idx = np.arange(n).reshape(-1, 2)
+        nt.assert_array_equal(sph.find_closest(sign * sph.vertices[idx]), idx)
+        nt.assert_equal(sph.find_closest(np.zeros((2, 0, 3))).shape, (2, 0))
+
+
 def test_hemisphere_subdivide():
     def flip(vertices):
         x, y, z = vertices.T

@@ -73,7 +73,25 @@ DIPY 1.13.0 changes
   ``KurtosisMicrostructureModel``, ``CorrelationTensorModel``,
   ``MeanDiffusionKurtosisModel`` and the fit methods wrapped by ``iter_fit_tensor``.
 
+- ``dipy.reconst.force.force_peaks`` now returns peaks aligned to the data off the
+  sphere grid, drops fibers the data orient to no better than ``max_uncertainty``
+  degrees, fills white-matter voxels left without a peak from the posterior ODF,
+  and, in 3D, makes the peaks coherent across neighboring voxels; pass
+  ``voxel_size`` for anisotropic voxels. ``FORCEModel(..., max_angle=0)`` with
+  ``force_peaks(..., max_uncertainty=1e9)`` is the closest match to the previous
+  grid peaks. ``FORCEModel``, ``force_peaks`` and ``dipy_fit_force`` gain keyword
+  arguments with defaults.
+
+- ``dipy.reconst.force.postprocess_peaks`` is deprecated and will be removed in
+  1.15. ``force_peaks`` does the conversion.
+
 **Core**
+
+- ``Sphere.find_closest`` and ``HemiSphere.find_closest`` accept an array of
+  vectors with shape ``(..., 3)`` and return an index array of shape ``(...)``.
+
+- New ``dipy.core.geometry.tangent_frames``, ``tangent_retract`` and
+  ``clamp_axes_to_cone``, and ``dipy.utils.volume.neighbor_graph``.
 
 - The ``use_logging`` parameter of ``dipy.core.gradients.GradientTable.info`` was
   removed. ``info`` is a property, so the parameter was never reachable and the

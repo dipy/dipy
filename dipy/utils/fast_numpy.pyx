@@ -80,7 +80,7 @@ def scalar_muliplication_point(double[::1] point, double scalar):
     scalar_multiplication_point(&point[0], scalar)
 
 
-cdef double norm(double * v) noexcept nogil:
+cdef double norm(const double * v) noexcept nogil:
     """Compute the vector norm.
 
     Parameters
@@ -92,7 +92,7 @@ cdef double norm(double * v) noexcept nogil:
     return sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
 
 
-cdef double dot(double * v1, double * v2) noexcept nogil:
+cdef double dot(const double * v1, const double * v2) noexcept nogil:
     """Compute vectors dot product.
 
     Parameters
@@ -129,7 +129,7 @@ cdef void normalize(double * v) noexcept nogil:
     v[2] = v[2] * scale
 
 
-cdef void cross(double * out, double * v1, double * v2) noexcept nogil:
+cdef void cross(double * out, const double * v1, const double * v2) noexcept nogil:
     """Compute vectors cross product.
 
     Parameters

@@ -19,6 +19,7 @@ from dipy.core.geometry import (
     cart2sphere,
     cart_distance,
     circumradius,
+    clamp_axes_to_cone,
     compose_matrix,
     compose_transformations,
     decompose_matrix,
@@ -30,6 +31,8 @@ from dipy.core.geometry import (
     rodrigues_axis_rotation,
     sphere2cart,
     sphere_distance,
+    tangent_frames,
+    tangent_retract,
     vec2vec_rotmat,
     vector_cosine,
     vector_norm,
@@ -473,3 +476,38 @@ def test_is_hemispherical():
 
     # Smoke test the ValueError for non unit-vectors
     assert_raises(ValueError, is_hemispherical, xyz * 2.0)
+
+
+@set_random_number_generator(7)
+def test_tangent_frames(rng=None):
+    dirs = rng.normal(size=(4, 5, 3))
+    dirs /= np.linalg.norm(dirs, axis=-1, keepdims=True)
+    dirs[0, 0] = [0.0, 0.0, 1.0]
+    frames = tangent_frames(dirs)
+    assert frames.shape == (4, 5, 2, 3)
+    basis = np.concatenate([dirs[..., None, :], frames], axis=-2)
+    gram = np.einsum("...ia,...ja->...ij", basis, basis)
+    assert_array_almost_equal(gram, np.broadcast_to(np.eye(3), gram.shape))
+    assert_array_equal(tangent_frames(np.zeros(3))[0], 0.0)
+
+
+def test_tangent_retract():
+    z = np.array([0.0, 0.0, 1.0])
+    frames = tangent_frames(z)
+    moved = tangent_retract(z, frames, np.array([1.0, 0.0]))
+    assert_almost_equal(np.linalg.norm(moved), 1.0)
+    assert_almost_equal(np.degrees(np.arccos(moved @ z)), 45.0)
+    assert_almost_equal(moved @ frames[1], 0.0)
+    assert_array_equal(tangent_retract(np.zeros(3), np.zeros((2, 3)), np.zeros(2)), 0)
+
+
+def test_clamp_axes_to_cone():
+    center = np.array([[0.0, 0.0, 1.0]] * 3)
+    angle = np.radians([10.0, 40.0, 170.0])
+    axes = np.stack([np.sin(angle), np.zeros(3), np.cos(angle)], axis=-1)
+    clamped = clamp_axes_to_cone(axes, center, np.radians(25.0))
+    angles = np.degrees(np.arccos(np.sum(clamped * center, axis=-1)))
+    # 170 degrees is the axis 10 degrees from the center, sign flipped.
+    assert_array_almost_equal(angles, [10.0, 25.0, 10.0])
+    assert_array_almost_equal(clamped[2], -axes[2])
+    assert_array_almost_equal(clamped[1, 1], 0.0)

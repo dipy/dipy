@@ -35,26 +35,35 @@ from dipy.reconst.force import (
     create_signal_index,
     force_peaks,
     normalize_signals,
+    postprocess_peaks,
     softmax_stable,
 )
 from dipy.reconst.multi_voxel import MultiVoxelFit
 from dipy.reconst.shm import descoteaux07_legacy_msg, sf_to_sh
+from dipy.sims.voxel import multi_tensor
+
+_AXES = np.array(
+    [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]],
+    dtype=float,
+)
+_REPULSION = get_sphere(name="repulsion100").vertices
+# One shell of 64 directions at b = 2000.
+_HARDI = ((2000.0, _REPULSION[:64]),)
 
 
-def _make_gtab(shells):
-    """Minimal GradientTable: two b0s + 6 directions per non-zero shell."""
-    from dipy.core.gradients import gradient_table
+def _make_gtab(shells, *, n_b0=2):
+    """GradientTable with ``n_b0`` b0s followed by the given shells.
 
-    dirs = np.array(
-        [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]],
-        dtype=float,
-    )
-    bvals = [0, 0]
-    bvecs = [[0, 0, 0], [0, 0, 0]]
-    for b in shells:
-        bvals.extend([b] * 6)
-        bvecs.extend(dirs.tolist())
-    return gradient_table(np.array(bvals, dtype=float), bvecs=np.array(bvecs))
+    Parameters
+    ----------
+    shells : sequence of (float, ndarray (n, 3))
+        b-value and gradient directions of each shell.
+    n_b0 : int, optional
+        Number of b0 volumes.
+    """
+    bvals = [np.zeros(n_b0)] + [np.full(len(dirs), b) for b, dirs in shells]
+    bvecs = [np.zeros((n_b0, 3))] + [dirs for _, dirs in shells]
+    return gradient_table(np.concatenate(bvals), bvecs=np.concatenate(bvecs))
 
 
 # Fit parameters of a voxel whose matched entry carries no fiber.
@@ -65,7 +74,6 @@ _NO_FIBERS = {
     "fiber_fractions": np.zeros(3),
     "fiber_hess": np.zeros((6, 6)),
     "fiber_grad": np.zeros(6),
-    "fiber_aligned": True,
     "wm_fraction": 0.0,
 }
 
@@ -147,6 +155,21 @@ def test_force_peaks_single_voxel():
     npt.assert_array_equal(pam.peak_indices, np.full(5, -1))
     npt.assert_array_equal(pam.peak_values, np.zeros(5))
     npt.assert_allclose(pam.shm_coeff, expected_sh, rtol=1e-12, atol=1e-12)
+
+
+def test_postprocess_peaks_deprecated():
+    """The released label-to-peak conversion keeps its output and warns."""
+    labels = np.zeros((2, len(default_sphere.vertices)))
+    labels[0, [3, 7]] = 1
+    fracs = np.array([[0.6, 0.4, 0.0], [0.0, 0.0, 0.0]])
+    with pytest.warns(DeprecationWarning, match="postprocess_peaks is deprecated"):
+        dirs, inds, vals = postprocess_peaks(labels, default_sphere, fracs)
+    npt.assert_array_equal(inds, [[3, 7, -1, -1, -1], [-1] * 5])
+    npt.assert_array_equal(
+        dirs[0, :2], default_sphere.vertices[[3, 7]].astype(np.float32)
+    )
+    npt.assert_array_equal(dirs[0, 2:], 0.0)
+    npt.assert_array_equal(vals[0, :3], fracs[0].astype(np.float32))
 
 
 def test_normalize_signals():
@@ -481,7 +504,7 @@ def _registry(dipy_home):
 def test_force_cache_keys_on_odi_grid(tmp_path, monkeypatch):
     """The simulation cache is keyed on odi_range and the resolved grid."""
     monkeypatch.setenv("DIPY_HOME", str(tmp_path))
-    gtab = _make_gtab([1000])
+    gtab = _make_gtab([(1000.0, _AXES)])
 
     def gen(**kwargs):
         FORCEModel(gtab).generate(
@@ -516,7 +539,7 @@ def test_force_cache_keys_on_odi_grid(tmp_path, monkeypatch):
 def test_force_cache_keys_on_seed(tmp_path, monkeypatch):
     """The simulation cache is keyed on the generation seed."""
     monkeypatch.setenv("DIPY_HOME", str(tmp_path))
-    gtab = _make_gtab([1000])
+    gtab = _make_gtab([(1000.0, _AXES)])
 
     def gen(**kwargs):
         model = FORCEModel(gtab)
@@ -545,7 +568,7 @@ def test_force_cache_keys_on_seed(tmp_path, monkeypatch):
 def test_force_cache_reports_seedless_legacy_entry(tmp_path, monkeypatch):
     """A legacy cache miss explains why a seeded library is regenerated."""
     monkeypatch.setenv("DIPY_HOME", str(tmp_path))
-    gtab = _make_gtab([1000])
+    gtab = _make_gtab([(1000.0, _AXES)])
 
     FORCEModel(gtab).generate(
         num_simulations=10,
@@ -624,28 +647,16 @@ _legacy_sh_basis = pytest.mark.filterwarnings(
 )
 
 
-def _shell_gtab(*shells):
-    """GradientTable with one b0 and the given ``(b-value, n_directions)`` shells.
-
-    Without arguments: one shell of 64 directions at b = 2000.
-    """
-    dirs = get_sphere(name="repulsion100").vertices
-    bvals, bvecs, first = [0.0], [np.zeros((1, 3))], 0
-    for bval, n_dirs in shells or [(2000.0, 64)]:
-        bvals += [bval] * n_dirs
-        bvecs.append(dirs[first : first + n_dirs])
-        first += n_dirs
-    return gradient_table(np.array(bvals), bvecs=np.concatenate(bvecs))
-
-
 def _stick_signal(gtab, axes, weights):
     """Signal of sticks along ``axes`` on top of an isotropic ball."""
-    signal = (1.0 - np.sum(weights)) * np.exp(-gtab.bvals * 1.0e-3)
-    for axis, weight in zip(axes, weights):
-        signal = signal + weight * np.exp(
-            -gtab.bvals * 2.0e-3 * (gtab.bvecs @ axis) ** 2
-        )
-    return 100.0 * signal
+    weights = np.atleast_1d(np.asarray(weights, dtype=float))
+    mevals = np.array([[2.0e-3, 0.0, 0.0]] * len(weights) + [[1.0e-3] * 3])
+    angles = np.vstack([np.reshape(axes, (-1, 3)), [[1.0, 0.0, 0.0]]])
+    fractions = 100.0 * np.append(weights, 1.0 - weights.sum())
+    signal, _ = multi_tensor(
+        gtab, mevals, S0=100.0, angles=angles, fractions=fractions, snr=None
+    )
+    return signal
 
 
 def _stick_library(gtab, entries, *, wm=0.8):
@@ -703,11 +714,15 @@ def _n_peaks(pam):
 
 @_legacy_sh_basis
 @pytest.mark.parametrize(
-    "shells, tol", [((), 0.1), (((1000.0, 30), (2500.0, 64)), 0.5)]
+    "shells, tol",
+    [
+        (_HARDI, 0.1),
+        (((1000.0, _REPULSION[:30]), (2500.0, _REPULSION[30:94])), 0.5),
+    ],
 )
 def test_force_peaks_leave_the_sphere_grid(shells, tol):
     """Peaks follow fibers that lie between library axes, each fiber on its own."""
-    gtab = _shell_gtab(*shells)
+    gtab = _make_gtab(shells, n_b0=1)
     sims = _stick_library(
         gtab,
         [((_V0,), (1.0,)), ((_V35,), (1.0,)), ((_V0, _V70), (0.7, 0.3))],
@@ -739,7 +754,7 @@ def test_force_peaks_leave_the_sphere_grid(shells, tol):
 @_legacy_sh_basis
 def test_force_peaks_stay_within_max_angle():
     """A peak stops 25 degrees from the library axis, on the way to the fiber."""
-    gtab = _shell_gtab()
+    gtab = _make_gtab(_HARDI, n_b0=1)
     sims = _stick_library(gtab, [((_V0,), (1.0,)), ((_V70,), (1.0,))])
     model = FORCEModel(gtab, simulations=sims, n_neighbors=2)
     fiber = _tilt(_VERTICES[_V0], _VERTICES[_V70], 30.0)
@@ -752,7 +767,7 @@ def test_force_peaks_stay_within_max_angle():
 @_legacy_sh_basis
 def test_force_peaks_drop_undetermined_fibers():
     """A fiber the data cannot orient is not reported."""
-    gtab = _shell_gtab()
+    gtab = _make_gtab(_HARDI, n_b0=1)
     sims = _stick_library(gtab, [((_V0, _V70), (0.99, 0.01))])
     model = FORCEModel(gtab, simulations=sims, n_neighbors=1)
     rng = np.random.default_rng(0)
@@ -769,7 +784,7 @@ def test_force_peaks_drop_undetermined_fibers():
 @_legacy_sh_basis
 def test_force_peaks_fill_white_matter_from_posterior_odf():
     """A white-matter voxel whose entry has no fiber takes its ODF peaks."""
-    gtab = _shell_gtab()
+    gtab = _make_gtab(_HARDI, n_b0=1)
     sims = _stick_library(gtab, [((_V0,), (1.0,)), ((_V0,), (0.6,)), ((_V0,), (0.3,))])
     # Entries 1 and 2: fibers not labelled, in white matter (fraction 0.6)
     # and outside it (0.4).
@@ -796,7 +811,7 @@ def test_force_peaks_fill_white_matter_from_posterior_odf():
 @_legacy_sh_basis
 def test_force_peaks_coherence():
     """Continuity averages out noise along a bundle, not across two bundles."""
-    gtab = _shell_gtab((2000.0, 30))
+    gtab = _make_gtab([(2000.0, _REPULSION[:30])], n_b0=1)
     sims = _stick_library(
         gtab, [((_V0,), (1.0,)), ((_V35,), (1.0,)), ((_V70,), (1.0,))]
     )
@@ -833,7 +848,7 @@ def test_force_peaks_coherence():
 @_legacy_sh_basis
 def test_force_peaks_need_a_usable_shell():
     """Without a shell that resolves anisotropy the library axes are kept."""
-    gtab = _make_gtab([1000])  # six gradients along three axes only
+    gtab = _make_gtab([(1000.0, _AXES)])  # six gradients along three axes only
     sims = _stick_library(gtab, [((_V0,), (1.0,)), ((_V70,), (1.0,))])
     model = FORCEModel(gtab, simulations=sims, n_neighbors=2)
     data = np.tile(sims["signals"][0], (2, 2, 2, 1))
@@ -845,7 +860,7 @@ def test_force_peaks_need_a_usable_shell():
 
 def test_fiber_kernels_predict_moved_fibers():
     """Kernels taken from an entry's signal give its signal for any fiber axes."""
-    gtab = _shell_gtab()
+    gtab = _make_gtab(_HARDI, n_b0=1)
     ops = _alignment_operators(gtab, default_sphere)
     # Three mutually (almost) orthogonal fibers: their second-degree parts
     # cancel in the signal, so that part of each kernel must come from what
@@ -895,7 +910,7 @@ def test_fiber_kernels_predict_moved_fibers():
 
 def test_alignment_system_matches_finite_differences():
     """The descent direction is the slope of the cost along the tangent frame."""
-    gtab = _shell_gtab()
+    gtab = _make_gtab(_HARDI, n_b0=1)
     ops = _alignment_operators(gtab, default_sphere)
     sims = _stick_library(gtab, [((_V0, _V35, _V70), (0.5, 0.3, 0.2))])
     vertex = np.array([[_V0, _V35, _V70]])

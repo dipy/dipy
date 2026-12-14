@@ -7,7 +7,10 @@ import warnings
 
 import numpy as np
 
+from dipy.core.geometry import clamp_axes_to_cone, tangent_frames, tangent_retract
 from dipy.core.gradients import unique_bvals_tolerance
+from dipy.core.sphere import Sphere
+from dipy.data import default_sphere
 from dipy.direction.peaks import PeaksAndMetrics, _pam_from_attrs
 from dipy.reconst._force_align import (
     alignment_system as _alignment_system,
@@ -19,7 +22,7 @@ from dipy.reconst._force_search import search_inner_product as _cython_search
 from dipy.reconst.base import ReconstFit, ReconstModel
 from dipy.reconst.dirspeed import peak_directions
 from dipy.reconst.multi_voxel import MultiVoxelFit, multi_voxel_fit
-from dipy.reconst.shm import real_sh_descoteaux, sf_to_sh, sh_to_sf_matrix
+from dipy.reconst.shm import sf_to_sh, sh_to_sf_matrix, sph_harm_ind_list
 from dipy.sims._force_core import (
     DEFAULT_THREE_FIBER_MIN_ANGLE,
     DEFAULT_TWO_FIBER_MIN_ANGLE,
@@ -34,9 +37,11 @@ from dipy.sims.force import (
     resolve_num_odi_values,
     save_force_simulations,
 )
+from dipy.utils.deprecator import deprecate_with_version
 from dipy.utils.logging import logger
 from dipy.utils.multiproc import get_usable_cpu_affinity
 from dipy.utils.optpkg import optional_package
+from dipy.utils.volume import neighbor_graph
 
 ray, has_ray, _ = optional_package("ray")
 
@@ -718,13 +723,74 @@ def compute_microstructure_uncertainty_ambiguity(vals, weights, prior_range):
     return uncertainty, ambiguity
 
 
-def postprocess_peaks(
+@deprecate_with_version(
+    "dipy.reconst.force.postprocess_peaks is deprecated; use force_peaks, which "
+    "returns peaks aligned to the data",
+    since="1.13",
+    until="1.15",
+)
+def postprocess_peaks(preds, target_sphere, fracs):
+    """Convert binary fiber labels to peak arrays on the sphere grid.
+
+    Parameters
+    ----------
+    preds : ndarray (..., n_vertices)
+        1 at the sphere vertices carrying a fiber.
+    target_sphere : Sphere
+        Sphere of the labels.
+    fracs : ndarray (..., F)
+        Fiber fractions.
+
+    Returns
+    -------
+    peak_dirs : ndarray (..., 5, 3)
+        Vertices of the labeled fibers.
+    peak_indices : ndarray (..., 5)
+        Their vertex indices, -1 where there is none.
+    peak_values : ndarray (..., 5)
+        Fiber fractions.
+    """
+    original_shape = preds.shape[:-1]
+    preds_flat = preds.reshape(-1, preds.shape[-1])
+    fracs_flat = fracs.reshape(-1, fracs.shape[-1])
+
+    n_voxels = preds_flat.shape[0]
+    vertices = target_sphere.vertices
+
+    peaks_output = np.zeros((n_voxels, 5, 3), dtype=np.float32)
+    peak_indices = np.full((n_voxels, 5), -1, dtype=np.int32)
+    peak_vals = np.zeros((n_voxels, 5), dtype=np.float32)
+
+    for i in range(n_voxels):
+        mask = preds_flat[i] == 1
+        coords = vertices[mask]
+        indices = np.where(mask)[0]
+
+        num = min(len(coords), 5)
+        if num > 0:
+            peaks_output[i, :num] = coords[:num]
+            peak_indices[i, :num] = indices[:num]
+
+        num_fracs = min(5, fracs_flat[i].shape[0])
+        peak_vals[i, :num_fracs] = fracs_flat[i][:num_fracs]
+
+    peaks_output = peaks_output.reshape((*original_shape, 5, 3))
+    peak_indices = peak_indices.reshape((*original_shape, 5))
+    peak_vals = peak_vals.reshape((*original_shape, 5))
+
+    return peaks_output, peak_indices, peak_vals
+
+
+def _fiber_peaks(
     fits,
     support,
     *,
     model=None,
+    voxel_size=None,
     max_uncertainty=15.0,
     wm_threshold=0.5,
+    fill_relative_peak_threshold=0.5,
+    fill_min_separation_angle=25.0,
     coherence_angle=5.0,
     robust_angle=25.0,
     continuity_alpha=0.25,
@@ -733,15 +799,6 @@ def postprocess_peaks(
 ):
     """Peaks of FORCE fits, aligned to the data and coherent across voxels.
 
-    The fibers of the library entry matched to each voxel keep their
-    fractions, diffusivities and dispersion; their axes are those aligned to
-    the voxel's data by ``FORCEModel.fit``, off the sphere grid. Fibers the
-    data cannot orient to within ``max_uncertainty`` are not reported.
-    White-matter voxels left without a peak take the peaks of their posterior
-    ODF. In a 3D volume the axes are then regularized by fiber continuity
-    between neighboring voxels, each axis yielding to its neighbors only as
-    far as its own data leave it undetermined; isotropic voxels are assumed.
-
     Parameters
     ----------
     fits : ndarray of FORCEFit
@@ -749,25 +806,18 @@ def postprocess_peaks(
     support : ndarray of bool
         Voxels for which peaks are returned.
     model : FORCEModel, optional
-        Model of the fits; needed for the spatial stage.
-    max_uncertainty : float, optional
-        Peaks whose axis the data leave uncertain by more than this (RMS, in
-        degrees) are not reported.
-    wm_threshold : float, optional
-        Voxels with at least this white-matter fraction that are left without
-        a peak take the peaks of their posterior ODF. Use the ``wm_threshold``
-        the library was generated with (see ``FORCEModel.generate``).
-    coherence_angle : float, optional
-        Expected angle, in degrees, between a fiber and its continuation in
-        the next voxel; sets the strength of the continuity term.
-    robust_angle : float, optional
-        Scale, in degrees, of the robust (Welsch) continuity penalty.
-    continuity_alpha, continuity_power : float, optional
-        Fiber-continuity kernel ``alpha + (1 - alpha) |offset . axis|^power``
-        weighting each neighbor by how well it lies along the fiber.
-    max_link_angle : float, optional
-        Fibers of neighboring voxels further apart than this, in degrees, are
-        not linked.
+        Model of the fits. Without it the fiber axes are reported as matched,
+        with no uncertainty filter and no spatial stage.
+    voxel_size : sequence of 3 floats, optional
+        Voxel dimensions of a 3D ``support``; isotropic when not given.
+    max_uncertainty, wm_threshold : float, optional
+        See :func:`force_peaks`.
+    fill_relative_peak_threshold, fill_min_separation_angle : float, optional
+        See :func:`force_peaks`.
+    coherence_angle, robust_angle : float, optional
+        See :func:`force_peaks`.
+    continuity_alpha, continuity_power, max_link_angle : float, optional
+        See :func:`force_peaks`.
 
     Returns
     -------
@@ -778,8 +828,6 @@ def postprocess_peaks(
     peak_values : ndarray (..., 5)
         Fiber fraction of each peak.
     """
-    from dipy.sims.force import default_sphere
-
     flat = np.flatnonzero(support)
     fits = fits[flat]
     peak_dirs = np.zeros((support.size, 5, 3), dtype=np.float32)
@@ -788,14 +836,14 @@ def postprocess_peaks(
     if len(fits):
         fibers = {
             key: np.stack([fit._params[f"fiber_{key}"] for fit in fits])
-            for key in ("dirs", "ref", "keep", "fractions", "hess", "grad", "aligned")
+            for key in ("dirs", "ref", "keep", "fractions", "hess", "grad")
         }
         keep = fibers.pop("keep")
-        aligned = fibers.pop("aligned").astype(bool)
+        aligned = model is not None and bool(_alignment_context(model)["ops"]["shells"])
         n_fib = keep.shape[1]
         max_spread = np.deg2rad(max_uncertainty)
-        spread = _fiber_uncertainty(fibers["hess"], keep)
-        keep &= ~aligned[:, None] | (spread <= max_spread)
+        if aligned:
+            keep &= _fiber_uncertainty(fibers["hess"], keep) <= max_spread
 
         wm = np.array([fit._params["wm_fraction"] for fit in fits])
         prior = np.eye(2 * n_fib) / max_spread**2
@@ -806,8 +854,8 @@ def postprocess_peaks(
             axes, values, _ = peak_directions(
                 np.asarray(odf, dtype=np.float64),
                 default_sphere,
-                relative_peak_threshold=0.5,
-                min_separation_angle=25,
+                relative_peak_threshold=fill_relative_peak_threshold,
+                min_separation_angle=fill_min_separation_angle,
             )
             count = min(len(axes), n_fib)
             fibers["dirs"][row] = 0.0
@@ -821,12 +869,14 @@ def postprocess_peaks(
         fibers["valid"] = np.linalg.norm(fibers["ref"], axis=-1) > 0
 
         dirs = fibers["dirs"]
-        if support.ndim == 3 and keep.any() and aligned.any():
-            fibers["frames"] = _tangent_frames(dirs)
+        if support.ndim == 3 and keep.any() and aligned:
+            fibers["frames"] = tangent_frames(dirs)
             dirs = _align_coherent(
                 fibers,
                 keep,
-                _neighbor_graph(support, (1, 1, 1)),
+                neighbor_graph(
+                    support, (1, 1, 1) if voxel_size is None else voxel_size
+                ),
                 max_angle=model.max_angle,
                 coherence_angle=coherence_angle,
                 robust_angle=robust_angle,
@@ -841,7 +891,7 @@ def postprocess_peaks(
         kept = np.take_along_axis(keep, rank, axis=1)
         axes = np.take_along_axis(dirs, rank[..., None], axis=1)
         values = np.take_along_axis(fibers["fractions"], rank, axis=1)
-        nearest = _nearest_vertex(axes, default_sphere.vertices)
+        nearest = default_sphere.find_closest(axes)
         peak_dirs[flat, :n_fib] = np.where(kept[..., None], axes, 0.0)
         peak_vals[flat, :n_fib] = np.where(kept, values, 0.0)
         peak_indices[flat, :n_fib] = np.where(kept, nearest, -1)
@@ -1386,9 +1436,6 @@ class FORCEModel(ReconstModel):
         params_arrays["fiber_fractions"] = aligned["fractions"]
         params_arrays["fiber_hess"] = aligned["hess"] / noise[:, None, None]
         params_arrays["fiber_grad"] = aligned["grad"] / noise[:, None]
-        params_arrays["fiber_aligned"] = np.full(
-            n_vox, bool(_alignment_context(self)["ops"]["shells"])
-        )
 
         # Per-microstructure uncertainty and ambiguity from posterior density.
         # The FWHM-KDE ambiguity is the dominant serial cost; numpy releases the
@@ -1440,7 +1487,7 @@ class FORCEModel(ReconstModel):
             entropy_val = p.get("entropy", 0.0)
             if entropy_val is not None and np.isnan(entropy_val):
                 p["entropy"] = None
-            fits[i] = FORCEFit(None, p)
+            fits[i] = FORCEFit(self, p)
 
         return fits[0] if single else fits
 
@@ -1795,8 +1842,11 @@ def force_peaks(
     *,
     mask=None,
     sh_order=8,
+    voxel_size=None,
     max_uncertainty=15.0,
     wm_threshold=0.5,
+    fill_relative_peak_threshold=0.5,
+    fill_min_separation_angle=25.0,
     coherence_angle=5.0,
     robust_angle=25.0,
     continuity_alpha=0.25,
@@ -1804,6 +1854,14 @@ def force_peaks(
     max_link_angle=45.0,
 ):
     """Create a PeaksAndMetrics object from a FORCEFit or MultiVoxelFit.
+
+    Each voxel's fibers keep the fractions, diffusivities and dispersion of
+    its matched library entry; their axes are those ``FORCEModel.fit`` aligned
+    to the voxel's data, off the sphere grid. Fibers the data cannot orient to
+    within ``max_uncertainty`` are dropped, and white-matter voxels left
+    without a peak take the peaks of their posterior ODF. In a 3D volume the
+    axes are then made coherent along fibers, each axis yielding to its
+    neighbors only as far as its own data leave it undetermined.
 
     Parameters
     ----------
@@ -1813,6 +1871,9 @@ def force_peaks(
         Optional brain mask.
     sh_order : int, optional
         Spherical harmonics order for the coefficients.
+    voxel_size : sequence of 3 floats, optional
+        Voxel dimensions, which orient the continuity between neighbors.
+        Isotropic voxels are assumed when not given.
     max_uncertainty : float, optional
         Peaks whose axis the data leave uncertain by more than this (RMS, in
         degrees) are not reported.
@@ -1820,14 +1881,21 @@ def force_peaks(
         Voxels with at least this white-matter fraction that are left without
         a peak take the peaks of their posterior ODF. Use the ``wm_threshold``
         the library was generated with (see ``FORCEModel.generate``).
+    fill_relative_peak_threshold : float, optional
+        Relative peak threshold of the posterior-ODF peaks used to fill
+        white-matter voxels.
+    fill_min_separation_angle : float, optional
+        Minimum angle, in degrees, between those posterior-ODF peaks.
     coherence_angle : float, optional
         Expected angle, in degrees, between a fiber and its continuation in
         the next voxel; sets the strength of the continuity term.
     robust_angle : float, optional
         Scale, in degrees, of the robust (Welsch) continuity penalty.
-    continuity_alpha, continuity_power : float, optional
-        Fiber-continuity kernel ``alpha + (1 - alpha) |offset . axis|^power``
-        weighting each neighbor by how well it lies along the fiber.
+    continuity_alpha : float, optional
+        Weight ``alpha`` of a neighbor lying across the fiber, in the
+        continuity kernel ``alpha + (1 - alpha) |offset . axis|^power``.
+    continuity_power : float, optional
+        Exponent ``power`` of that kernel.
     max_link_angle : float, optional
         Fibers of neighboring voxels further apart than this, in degrees, are
         not linked.
@@ -1835,13 +1903,15 @@ def force_peaks(
     Notes
     -----
     Multi-voxel ODF conversion uses 10,000-voxel blocks to bound temporary
-    memory. See :func:`postprocess_peaks` for how the peaks are obtained.
+    memory.
     """
-    from dipy.sims.force import default_sphere
-
     peak_params = {
+        "model": fitted_object.model,
+        "voxel_size": voxel_size,
         "max_uncertainty": max_uncertainty,
         "wm_threshold": wm_threshold,
+        "fill_relative_peak_threshold": fill_relative_peak_threshold,
+        "fill_min_separation_angle": fill_min_separation_angle,
         "coherence_angle": coherence_angle,
         "robust_angle": robust_angle,
         "continuity_alpha": continuity_alpha,
@@ -1849,9 +1919,8 @@ def force_peaks(
         "max_link_angle": max_link_angle,
     }
     if not isinstance(fitted_object, MultiVoxelFit):
-        # Single Voxel Case
         odf = fitted_object.odf
-        p_out, p_ind, p_val = postprocess_peaks(
+        p_out, p_ind, p_val = _fiber_peaks(
             np.array([fitted_object], dtype=object),
             np.ones(1, dtype=bool),
             **peak_params,
@@ -1888,11 +1957,8 @@ def force_peaks(
             del block, odf
 
         support = fit_mask if mask is None else fit_mask & mask.reshape(-1)
-        res_dirs, res_inds, res_vals = postprocess_peaks(
-            fits,
-            support.reshape(original_shape),
-            model=fitted_object.model,
-            **peak_params,
+        res_dirs, res_inds, res_vals = _fiber_peaks(
+            fits, support.reshape(original_shape), **peak_params
         )
         if res_sh is not None:
             res_sh = res_sh.reshape((*original_shape, res_sh.shape[-1]))
@@ -1910,20 +1976,19 @@ def force_peaks(
     )
 
 
-_NEIGHBOR_OFFSETS = np.array(
-    [
-        (i, j, k)
-        for i in (-1, 0, 1)
-        for j in (-1, 0, 1)
-        for k in (-1, 0, 1)
-        if (i, j, k) != (0, 0, 0)
-    ],
-    dtype=np.int64,
-)
-
-
 def _legendre_monomials(degree):
-    """Coefficients of the even powers of ``t`` in the Legendre polynomial."""
+    """Return the coefficients of the even powers of ``t`` in ``P_degree(t)``.
+
+    Parameters
+    ----------
+    degree : int
+        Even Legendre degree.
+
+    Returns
+    -------
+    coeffs : ndarray (degree // 2 + 1,)
+        Coefficients of ``t^0, t^2, ..., t^degree``.
+    """
     coeffs = np.zeros(degree + 1)
     coeffs[degree] = 1.0
     return np.polynomial.legendre.leg2poly(coeffs)[::2]
@@ -1959,18 +2024,11 @@ def _alignment_operators(
         vertices, ``starts`` first SH coefficient of each even degree,
         ``degrees`` and ``mono`` monomial coefficients of ``P_l``.
     """
-    from dipy.core.geometry import cart2sphere
-
     bvals = np.asarray(gtab.bvals, dtype=np.float64)
     bvecs = np.asarray(gtab.bvecs, dtype=np.float64)
     dwi = bvals > gtab.b0_threshold
     rounded = np.round(bvals / shell_tol) * shell_tol
     vertices = np.asarray(sphere.vertices, dtype=np.float64)
-
-    def basis(points, order):
-        _, theta, phi = cart2sphere(points[:, 0], points[:, 1], points[:, 2])
-        mat, _, degree = real_sh_descoteaux(order, theta, phi, legacy=False)
-        return mat, np.asarray(degree)
 
     shells = []
     shell = np.full(len(bvals), -1, dtype=np.int32)
@@ -1982,7 +2040,7 @@ def _alignment_operators(
         for candidate in range(sh_order_max - sh_order_max % 2, 1, -2):
             if (candidate + 1) * (candidate + 2) // 2 > len(idx):
                 continue
-            mat, degree_of = basis(bvecs[idx], candidate)
+            mat = _sh_basis(bvecs[idx], candidate)
             singular = np.linalg.svd(mat, compute_uv=False)
             if singular[0] <= max_condition * singular[-1]:
                 order = candidate
@@ -1998,9 +2056,12 @@ def _alignment_operators(
             {
                 "idx": idx,
                 "pinv": np.linalg.pinv(mat),
-                "basis": basis(vertices, order)[0],
+                "basis": _sh_basis(vertices, order),
                 "starts": np.array(
-                    [np.flatnonzero(degree_of == d)[0] for d in degrees]
+                    [
+                        np.flatnonzero(sph_harm_ind_list(order)[1] == d)[0]
+                        for d in degrees
+                    ]
                 ),
                 "degrees": degrees,
                 "mono": mono,
@@ -2012,6 +2073,31 @@ def _alignment_operators(
         "n_term": sh_order_max // 2 + 1,
         "shells": shells,
     }
+
+
+def _sh_basis(points, order):
+    """Return the symmetric, non-legacy descoteaux07 SH basis at unit vectors.
+
+    Parameters
+    ----------
+    points : ndarray (P, 3)
+        Unit vectors.
+    order : int
+        Maximal even SH order.
+
+    Returns
+    -------
+    basis : ndarray (P, n_coef)
+        Basis evaluated at ``points``, coefficients ordered as
+        ``sph_harm_ind_list(order)``.
+    """
+    return sh_to_sf_matrix(
+        Sphere(xyz=points),
+        sh_order_max=order,
+        basis_type="descoteaux07",
+        legacy=False,
+        return_inv=False,
+    ).T
 
 
 def _fiber_vertices(labels, *, max_fibers=3):
@@ -2144,7 +2230,21 @@ def _fiber_kernels(signals, vertex, valid, sphere, ops, *, prior=None, ridge=1e-
 
 
 def _wm_dispersion(simulations, index):
-    """Orientation dispersion of the white-matter compartment of entries."""
+    """Return the orientation dispersion of the white-matter compartment.
+
+    Parameters
+    ----------
+    simulations : dict
+        FORCE simulation library.
+    index : ndarray of int
+        Library entries.
+
+    Returns
+    -------
+    dispersion : ndarray
+        Voxel dispersion with the isotropic compartments (dispersion 1)
+        removed, per unit white-matter fraction.
+    """
     wm = simulations["wm_fraction"][index].astype(np.float64)
     iso = simulations["gm_fraction"][index].astype(np.float64)
     iso += simulations["csf_fraction"][index]
@@ -2197,9 +2297,20 @@ def _kernel_prior_table(simulations, sphere, ops, *, max_entries=30000):
 
 
 def _alignment_context(model):
-    """Operators and kernel prior of a FORCE model (cached on the model)."""
-    from dipy.sims.force import default_sphere
+    """Return the alignment operators and kernel prior of a FORCE model.
 
+    Parameters
+    ----------
+    model : FORCEModel
+        Model with a loaded library; the context is cached on it.
+
+    Returns
+    -------
+    context : dict
+        ``signals`` (the library signals it was built from), ``sphere``,
+        ``ops`` from :func:`_alignment_operators` and ``prior`` from
+        :func:`_kernel_prior_table`.
+    """
     simulations = model.simulations
     cached = getattr(model, "_alignment_cache", None)
     if cached is not None and cached["signals"] is simulations["signals"]:
@@ -2215,28 +2326,6 @@ def _alignment_context(model):
     }
     model._alignment_cache = context
     return context
-
-
-def _retract(dirs, frames, step):
-    """Move unit vectors along their tangent frames and renormalize."""
-    moved = dirs + np.einsum("nfca,nfc->nfa", frames, step)
-    norm = np.linalg.norm(moved, axis=-1, keepdims=True)
-    return moved / np.maximum(norm, EPSILON)
-
-
-def _clamp_to_cone(dirs, center, max_angle):
-    """Keep each axis within ``max_angle`` (radians) of its ``center`` axis."""
-    cos_max = np.cos(max_angle)
-    cosine = np.einsum("nfa,nfa->nf", dirs, center)
-    dirs = dirs * np.where(cosine < 0, -1.0, 1.0)[..., None]
-    cosine = np.abs(cosine)
-    outside = cosine < cos_max
-    if outside.any():
-        perp = dirs - cosine[..., None] * center
-        perp /= np.maximum(np.linalg.norm(perp, axis=-1, keepdims=True), EPSILON)
-        edge = cos_max * center + np.sin(max_angle) * perp
-        dirs = np.where(outside[..., None], edge, dirs)
-    return dirs
 
 
 def _align_voxelwise(signals, entries, model, *, n_iter=4):
@@ -2304,11 +2393,10 @@ def _align_voxelwise(signals, entries, model, *, n_iter=4):
     rest = matched.astype(np.float32) - _kernel_signal(ref, valid8, poly, shell, gdirs)
     signals = np.ascontiguousarray(signals, dtype=np.float32)
 
-    def system(dirs):
-        return _alignment_system(signals, rest, dirs, valid8, poly, shell, gdirs)
-
     dirs = ref.copy()
-    hess, grad, cost, frames = system(dirs)
+    hess, grad, cost, frames = _alignment_system(
+        signals, rest, dirs, valid8, poly, shell, gdirs
+    )
     free = np.repeat(valid, 2, axis=1)
     eye = np.eye(2 * n_fib)[None]
     pinned = (~free)[:, :, None] * eye
@@ -2321,11 +2409,13 @@ def _align_voxelwise(signals, entries, model, *, n_iter=4):
         step = step.reshape(n_vox, n_fib, 2)
         length = np.linalg.norm(step, axis=-1, keepdims=True)
         step *= np.minimum(1.0, step_limit / np.maximum(length, EPSILON))
-        trial = _clamp_to_cone(
-            _retract(dirs, frames, step), ref, np.deg2rad(model.max_angle)
+        trial = clamp_axes_to_cone(
+            tangent_retract(dirs, frames, step), ref, np.deg2rad(model.max_angle)
         )
         trial = np.ascontiguousarray(np.where(valid[..., None], trial, 0.0))
-        hess_t, grad_t, cost_t, frames_t = system(trial)
+        hess_t, grad_t, cost_t, frames_t = _alignment_system(
+            signals, rest, trial, valid8, poly, shell, gdirs
+        )
         better = cost_t < cost
         damping = np.where(better, damping / 3.0, damping * 10.0)
         dirs[better] = trial[better]
@@ -2364,57 +2454,17 @@ def _fiber_uncertainty(precision, valid):
     return np.where(valid, np.sqrt(np.maximum(var, 0.0)), np.inf)
 
 
-def _neighbor_graph(mask, voxel_size):
-    """26-neighborhood of the voxels selected by a 3D mask.
-
-    Parameters
-    ----------
-    mask : ndarray of bool (X, Y, Z)
-        Voxels of the graph, in C order.
-    voxel_size : sequence of 3 floats
-        Voxel dimensions.
-
-    Returns
-    -------
-    graph : dict
-        ``nbr`` (V, 26) neighbor index or ``-1``, ``unit`` (26, 3) unit
-        offsets, ``weight`` (26,) inverse squared distance (1 for the closest
-        neighbors), ``order`` (V,) voxels sorted by color and
-        ``color_start`` (9,); voxels of one color are never neighbors.
-    """
-    coords = np.argwhere(mask)
-    index = np.full(mask.shape, -1, dtype=np.int64)
-    index[tuple(coords.T)] = np.arange(len(coords))
-    shape = np.array(mask.shape)
-    nbr = np.full((len(coords), len(_NEIGHBOR_OFFSETS)), -1, dtype=np.int64)
-    for k, offset in enumerate(_NEIGHBOR_OFFSETS):
-        shifted = coords + offset
-        inside = np.all((shifted >= 0) & (shifted < shape), axis=1)
-        nbr[inside, k] = index[tuple(shifted[inside].T)]
-    physical = _NEIGHBOR_OFFSETS * np.asarray(voxel_size, dtype=np.float64)
-    dist2 = np.sum(physical**2, axis=1)
-    color = (coords % 2) @ np.array([1, 2, 4])
-    order = np.argsort(color, kind="stable").astype(np.int64)
-    return {
-        "nbr": nbr,
-        "unit": np.ascontiguousarray(physical / np.sqrt(dist2)[:, None]),
-        "weight": np.ascontiguousarray(dist2.min() / dist2),
-        "order": order,
-        "color_start": np.searchsorted(color[order], np.arange(9)).astype(np.int64),
-    }
-
-
 def _align_coherent(
     fibers,
     keep,
     graph,
     *,
-    max_angle,
-    coherence_angle,
-    robust_angle,
-    continuity_alpha,
-    continuity_power,
-    max_link_angle,
+    max_angle=25.0,
+    coherence_angle=5.0,
+    robust_angle=25.0,
+    continuity_alpha=0.25,
+    continuity_power=4.0,
+    max_link_angle=45.0,
     n_sweeps=10,
 ):
     """Spatially coherent fiber axes under the frozen-microstructure data term.
@@ -2431,13 +2481,12 @@ def _align_coherent(
     keep : ndarray of bool (V, F)
         Fibers that take part in the continuity term.
     graph : dict
-        Output of :func:`_neighbor_graph`.
-    max_angle, coherence_angle, robust_angle : float
-        Trust-region radius, expected angle between linked fibers and robust
-        scale, in degrees (see :func:`force_peaks`).
-    continuity_alpha, continuity_power : float
-        Fiber-continuity kernel (see :func:`force_peaks`).
-    max_link_angle : float
+        Output of :func:`dipy.utils.volume.neighbor_graph`.
+    max_angle : float, optional
+        Trust-region radius around the library axis, in degrees.
+    coherence_angle, robust_angle, continuity_alpha, continuity_power : float, optional
+        Continuity term, see :func:`force_peaks`.
+    max_link_angle : float, optional
         Largest angle, in degrees, between linked fibers.
     n_sweeps : int, optional
         Number of Gauss-Seidel sweeps.
@@ -2489,55 +2538,3 @@ def _align_coherent(
         np.deg2rad(0.05),
     )
     return dirs
-
-
-def _nearest_vertex(axes, vertices, *, block_size=50_000):
-    """Index of the sphere vertex closest to each axis, up to sign.
-
-    Parameters
-    ----------
-    axes : ndarray (..., 3)
-        Unit vectors.
-    vertices : ndarray (n_vertices, 3)
-        Sphere vertices.
-    block_size : int, optional
-        Number of axes compared with the sphere at a time.
-
-    Returns
-    -------
-    index : ndarray of int (...)
-        Closest vertex of every axis.
-    """
-    vertices = np.ascontiguousarray(vertices, dtype=np.float32)
-    flat = np.ascontiguousarray(axes, dtype=np.float32).reshape(-1, 3)
-    index = np.empty(len(flat), dtype=np.int64)
-    for start in range(0, len(flat), block_size):
-        cosine = flat[start : start + block_size] @ vertices.T
-        index[start : start + block_size] = np.abs(cosine, out=cosine).argmax(axis=1)
-    return index.reshape(np.shape(axes)[:-1])
-
-
-def _tangent_frames(dirs):
-    """Two orthonormal vectors spanning the tangent plane at each unit vector.
-
-    Same construction as ``_tangent_frame`` in ``_force_align.pyx``.
-
-    Parameters
-    ----------
-    dirs : ndarray (..., 3)
-        Unit vectors.
-
-    Returns
-    -------
-    frames : ndarray (..., 2, 3)
-        Tangent frame of every vector.
-    """
-    d = np.asarray(dirs, dtype=np.float64)
-    zero = np.zeros(d.shape[:-1])
-    e1 = np.where(
-        (np.abs(d[..., 2]) < 0.9)[..., None],
-        np.stack([d[..., 1], -d[..., 0], zero], axis=-1),
-        np.stack([zero, d[..., 2], -d[..., 1]], axis=-1),
-    )
-    e1 /= np.maximum(np.linalg.norm(e1, axis=-1, keepdims=True), EPSILON)
-    return np.stack([e1, np.cross(d, e1)], axis=-2)

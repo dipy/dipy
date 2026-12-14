@@ -281,17 +281,16 @@ class Sphere:
 
         Parameters
         ----------
-        xyz : array-like, 3 elements
-            A unit vector
+        xyz : array-like (3,) or (..., 3)
+            Unit vector(s).
 
         Returns
         -------
-        idx : int
+        idx : int or ndarray of int (...)
             The index into the Sphere.vertices array that gives the closest
-            vertex (in angle).
+            vertex (in angle) to each vector.
         """
-        cos_sim = np.dot(self.vertices, xyz)
-        return np.argmax(cos_sim)
+        return _closest_vertex(self.vertices, xyz, antipodal=False)
 
 
 class HemiSphere(Sphere):
@@ -412,17 +411,49 @@ class HemiSphere(Sphere):
 
         Parameters
         ----------
-        xyz : array-like, 3 elements
-            A unit vector
+        xyz : array-like (3,) or (..., 3)
+            Unit vector(s).
 
         Returns
         -------
-        idx : int
+        idx : int or ndarray of int (...)
             The index into the Sphere.vertices array that gives the closest
-            vertex (in angle).
+            vertex (in angle) to each vector.
         """
-        cos_sim = abs(np.dot(self.vertices, xyz))
-        return np.argmax(cos_sim)
+        return _closest_vertex(self.vertices, xyz, antipodal=True)
+
+
+def _closest_vertex(vertices, xyz, *, antipodal, block_size=10_000):
+    """Index of the vertex with the largest cosine to each vector.
+
+    Parameters
+    ----------
+    vertices : ndarray (n_vertices, 3)
+        Sphere vertices.
+    xyz : array-like (3,) or (..., 3)
+        Vectors to match.
+    antipodal : bool
+        True to treat ``v`` and ``-v`` as the same direction.
+    block_size : int, optional
+        Vectors compared with the sphere at a time, to bound memory.
+
+    Returns
+    -------
+    idx : int or ndarray of int (...)
+        Closest vertex of each vector.
+    """
+    xyz = np.asarray(xyz)
+    if xyz.ndim == 1:
+        cos_sim = np.dot(vertices, xyz)
+        return np.argmax(np.abs(cos_sim) if antipodal else cos_sim)
+    flat = xyz.reshape(-1, 3)
+    idx = np.empty(len(flat), dtype=np.intp)
+    for start in range(0, len(flat), block_size):
+        cos_sim = flat[start : start + block_size] @ vertices.T
+        if antipodal:
+            cos_sim = np.abs(cos_sim)
+        idx[start : start + block_size] = cos_sim.argmax(axis=1)
+    return idx.reshape(xyz.shape[:-1])
 
 
 def _switch_vertex(index1, index2, vertices):

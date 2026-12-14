@@ -1168,3 +1168,84 @@ def is_hemispherical(vecs):
     else:
         pole = np.array([0.0, 0.0, 0.0])
     return is_hemi, pole
+
+
+def tangent_frames(dirs):
+    """Return two orthonormal vectors spanning the tangent plane at each axis.
+
+    Parameters
+    ----------
+    dirs : ndarray (..., 3)
+        Unit vectors.
+
+    Returns
+    -------
+    frames : ndarray (..., 2, 3)
+        ``frames[..., 0, :]`` and ``frames[..., 1, :]`` are orthogonal to
+        ``dirs`` and to each other; zero vectors get a zero first vector.
+    """
+    d = np.asarray(dirs, dtype=np.float64)
+    zero = np.zeros(d.shape[:-1])
+    e1 = np.where(
+        (np.abs(d[..., 2]) < 0.9)[..., None],
+        np.stack([d[..., 1], -d[..., 0], zero], axis=-1),
+        np.stack([zero, d[..., 2], -d[..., 1]], axis=-1),
+    )
+    norm = np.linalg.norm(e1, axis=-1, keepdims=True)
+    e1 = e1 / np.where(norm > 0, norm, 1.0)
+    return np.stack([e1, np.cross(d, e1)], axis=-2)
+
+
+def tangent_retract(dirs, frames, step):
+    """Move unit vectors within their tangent planes and renormalize.
+
+    Parameters
+    ----------
+    dirs : ndarray (..., 3)
+        Unit vectors.
+    frames : ndarray (..., 2, 3)
+        Tangent frame of each vector, see :func:`tangent_frames`.
+    step : ndarray (..., 2)
+        Step along the two frame vectors; a step of length ``s`` rotates the
+        vector by ``arctan(s)``.
+
+    Returns
+    -------
+    moved : ndarray (..., 3)
+        Unit vectors; a zero result stays zero.
+    """
+    moved = np.asarray(dirs) + np.einsum("...ca,...c->...a", frames, step)
+    norm = np.linalg.norm(moved, axis=-1, keepdims=True)
+    return moved / np.where(norm > 0, norm, 1.0)
+
+
+def clamp_axes_to_cone(axes, center, max_angle):
+    """Keep axes within an angle of a center axis, ignoring their sign.
+
+    Parameters
+    ----------
+    axes : ndarray (..., 3)
+        Unit vectors; ``a`` and ``-a`` are the same axis.
+    center : ndarray (..., 3)
+        Unit vectors at the cone centers.
+    max_angle : float
+        Cone half-angle, in radians.
+
+    Returns
+    -------
+    clamped : ndarray (..., 3)
+        Each axis signed to face its center; axes outside the cone are moved
+        to its edge within the plane they span with the center.
+    """
+    cos_max = np.cos(max_angle)
+    cosine = np.einsum("...a,...a->...", axes, center)
+    axes = axes * np.where(cosine < 0, -1.0, 1.0)[..., None]
+    cosine = np.abs(cosine)
+    outside = cosine < cos_max
+    if not outside.any():
+        return axes
+    perp = axes - cosine[..., None] * center
+    norm = np.linalg.norm(perp, axis=-1, keepdims=True)
+    perp = perp / np.where(norm > 0, norm, 1.0)
+    edge = cos_max * center + np.sin(max_angle) * perp
+    return np.where(outside[..., None], edge, axes)
