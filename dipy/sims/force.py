@@ -20,16 +20,21 @@ import gc
 import multiprocessing as mp
 import os
 from pathlib import Path
+import random
 import sys
 import tempfile
 import time
 
 import numpy as np
 from numpy.polynomial import chebyshev
+from tqdm import tqdm
 
 from dipy.accel.multiproc import determine_num_processes
+from dipy.core.gradients import gradient_table
 from dipy.data import default_sphere
+from dipy.reconst import dti
 from dipy.reconst.bingham import _single_bingham_to_sf as bingham_to_sf
+from dipy.reconst.dki import DiffusionKurtosisModel
 from dipy.sims._force_core import (
     DEFAULT_THREE_FIBER_MIN_ANGLE,
     DEFAULT_TWO_FIBER_MIN_ANGLE,
@@ -123,8 +128,11 @@ def fiber_signal_table(
     .. math:: F_{ij}(g_m; d) = \sum_n o_{ijn} \exp(-b_m d (g_m \cdot v_n)^2)
 
     Sticks use ``d = d_par``; zeppelins use ``d = d_par - d_perp`` times
-    ``exp(-b |g|^2 d_perp)``. The degree grows until the series is within
-    ``atol`` of the direct sum.
+    ``exp(-b |g|^2 d_perp)``. The coefficients come from the discrete
+    Chebyshev transform at the first-kind nodes,
+    :math:`c_j = \frac{2}{n} \sum_k F(x_k) T_j(x_k)` with :math:`c_0` halved.
+    The degree grows until the series is within ``atol`` of the direct sum at
+    the Chebyshev extrema, which include both ends of ``d_range``.
 
     Parameters
     ----------
@@ -141,7 +149,7 @@ def fiber_signal_table(
     atol : float, optional
         Maximum error in units of the b=0 signal.
     max_degree : int, optional
-        Highest degree tried before raising ``RuntimeError``.
+        Highest degree tried before raising ``RuntimeError``; at least 16.
 
     Returns
     -------
@@ -149,11 +157,20 @@ def fiber_signal_table(
         Chebyshev coefficients over ``d_range`` mapped onto [-1, 1].
     """
     d_min, d_max = (float(d) for d in d_range)
-    if not d_max > d_min:
-        raise ValueError(f"d_range must be increasing, got {d_range}")
+    if not (np.isfinite(d_min) and np.isfinite(d_max) and d_max > d_min):
+        raise ValueError(f"d_range must be finite and increasing, got {d_range}")
+    if not (np.isfinite(atol) and atol > 0):
+        raise ValueError(f"atol must be finite and positive, got {atol}")
+    if not np.isfinite(max_degree) or int(max_degree) != max_degree or max_degree < 16:
+        raise ValueError(f"max_degree must be an integer >= 16, got {max_degree}")
+    max_degree = int(max_degree)
 
     bvals = np.asarray(bvals, dtype=np.float64)
     bvecs = np.asarray(bvecs, dtype=np.float64)
+    odfs = np.asarray(odfs, dtype=np.float64)
+    for name, arr in (("bvals", bvals), ("bvecs", bvecs), ("odfs", odfs)):
+        if not np.all(np.isfinite(arr)):
+            raise ValueError(f"{name} must be finite")
     b_cos2 = bvals[:, None] * (bvecs @ np.asarray(sphere_vertices).T) ** 2
     n_dirs, n_odi = odfs.shape[:2]
     weights = np.ascontiguousarray(odfs.reshape(n_dirs * n_odi, -1).T)
@@ -165,13 +182,10 @@ def fiber_signal_table(
     n_coef = 17
     while True:
         nodes = chebyshev.chebpts1(n_coef)
-        # (n_coef, M, N) stack of exp(-b d (g.v)^2) at the nodes.
         node_kernels = np.exp(-(mid + half * nodes)[:, None, None] * b_cos2)
-        # Discrete Chebyshev transform: c_j = 2/n sum_k F(x_k) T_j(x_k), c_0 halved.
         transform = chebyshev.chebvander(nodes, n_coef - 1).T * (2.0 / n_coef)
         transform[0] *= 0.5
 
-        # Chebyshev extrema, which include both ends of d_range.
         check = chebyshev.chebpts2(n_coef + 1)
         check_kernels = np.exp(-(mid + half * check)[:, None, None] * b_cos2)
         check_basis = chebyshev.chebvander(check, n_coef - 1)
@@ -181,13 +195,13 @@ def fiber_signal_table(
         max_abs = 1.0
         for start in range(0, n_cols, block):
             w = weights[:, start : start + block]
-            values = node_kernels @ w  # (n_coef, M, cols)
-            c = np.tensordot(transform, values, axes=(1, 0))  # (n_coef, M, cols)
+            values = node_kernels @ w
+            c = np.tensordot(transform, values, axes=(1, 0))
             coef[start : start + block] = c.transpose(2, 1, 0)
-            exact = check_kernels @ w  # (n_check, M, cols)
+            exact = check_kernels @ w
             approx = np.tensordot(check_basis, c, axes=(1, 0))
-            max_err = max(max_err, float(np.max(np.abs(approx - exact))))
-            max_abs = max(max_abs, float(np.max(np.abs(exact))))
+            max_err = np.max([max_err, np.max(np.abs(approx - exact))])
+            max_abs = np.max([max_abs, np.max(np.abs(exact))])
 
         if max_err <= atol * max_abs:
             return coef.reshape(n_dirs, n_odi, n_meas, n_coef)
@@ -252,9 +266,6 @@ def init_worker(*, base_seed=None):
     base_seed : int or None, optional
         Deprecated and ignored.
     """
-    import random
-    import time
-
     # Unique per process and run: PID + high-resolution time
     seed = (os.getpid() * (2**16) + int(time.perf_counter_ns())) % (2**32)
     np.random.seed(seed)
@@ -598,10 +609,6 @@ def generate_force_simulations(
     simulations : dict
         Simulations containing signals and parameters.
     """
-    from tqdm import tqdm
-
-    from dipy.reconst import dti
-
     num_cpus = determine_num_processes(num_cpus)
 
     # Setup output directory
@@ -661,7 +668,13 @@ def generate_force_simulations(
             fiber_odfs[i, j] = sf / np.sum(sf)
     del dispersion_sf
 
-    table_range = (min(0.0, d_par_min - d_perp_max), d_par_max)
+    # A narrower range needs fewer coefficients at high b. With tortuosity,
+    # d_perp = d_par (1 - f_in) / (1 + f_in) and f_in >= 0.6 in _force_core,
+    # so d_par - d_perp >= 0.75 d_par.
+    lowest_extra = 0.75 * d_par_min if tortuosity else d_par_min - d_perp_max
+    table_range = (min(d_par_min, lowest_extra), d_par_max)
+    if table_range[0] >= table_range[1]:
+        table_range = (0.0, d_par_max)
     t_start = time.perf_counter()
     table_coef = fiber_signal_table(
         bvals, bvecs, target_sphere, fiber_odfs, table_range
@@ -929,13 +942,11 @@ def generate_force_simulations(
     kfa_arr = np.zeros(num_simulations, dtype=dtype)
 
     if compute_dti:
-        from dipy.core.gradients import gradient_table as gt_func
-
         min_b, shell_mask = smallest_shell_bval(bvals)
         b0_mask = bvals <= gtab.b0_threshold
         use_mask = shell_mask | b0_mask
 
-        gtab_small = gt_func(bvals[use_mask], bvecs=bvecs[use_mask])
+        gtab_small = gradient_table(bvals[use_mask], bvecs=bvecs[use_mask])
         dti_model = dti.TensorModel(gtab_small)
 
         dti_batch_size = 2000
@@ -953,14 +964,11 @@ def generate_force_simulations(
         pbar.close()
 
     if compute_dki:
-        from dipy.core.gradients import gradient_table as gt_func
-        from dipy.reconst.dki import DiffusionKurtosisModel
-
         min_bs, shell_mask = smallest_shell_bval(bvals, n=2)
         b0_mask = bvals <= gtab.b0_threshold
         use_mask = shell_mask | b0_mask
 
-        gtab_dki = gt_func(bvals[use_mask], bvecs=bvecs[use_mask])
+        gtab_dki = gradient_table(bvals[use_mask], bvecs=bvecs[use_mask])
         dki_model = DiffusionKurtosisModel(gtab_dki)
 
         dki_batch_size = 2000

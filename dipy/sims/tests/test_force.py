@@ -99,6 +99,34 @@ def test_fiber_signal_table_matches_tensor_sum(b_max, rng=None):
         )
 
 
+@pytest.mark.parametrize(
+    "change, match",
+    [
+        ({"bvals": np.array([0.0, np.nan])}, "bvals must be finite"),
+        ({"bvecs": np.array([[1.0, 0, 0], [np.inf, 0, 0]])}, "bvecs must be finite"),
+        ({"d_range": (0.0, np.inf)}, "d_range must be finite and increasing"),
+        ({"d_range": (3e-3, 1e-3)}, "d_range must be finite and increasing"),
+        ({"atol": np.nan}, "atol must be finite and positive"),
+        ({"max_degree": np.inf}, "max_degree must be an integer >= 16"),
+        ({"max_degree": 8}, "max_degree must be an integer >= 16"),
+    ],
+)
+def test_fiber_signal_table_rejects_invalid_input(change, match):
+    """Invalid inputs raise instead of looping or returning NaN coefficients."""
+    sphere = np.eye(3)
+    kwargs = {
+        "bvals": np.array([0.0, 1000.0]),
+        "bvecs": np.array([[1.0, 0, 0], [0, 1.0, 0]]),
+        "sphere_vertices": sphere,
+        "odfs": np.full((3, 1, 3), 1 / 3),
+        "d_range": (0.0, 3e-3),
+    }
+    kwargs.update(change)
+    options = {k: kwargs.pop(k) for k in ("atol", "max_degree") if k in kwargs}
+    with pytest.raises(ValueError, match=match):
+        fiber_signal_table(*kwargs.values(), **options)
+
+
 @set_random_number_generator(5)
 def test_single_fiber_signal_matches_tensor_sum_non_unit_bvecs(rng=None):
     """Tabulated fiber signal equals the multi-tensor sum it replaces.
@@ -367,6 +395,55 @@ def test_generate_force_simulations_no_dti_no_dki():
             assert np.all(sims[key] == 0), f"'{key}' should be zero when DTI disabled"
         else:
             assert key not in sims, f"DKI key '{key}' should be absent"
+
+
+@pytest.mark.parametrize(
+    "tortuosity, diffusivity_config, expected",
+    [
+        # f_in >= 0.6 caps the tortuous d_perp at d_par / 4.
+        (True, None, (1.5e-3, 3.0e-3)),
+        # d_perp is drawn independently: d_par_min - d_perp_max.
+        (False, None, (0.5e-3, 3.0e-3)),
+        (
+            False,
+            {
+                "wm_d_par_range": (1.5e-3, 2.5e-3),
+                "wm_d_perp_range": (0.2e-3, 0.8e-3),
+                "gm_d_iso_range": (0.7e-3, 1.2e-3),
+                "csf_d": 3.0e-3,
+            },
+            (0.7e-3, 2.5e-3),
+        ),
+    ],
+)
+def test_generate_force_simulations_table_range(
+    tortuosity, diffusivity_config, expected, monkeypatch
+):
+    """The table spans every d_par and d_par - d_perp the simulator draws."""
+    from dipy.sims import force
+
+    ranges = []
+
+    def record_range(bvals, bvecs, sphere_vertices, odfs, d_range, **kwargs):
+        ranges.append(d_range)
+        return fiber_signal_table(
+            bvals, bvecs, sphere_vertices, odfs, d_range, **kwargs
+        )
+
+    monkeypatch.setattr(force, "fiber_signal_table", record_range)
+    force.generate_force_simulations(
+        _make_gtab([1000]),
+        num_simulations=20,
+        batch_size=20,
+        num_cpus=1,
+        tortuosity=tortuosity,
+        diffusivity_config=diffusivity_config,
+        compute_dti=False,
+        verbose=False,
+    )
+
+    assert len(ranges) == 1
+    np.testing.assert_allclose(ranges[0], expected, rtol=1e-12)
 
 
 def test_resolve_num_odi_values_autoscale():
