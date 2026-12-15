@@ -257,9 +257,9 @@ def _rigid_problem():
     return static, moving.reshape(static.shape) / (1 + shear[0]), affine, motion, shear
 
 
-def test_rigid_registration_with_a_linear_distortion():
+def test_fit_volume_motion_with_a_linear_distortion():
     static, moving, affine, motion, _ = _rigid_problem()
-    A = sucor_eddy._register_rigid(moving, static, affine, 0)
+    A = sucor_eddy._fit_volume_motion(moving, static, affine, 0)
     # the two transforms send the corners of the volume to the same places
     corners = np.array(
         [[i, j, k, 1.0] for i in (0, 39) for j in (0, 43) for k in (0, 35)]
@@ -267,10 +267,10 @@ def test_rigid_registration_with_a_linear_distortion():
     world = corners @ affine.T
     assert_allclose(world @ A.T, world @ motion.T, atol=0.1)  # mm
     # nor does the brightness of the moving volume matter
-    A = sucor_eddy._register_rigid(3.0 * moving, static, affine, 0)
+    A = sucor_eddy._fit_volume_motion(3.0 * moving, static, affine, 0)
     assert_allclose(world @ A.T, world @ motion.T, atol=0.1)
     # identical volumes do not move
-    A = sucor_eddy._register_rigid(static, static, affine, 0)
+    A = sucor_eddy._fit_volume_motion(static, static, affine, 0)
     assert_allclose(A, np.eye(4), atol=1e-9)
 
 
@@ -536,9 +536,9 @@ def test_worker_processes_do_not_change_the_result():
     out = _run_script(
         """
 c3, b3, i3 = run(3, n_iter=2)
-q3, _, j3 = run(3, do_rigid=False, field_model="quadratic")
+q3, _, j3 = run(3, correct_motion=False, field_model="quadratic")
 c1, b1, i1 = run(1, n_iter=2)
-q1, _, j1 = run(1, do_rigid=False, field_model="quadratic")
+q1, _, j1 = run(1, correct_motion=False, field_model="quadratic")
 same = (
     np.array_equal(c1, c3)
     and np.array_equal(b1, b3)
@@ -702,7 +702,7 @@ def test_eddy_series_and_pair_inprocess_options():
         field_model="bad",
     )
 
-    # Quadratic model + do_rigid=False + verbose=True
+    # Quadratic model + correct_motion=False + verbose=True
     c_q, b_q, info_q = sucor_eddy.eddy_correct_series(
         series,
         bvals,
@@ -711,7 +711,7 @@ def test_eddy_series_and_pair_inprocess_options():
         0,
         n_iter=1,
         num_processes=1,
-        do_rigid=False,
+        correct_motion=False,
         field_model="quadratic",
         verbose=True,
     )

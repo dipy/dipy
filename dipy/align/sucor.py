@@ -1916,7 +1916,7 @@ def _rotation(w):
     return R, dR
 
 
-def _rigid_from_params(rot, trans, center, pe_axis):
+def _pe_pair_rigid_transform(rot, trans, center, pe_axis):
     """Build a 4x4 world rigid transform with zero translation along ``pe_axis``.
 
     Parameters
@@ -1945,7 +1945,7 @@ def _rigid_from_params(rot, trans, center, pe_axis):
     return A
 
 
-def _rigid_param_grads(rot, center, pe_axis, g_rot, g_shift):
+def _pe_pair_rigid_grads(rot, center, pe_axis, g_rot, g_shift):
     """Backpropagate matrix gradients to ``(rot, trans)`` rigid parameters.
 
     Parameters
@@ -2126,7 +2126,7 @@ def _run_level(
             if motion is None:
                 ssd_last, g = fs.value_grad(u)
             else:
-                A = _rigid_from_params(
+                A = _pe_pair_rigid_transform(
                     motion["rot"], motion["trans"], motion["center"], pe
                 )
                 ssd_last, g, g_rot, g_shift = fs.value_grad_motion(
@@ -2140,7 +2140,7 @@ def _run_level(
                     motion["origin"],
                 )
                 motion["opt"].step(
-                    _rigid_param_grads(
+                    _pe_pair_rigid_grads(
                         motion["rot"], motion["center"], pe, g_rot, g_shift
                     )
                 )
@@ -2410,7 +2410,7 @@ def _fluid_refine(
         "fold_lines": fold_lines,
     }
     if joint:
-        out["joint_A"] = _rigid_from_params(th_rot, th_trans, motion_center, pe)
+        out["joint_A"] = _pe_pair_rigid_transform(th_rot, th_trans, motion_center, pe)
     return field, out
 
 

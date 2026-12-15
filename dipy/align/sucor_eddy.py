@@ -923,7 +923,7 @@ def _set_context(ctx):
     ----------
     ctx : dict
         Series parameters (``pe_axis``, ``susc_field``, ``affine``,
-        ``prealign``, ``do_rigid``, and ``field_model``).
+        ``prealign``, ``correct_motion``, and ``field_model``).
     """
     _VOL_CTX.pop("_fields", None)
     _VOL_CTX.update(ctx)
@@ -1107,15 +1107,15 @@ def _rigid_about(rotvec, shift, center):
     return A
 
 
-def _register_rigid(moving, static, affine, pe_axis, *, max_iter=20, tol=1e-3):
-    """Rigid motion that brings ``moving`` onto ``static``.
+def _fit_volume_motion(moving, static, affine, pe_axis, *, max_iter=20, tol=1e-3):
+    """Rigid head motion that brings ``moving`` onto ``static``.
 
     Gauss-Newton on the sum of squared differences. A displacement along PE that
-    is linear in position and an intensity scale are fitted with the motion and
-    discarded (``rigid_eddy_normal_equations``). Without the scale, a volume that
-    is brighter or darker than its prediction, such as the only b0 of a series,
-    is misplaced. The fit uses the voxels where ``static`` is above 5% of its
-    maximum.
+    is linear in position and an intensity scale are fitted jointly with the
+    motion and discarded (``rigid_eddy_normal_equations``), so eddy shear is not
+    mistaken for head rotation. Without the scale, a volume that is brighter or
+    darker than its prediction, such as the only b0 of a series, is misplaced.
+    The fit uses the voxels where ``static`` is above 5% of its maximum.
 
     Parameters
     ----------
@@ -1208,7 +1208,7 @@ def _correct_volume(c, raw_v, pred_v, sc0_d, b0):
     raw_v, pred_v : ndarray, shape (X, Y, Z)
         Raw volume and its prediction.
     sc0_d : ndarray or None
-        The downsampled susceptibility-only volume (``do_rigid``).
+        The downsampled susceptibility-only volume (``correct_motion``).
     b0 : bool
         The volume is a b0: it gets no eddy field.
 
@@ -1225,13 +1225,13 @@ def _correct_volume(c, raw_v, pred_v, sc0_d, b0):
     susc, grad = _context_fields(c)
     raw_v = raw_v.astype(np.float64)
     # a lone b0 has no volume of its contrast to be registered to
-    if c["do_rigid"] and not (b0 and c["n_b0"] == 1):
+    if c["correct_motion"] and not (b0 and c["n_b0"] == 1):
         # The head motion is one rigid transform in world space, so it is estimated on
         # volumes downsampled by ``_RIGID_DS`` (about 8 times fewer voxels) and applied
         # at full resolution.
         aff_d = _downsampled_affine(affine, raw_v.shape)
         try:
-            A_world = _register_rigid(sc0_d, _downsample(pred_v), aff_d, pe)
+            A_world = _fit_volume_motion(sc0_d, _downsample(pred_v), aff_d, pe)
             A_vox = np.linalg.inv(affine) @ A_world @ affine  # world->full-res voxel
         except np.linalg.LinAlgError:  # nothing to fit, such as an empty prediction
             A_vox = np.eye(4)
@@ -1299,7 +1299,7 @@ def eddy_correct_series(
     prealign=None,
     n_iter=2,
     num_processes=None,
-    do_rigid=True,
+    correct_motion=True,
     field_model="linear",
     start_method=None,
     verbose=False,
@@ -1344,9 +1344,9 @@ def eddy_correct_series(
     num_processes : int, optional
         Worker processes, one volume each. If None, as many as there are
         usable CPUs.
-    do_rigid : bool, optional
-        Estimate the rigid motion of every volume. Without it only the eddy
-        field is estimated.
+    correct_motion : bool, optional
+        Estimate the rigid head motion of every volume. Without it only the
+        eddy field is estimated.
     field_model : {'linear', 'quadratic'}, optional
         Form of the eddy field in space.
     start_method : {'fork', 'spawn', 'forkserver'}, optional
@@ -1403,7 +1403,7 @@ def eddy_correct_series(
         "susc_field": susc,
         "affine": affine,
         "prealign": prealign,
-        "do_rigid": do_rigid,
+        "correct_motion": correct_motion,
         "field_model": field_model,
     }
     _context_fields(ctx)  # the field's PE gradient, once
@@ -1427,7 +1427,7 @@ def eddy_correct_series(
         if n_workers > 1:
             corrected = blocks.new("corrected", series.shape, np.float32)
             pred = blocks.new("pred", (N, X, Y, Z), np.float32)
-            if do_rigid:
+            if correct_motion:
                 sc0_d = blocks.new("sc0_d", (N,) + d_shape, np.float64)
             if not use_fork:
                 # spawned workers do not inherit the raw series: share a copy
@@ -1436,7 +1436,7 @@ def eddy_correct_series(
         else:
             corrected = np.empty(series.shape, dtype=np.float32)
             pred = np.zeros((N, X, Y, Z), dtype=np.float32)
-            if do_rigid:
+            if correct_motion:
                 sc0_d = np.empty((N,) + d_shape, dtype=np.float64)
         # the serial path keeps its arrays local, so concurrent calls stay apart
         state = _POOL if n_workers > 1 else {}
@@ -1671,7 +1671,7 @@ def eddy_correct_pair(
         "affine": affine,
         "n_iter": n_iter,
         "num_processes": num_processes,
-        "do_rigid": True,
+        "correct_motion": True,
         "verbose": verbose,
     }
     if verbose:

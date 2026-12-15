@@ -169,13 +169,13 @@ def test_joint_motion_gradient_matches_finite_differences(pe):
     fs = sc._FluidSSD(np.moveaxis(a, pe, -1))
 
     def value(uu, rv, tr):
-        A = sc._rigid_from_params(rv, tr, center, pe)
+        A = sc._pe_pair_rigid_transform(rv, tr, center, pe)
         return fs.value_grad_motion(
             uu, pe, vol, A[:3, :3], A[:3, 3], spacing, spacing, origin
         )
 
     val, gu, g_rot, g_shift = value(u, rot_v, trans)
-    g_rv, g_tr = sc._rigid_param_grads(rot_v, center, pe, g_rot, g_shift)
+    g_rv, g_tr = sc._pe_pair_rigid_grads(rot_v, center, pe, g_rot, g_shift)
     assert_allclose(
         gu, _numeric_grad(lambda v: value(v, rot_v, trans)[0], u), rtol=1e-5, atol=1e-9
     )
@@ -221,11 +221,11 @@ def test_upsampling_undoes_the_block_average_of_a_linear_ramp():
 
 def test_rigid_size_does_not_depend_on_the_origin():
     center = np.array([120.0, 90.0, 80.0])
-    A = sc._rigid_from_params(np.array([0.0, 0.0, 0.002]), np.zeros(2), center, 0)
+    A = sc._pe_pair_rigid_transform(np.array([0.0, 0.0, 0.002]), np.zeros(2), center, 0)
     mm, deg = sc._rigid_size(A, center)
     assert mm < 1e-9
     assert_allclose(deg, np.degrees(0.002), rtol=1e-6)
-    A = sc._rigid_from_params(np.zeros(3), np.array([3.0, -4.0]), center, 0)
+    A = sc._pe_pair_rigid_transform(np.zeros(3), np.array([3.0, -4.0]), center, 0)
     assert_allclose(sc._rigid_size(A, center), (5.0, 0.0), atol=1e-6)
 
 
