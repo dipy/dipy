@@ -36,9 +36,8 @@ def test_streamline_tensors():
 
     npt.assert_array_almost_equal(eigvals, np.array([0.0012, 0.0006, 0.0004]))
 
-    npt.assert_array_almost_equal(
-        np.abs(eigvecs[:, 0]), np.array([0.70710678, 0.70710678, 0.0])
-    )
+    principal = eigvecs[:, 0] * np.sign(eigvecs[0, 0])
+    npt.assert_array_almost_equal(principal, np.array([0.70710678, 0.70710678, 0.0]))
     # Another small streamline
     streamline = [[1, 0, 0], [2, 0, 0], [3, 0, 0]]
     streamline_tensors = life.streamline_tensors(streamline, evals=evals)
@@ -47,7 +46,8 @@ def test_streamline_tensors():
         eigvals, eigvecs = la.eigh(t)
         eigvecs = eigvecs[:, np.argsort(eigvals)[::-1]]
         # This one has no rotations - all tensors are simply the canonical:
-        npt.assert_array_almost_equal(np.abs(eigvecs), np.eye(3))
+        eigvecs = eigvecs * np.sign(np.diag(eigvecs))
+        npt.assert_array_almost_equal(eigvecs, np.eye(3))
 
 
 def test_streamline_signal():
