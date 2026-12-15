@@ -1,7 +1,7 @@
 .. _sucor_flow:
 
 ===============================================================
-Susceptibility Distortion Correction with Reversed PE (SuCor)
+Susceptibility Distortion Correction with Reversed PE (SUCOR)
 ===============================================================
 
 This tutorial walks through the correction of susceptibility-induced
@@ -12,7 +12,7 @@ the main magnetic field is inhomogeneous, most visibly near the sinuses and
 the ear canals. The displacement flips sign with the polarity of the PE
 gradient, so a pair of images acquired with opposite PE polarity
 ("blip-up"/"blip-down", for example AP and PA) determines the field
-:footcite:p:`Chang1992`, :footcite:p:`Andersson2003`. SuCor estimates that
+:footcite:p:`Chang1992`, :footcite:p:`Andersson2003`. SUCOR estimates that
 field from one volume pair with column-wise optimal transport, an
 edge-preserving regularization and a refinement, after removing the rigid
 motion and the smooth intensity difference between the two acquisitions,

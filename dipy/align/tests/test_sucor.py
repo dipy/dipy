@@ -1,4 +1,4 @@
-"""Tests of SuCor, the opposite-PE susceptibility distortion correction."""
+"""Tests of SUCOR, the opposite-PE susceptibility distortion correction."""
 
 import numpy as np
 from numpy.testing import (
@@ -59,7 +59,7 @@ def _smooth_field(shape, *, peak=3.0):
 
 
 def _make_pair(*, motion_mm=(0.0, 0.0, 0.0)):
-    """An opposite-PE pair that SuCor's own pullback inverts: the inverse of
+    """An opposite-PE pair that SUCOR's own pullback inverts: the inverse of
     the pullback by +u is the pullback by -u, so the distorted PE+ arm is
     built with the PE- correction and vice versa."""
     gt = _phantom()

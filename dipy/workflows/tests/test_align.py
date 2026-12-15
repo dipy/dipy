@@ -28,8 +28,8 @@ from dipy.workflows.align import (
     ImageRegistrationFlow,
     MotionCorrectionFlow,
     ResliceFlow,
+    SUCORFlow,
     SlrWithQbxFlow,
-    SuCorFlow,
     SynRegistrationFlow,
     _bold_polarity,
     _phase_encoding_axis,
@@ -1028,7 +1028,7 @@ def test_sucor_flow_dmri(tmp_path):
         )
         img.header.set_zooms((2.0, 2.0, 2.0, 2.4))
         nib.save(img, path)
-    flow = SuCorFlow()
+    flow = SUCORFlow()
     flow._force_overwrite = True
     flow.run(str(fplus), str(fminus), pe_axis=0, out_dir=tmp_path)
     out = flow.last_generated_outputs
@@ -1076,7 +1076,7 @@ def test_sucor_flow_series_with_a_single_reverse_b0(tmp_path):
     minus = load_nifti_data(fminus)
     b0_rev = tmp_path / "b0_rev.nii.gz"
     save_nifti(b0_rev, minus[..., 0], affine)
-    flow = SuCorFlow()
+    flow = SUCORFlow()
     flow._force_overwrite = True
     flow.run(str(fplus), str(b0_rev), pe_axis=0, out_dir=tmp_path)
     out = flow.last_generated_outputs
@@ -1104,7 +1104,7 @@ def test_sucor_flow_takes_the_first_b0(tmp_path):
         ("given", {"b0_ref": 1}),
         ("volume_0", {}),
     ):
-        flow = SuCorFlow()
+        flow = SUCORFlow()
         flow._force_overwrite = True
         flow.run(
             str(fplus),
@@ -1127,7 +1127,7 @@ import nibabel as nib
 import numpy as np
 from dipy.workflows.tests.test_align import _sucor_pair
 from dipy.io.image import load_nifti, load_nifti_data
-from dipy.workflows.align import SuCorFlow
+from dipy.workflows.align import SUCORFlow
 
 tmp = Path(sys.argv[1])
 # 3 volumes: a square .bvec file, which is ambiguous in layout
@@ -1140,7 +1140,7 @@ bvals = np.array([0.0, 1000.0, 1000.0])
 bvecs = np.array([[0, 0, 0], [1, 0, 0], [0.6, 0.8, 0]])
 np.savetxt(tmp / "dwi.bval", bvals[None], fmt="%g")
 np.savetxt(tmp / "dwi.bvec", bvecs.T, fmt="%g")
-flow = SuCorFlow()
+flow = SUCORFlow()
 flow._force_overwrite = True
 flow.run(
     str(fplus),
@@ -1193,11 +1193,11 @@ def test_sucor_flow_eddy(tmp_path):
     (fplus, fminus), _, _ = _sucor_pair(tmp_path)
     # eddy needs the four gradient files, and is not for BOLD
     npt.assert_raises(
-        ValueError, SuCorFlow().run, str(fplus), str(fminus), pe_axis=0, eddy=True
+        ValueError, SUCORFlow().run, str(fplus), str(fminus), pe_axis=0, eddy=True
     )
     npt.assert_raises(
         ValueError,
-        SuCorFlow().run,
+        SUCORFlow().run,
         str(fplus),
         str(fminus),
         pe_axis=0,
@@ -1215,7 +1215,7 @@ def test_sucor_flow_pe_direction(tmp_path):
 
     # pe_direction wins over pe_axis: the pair is distorted along axis 0
     (fplus, fminus), field, _ = _sucor_pair(tmp_path)
-    flow = SuCorFlow()
+    flow = SUCORFlow()
     flow._force_overwrite = True
     flow.run(str(fplus), str(fminus), pe_axis=2, pe_direction="i-", out_dir=tmp_path)
     f = load_nifti_data(flow.last_generated_outputs["out_field"])
@@ -1244,7 +1244,7 @@ def test_sucor_flow_reads_the_phase_encoding_axis(tmp_path):
         pe_direction=None,
         nifti_paths=pair,
     )
-    npt.assert_raises(ValueError, SuCorFlow().run, str(fplus), str(fminus))
+    npt.assert_raises(ValueError, SUCORFlow().run, str(fplus), str(fminus))
     npt.assert_raises(
         ValueError, _phase_encoding_axis, pe_axis=3, pe_direction=None, nifti_paths=pair
     )
@@ -1256,7 +1256,7 @@ def test_sucor_flow_reads_the_phase_encoding_axis(tmp_path):
     )
     npt.assert_equal(axis, 0)
     npt.assert_("NIfTI header" in source)
-    flow = SuCorFlow()
+    flow = SUCORFlow()
     flow._force_overwrite = True
     flow.run(str(fplus), str(fminus), skip_refine=True, out_dir=tmp_path)
     f = load_nifti_data(flow.last_generated_outputs["out_field"])
@@ -1330,7 +1330,7 @@ def test_sucor_sidecars_of_names_that_are_not_bids(tmp_path):
     (tmp_path / "AP_dwi.json").write_text('{"PhaseEncodingDirection": "i"}')
     npt.assert_equal(_bold_polarity(bold_file=bold, pair=pair, pe_axis=1), "plus")
 
-    # SuCorFlow refuses a BOLD file whose sidecar declares another PE axis
+    # SUCORFlow refuses a BOLD file whose sidecar declares another PE axis
     mismatch_dir = tmp_path / "mismatch"
     mismatch_dir.mkdir()
     (fplus, fminus), _, _ = _sucor_pair(mismatch_dir, nvol=1)
@@ -1339,7 +1339,7 @@ def test_sucor_sidecars_of_names_that_are_not_bids(tmp_path):
     (mismatch_dir / "bold_other.json").write_text('{"PhaseEncodingDirection": "j"}')
     npt.assert_raises(
         ValueError,
-        SuCorFlow().run,
+        SUCORFlow().run,
         str(fplus),
         str(fminus),
         bold_file=str(bold_other),
@@ -1358,7 +1358,7 @@ def test_sucor_flow_fmri_rescales_by_readout(tmp_path):
 
     outs = {}
     for scaled in (False, True):
-        flow = SuCorFlow()
+        flow = SUCORFlow()
         flow._force_overwrite = True
         d = tmp_path / str(scaled)
         kwargs = {} if scaled else {"estimate_readout": 1.0, "apply_readout": 1.0}
@@ -1382,7 +1382,7 @@ def test_sucor_flow_fmri_rescales_by_readout(tmp_path):
     corrected = load_nifti_data(out["out_bold"])
     expected = apply_field(bold, outs[True], jacobian_modulation=False)
     npt.assert_allclose(corrected, expected, rtol=1e-5, atol=1e-3)
-    flow = SuCorFlow()
+    flow = SUCORFlow()
     flow._force_overwrite = True
     flow.run(
         str(fplus),
@@ -1408,7 +1408,7 @@ def test_sucor_flow_minus_bold_is_in_the_pose_of_the_minus_input(tmp_path):
     (tmp_path / "minus.json").write_text('{"PhaseEncodingDirection": "i-"}')
     outs = {}
     for name, bold in (("pair", {}), ("bold", {"bold_file": str(fminus)})):
-        flow = SuCorFlow()
+        flow = SUCORFlow()
         flow._force_overwrite = True
         flow.run(
             str(fplus),
@@ -1444,7 +1444,7 @@ def test_sucor_flow_dmri_readout_options(tmp_path):
         ("halved", {"estimate_readout": 0.1, "apply_readout": 0.05}),
         ("estimate_only", {"estimate_readout": 0.1}),
     ):
-        flow = SuCorFlow()
+        flow = SUCORFlow()
         flow._force_overwrite = True
         flow.run(
             str(fplus),
@@ -1471,7 +1471,7 @@ def test_sucor_flow_dmri_readout_options(tmp_path):
     # the readout time of the data alone gives no ratio
     npt.assert_raises(
         ValueError,
-        SuCorFlow().run,
+        SUCORFlow().run,
         str(fplus),
         str(fminus),
         pe_axis=0,
@@ -1489,7 +1489,7 @@ def test_sucor_readout_scale():
 
 def test_sucor_flow_observability_and_uncertainty(tmp_path):
     (fplus, fminus), _, _ = _sucor_pair(tmp_path, nvol=1)
-    flow = SuCorFlow()
+    flow = SUCORFlow()
     flow._force_overwrite = True
     flow.run(
         str(fplus),
@@ -1508,7 +1508,7 @@ def test_sucor_flow_observability_and_uncertainty(tmp_path):
         npt.assert_equal(arr.shape, load_nifti_data(fplus).shape[:3])
     npt.assert_raises(
         ValueError,
-        SuCorFlow().run,
+        SUCORFlow().run,
         str(fplus),
         str(fminus),
         pe_axis=0,
@@ -1516,7 +1516,7 @@ def test_sucor_flow_observability_and_uncertainty(tmp_path):
     )
     npt.assert_raises(
         ValueError,
-        SuCorFlow().run,
+        SUCORFlow().run,
         str(fplus),
         str(fminus),
         pe_axis=0,
@@ -1524,7 +1524,7 @@ def test_sucor_flow_observability_and_uncertainty(tmp_path):
     )
     npt.assert_raises(
         ValueError,
-        SuCorFlow().run,
+        SUCORFlow().run,
         str(fplus),
         str(fminus),
         pe_axis=0,
@@ -1533,7 +1533,7 @@ def test_sucor_flow_observability_and_uncertainty(tmp_path):
 
 
 def test_sucor_flow_eddy_and_validation(tmp_path):
-    npt.assert_equal(SuCorFlow.get_short_name(), "sucor")
+    npt.assert_equal(SUCORFlow.get_short_name(), "sucor")
 
     rng = np.random.default_rng(19)
     shape = (18, 18, 14)
@@ -1568,7 +1568,7 @@ def test_sucor_flow_eddy_and_validation(tmp_path):
     # Validation errors for eddy options
     npt.assert_raises(
         ValueError,
-        SuCorFlow().run,
+        SUCORFlow().run,
         str(fplus),
         str(fminus),
         pe_axis=0,
@@ -1577,7 +1577,7 @@ def test_sucor_flow_eddy_and_validation(tmp_path):
     )
     npt.assert_raises(
         ValueError,
-        SuCorFlow().run,
+        SUCORFlow().run,
         str(fplus),
         str(fminus),
         pe_axis=0,
@@ -1585,7 +1585,7 @@ def test_sucor_flow_eddy_and_validation(tmp_path):
     )
     npt.assert_raises(
         ValueError,
-        SuCorFlow().run,
+        SUCORFlow().run,
         str(fplus),
         str(fminus),
         pe_axis=0,
@@ -1597,8 +1597,8 @@ def test_sucor_flow_eddy_and_validation(tmp_path):
         bvectors_files_minus=str(bvec_m),
     )
 
-    # Full SuCorFlow eddy run (with observability enabled)
-    flow = SuCorFlow()
+    # Full SUCORFlow eddy run (with observability enabled)
+    flow = SUCORFlow()
     flow._force_overwrite = True
     flow.run(
         str(fplus),
@@ -1629,7 +1629,7 @@ def test_sucor_flow_eddy_and_validation(tmp_path):
     save_nifti(f3d, base.astype(np.float32), affine)
     npt.assert_raises(
         ValueError,
-        SuCorFlow().run,
+        SUCORFlow().run,
         str(f3d),
         str(f3d),
         pe_axis=0,
@@ -1648,7 +1648,7 @@ def test_sucor_flow_eddy_and_validation(tmp_path):
     save_nifti(f_small, base[:10, :10, :10].astype(np.float32), affine)
     npt.assert_raises(
         ValueError,
-        SuCorFlow().run,
+        SUCORFlow().run,
         str(f3d),
         str(f_small),
         pe_axis=0,

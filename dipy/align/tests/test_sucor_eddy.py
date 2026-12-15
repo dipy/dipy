@@ -1,4 +1,4 @@
-"""Tests of the eddy-current and motion correction that goes with SuCor."""
+"""Tests of the eddy-current and motion correction that goes with SUCOR."""
 
 import subprocess
 import sys

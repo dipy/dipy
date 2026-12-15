@@ -1,4 +1,4 @@
-"""WebGPU backend of SuCor's fluid refinement (Stage 4).
+"""WebGPU backend of SUCOR's fluid refinement (Stage 4).
 
 A level of the refinement (see :mod:`dipy.align.sucor`) runs on the GPU in
 float32: the difference of the two corrected images, its gradient in the
@@ -16,7 +16,7 @@ from dipy.utils.optpkg import optional_package
 
 wgpu, have_wgpu, _ = optional_package(
     "wgpu",
-    trip_msg='SuCor on WebGPU requires wgpu. Install it with: pip install "dipy[webgpu]"',
+    trip_msg='SUCOR on WebGPU requires wgpu. Install it with: pip install "dipy[webgpu]"',
 )
 
 WORKGROUP = 64  # as in sucor_kernels.wgsl
@@ -104,7 +104,7 @@ def _setup():
     except Exception as e:
         raise RuntimeError(str(e)) from e
     logger.info(
-        f"SuCor on WebGPU: {info.get('device', 'unknown')} "
+        f"SUCOR on WebGPU: {info.get('device', 'unknown')} "
         f"({info.get('backend_type', 'unknown')})"
     )
     _STATE["device"], _STATE["pipelines"] = device, pipelines
@@ -112,9 +112,9 @@ def _setup():
 
 
 def unavailable_reason():
-    """Return why SuCor cannot run on WebGPU here, or None if available.
+    """Return why SUCOR cannot run on WebGPU here, or None if available.
 
-    Attempts to initialize a hardware WebGPU adapter and compile SuCor's
+    Attempts to initialize a hardware WebGPU adapter and compile SUCOR's
     compute shaders, returning a human-readable error message on failure.
 
     Returns
@@ -388,7 +388,7 @@ def run_level(
 
     See Also
     --------
-    unavailable_reason : Check whether WebGPU is available for SuCor.
+    unavailable_reason : Check whether WebGPU is available for SUCOR.
     """
     if denoise_iters % 2:
         raise ValueError("denoise_iters must be even")

@@ -1,6 +1,6 @@
-"""SuCor: susceptibility distortion correction of opposite phase-encoding EPI.
+"""SUCOR: susceptibility distortion correction of opposite phase-encoding EPI.
 
-SuCor estimates one scalar displacement field along the phase-encoding (PE)
+SUCOR estimates one scalar displacement field along the phase-encoding (PE)
 axis from a pair of EPI volumes acquired with opposite PE polarity (a
 blip-up/blip-down b0 pair in diffusion MRI, or a spin-echo fieldmap pair in
 functional MRI), and corrects every volume of the data with a mass-conserving
@@ -167,18 +167,18 @@ def _resolve_device(device):
     if reason is None:
         return "webgpu"
     if device == "webgpu":
-        raise RuntimeError(f"SuCor cannot run on WebGPU: {reason}")
+        raise RuntimeError(f"SUCOR cannot run on WebGPU: {reason}")
     return "cpu"
 
 
-# SuCor's thread count (``n``) and thread pool (``pool``) in the calling thread,
+# SUCOR's thread count (``n``) and thread pool (``pool``) in the calling thread,
 # set by ``_threads``. They are local to that thread, so calls from different
 # threads do not share them, and a job on the pool sees one thread.
 _STATE = threading.local()
 
 
 class _SerialPool:
-    """Stands in for the thread pool when SuCor has one thread."""
+    """Stands in for the thread pool when SUCOR has one thread."""
 
     map = staticmethod(map)
 
@@ -187,7 +187,7 @@ _SERIAL = _SerialPool()
 
 
 def _num_threads():
-    """Return SuCor's active thread count in the calling thread.
+    """Return SUCOR's active thread count in the calling thread.
 
     Returns
     -------
@@ -198,7 +198,7 @@ def _num_threads():
 
 
 def _pool():
-    """SuCor's thread pool and its thread count.
+    """SUCOR's thread pool and its thread count.
 
     The pool is made on first use inside ``_threads``, which shuts it down
     when it ends.
@@ -221,7 +221,7 @@ def _pool():
 def _on_slabs(job, n):
     """Run ``job(slice)`` over consecutive slices covering ``range(n)``.
 
-    Splits ``range(n)`` into one slice per thread on SuCor's thread pool.
+    Splits ``range(n)`` into one slice per thread on SUCOR's thread pool.
 
     Parameters
     ----------
@@ -242,7 +242,7 @@ def _on_blocks(job, n, *, size=_BLOCK_LINES):
     """Run ``job(start, stop)`` over consecutive blocks covering ``range(n)``.
 
     Blocks are smaller than a single thread's share so faster cores dynamically
-    pick up more work on SuCor's thread pool.
+    pick up more work on SUCOR's thread pool.
 
     Parameters
     ----------
@@ -311,7 +311,7 @@ def _slabs(shape, ax, k):
 
 @contextlib.contextmanager
 def _threads(num_threads):
-    """Context manager configuring SuCor's thread pool for the calling thread.
+    """Context manager configuring SUCOR's thread pool for the calling thread.
 
     The pool works through slabs of a volume or blocks of lines with NumPy,
     SciPy and Cython calls that release the GIL. Results are independent of
@@ -1185,7 +1185,7 @@ def _on_fixed_blocks(job, n, size):
 
 
 def _rfftn(x):
-    """Compute a thread-count-invariant real N-D FFT on SuCor's thread pool.
+    """Compute a thread-count-invariant real N-D FFT on SUCOR's thread pool.
 
     SciPy's internal multithreading can change trailing bits with thread count
     due to SIMD batching. Partitioning into fixed-size slabs keeps the output
@@ -1675,7 +1675,7 @@ def _pm_denoise(u, axes, delta, *, n_it=4, dt=0.2):
 
     Uses the Charbonnier conductance ``1 / sqrt(1 + (d / delta)^2)`` so flat
     regions smooth while air-tissue edges are preserved. Runs on independent
-    slabs in SuCor's thread pool.
+    slabs in SUCOR's thread pool.
 
     Parameters
     ----------
@@ -3018,7 +3018,7 @@ def apply_field(
     num_threads=None,
     jacobian_modulation=True,
 ):
-    """Correct EPI data with a SuCor displacement field.
+    """Correct EPI data with a SUCOR displacement field.
 
     Mass-conserving pullback of the cumulative sum along PE
     :footcite:p:`Chang1992`:
@@ -3089,7 +3089,7 @@ def apply_field(
 
 
 def rescale_field(field, scale, *, pe_axis=0):
-    """Rescale a SuCor field for data with another EPI readout time.
+    """Rescale a SUCOR field for data with another EPI readout time.
 
     The displacement in voxels is proportional to the total readout time of
     the EPI acquisition. A field estimated from one acquisition (e.g. a
@@ -3614,8 +3614,8 @@ def sucor(
 
     See Also
     --------
-    apply_field : Apply a SuCor field to additional EPI data.
-    rescale_field : Rescale a SuCor field for another EPI readout time.
+    apply_field : Apply a SUCOR field to additional EPI data.
+    rescale_field : Rescale a SUCOR field for another EPI readout time.
     field_jacobian : Compute the Jacobian map of a displacement field.
     field_compression : Compute the one-sided maximum PE compression map.
     estimate_uncertainty : Compute observability and uncertainty maps.

@@ -14,7 +14,7 @@ preprocessing, reconstruction, tracking and bundle segmentation chain.
 Name                   Stages
 ====================== ======================================================
 ``preprocessing``      Denoising, Gibbs unringing, motion correction,
-                       susceptibility distortion correction (SuCor with an
+                       susceptibility distortion correction (SUCOR with an
                        opposite phase-encoding image, Synb0-SyN with a T1
                        image), bias field correction, reslicing, b0
                        extraction, brain mask: the preprocessing of ``full``

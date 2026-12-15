@@ -54,7 +54,7 @@ bvalues_files = "${io.bvals}"
 bvectors_files = "${io.bvecs}"
 
 # Susceptibility distortion. With an image acquired with the opposite phase
-# encoding, SuCor estimates the field from the pair. Without one, Synb0-SyN
+# encoding, SUCOR estimates the field from the pair. Without one, Synb0-SyN
 # estimates it from the T1 image. With neither, or when the phase-encoding
 # direction is unknown, both stages are skipped and the stages after them read
 # the motion-corrected data, as the fallbacks say. The b-values tell each
@@ -306,7 +306,7 @@ bvalues_files = "${io.bvals}"
 bvectors_files = "${io.bvecs}"
 
 # Susceptibility distortion. With an image acquired with the opposite phase
-# encoding, SuCor estimates the field from the pair. Without one, Synb0-SyN
+# encoding, SUCOR estimates the field from the pair. Without one, Synb0-SyN
 # estimates it from the T1 image. With neither, or when the phase-encoding
 # direction is unknown, both stages are skipped and the stages after them read
 # the motion-corrected data, as the fallbacks say. The b-values tell each

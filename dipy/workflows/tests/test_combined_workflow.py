@@ -1236,7 +1236,7 @@ def test_pipelines_correct_distortion_with_an_opposite_pe_image(pipeline_name):
             },
         )
 
-        # with an opposite-PE image SuCor runs, and Synb0-SyN is left out
+        # with an opposite-PE image SUCOR runs, and Synb0-SyN is left out
         io_config["pe_dir"] = "j-"
         info = execute_semantic_pipeline(
             config=config, io_config=io_config, dry_run=True

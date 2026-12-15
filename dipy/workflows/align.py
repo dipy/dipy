@@ -1356,7 +1356,7 @@ def _phase_encoding_axis(*, pe_axis, pe_direction, nifti_paths):
     if plus_dir and plus_dir == minus_dir:
         raise ValueError(
             f"The sidecars of {names} give the same phase-encoding direction "
-            f"{plus_dir!r}; SuCor needs opposite polarities."
+            f"{plus_dir!r}; SUCOR needs opposite polarities."
         )
     if pe_direction:
         return phase_encoding_axis(direction=pe_direction), "pe_direction"
@@ -1420,7 +1420,7 @@ def _bold_polarity(*, bold_file, pair, pe_axis):
 def _check_same_grid(img, other, *, tol_mm=0.1):
     """Raise unless two images sample the same voxel grid.
 
-    SuCor pairs voxels by index, so the grid corners must agree within
+    SUCOR pairs voxels by index, so the grid corners must agree within
     ``tol_mm``, which absorbs header rounding but not a real shift. Affines
     are taken in mm, so other declared spatial units are refused.
 
@@ -1503,8 +1503,8 @@ def _readout_scale(*, t_estimate, t_apply):
     return t_apply / t_estimate
 
 
-class SuCorFlow(Workflow):
-    """Workflow for SuCor susceptibility and eddy-current distortion correction.
+class SUCORFlow(Workflow):
+    """Workflow for SUCOR susceptibility and eddy-current distortion correction.
 
     Wraps :func:`dipy.align.sucor.sucor` and
     :func:`dipy.align.sucor_eddy.eddy_correct_pair` for CLI execution via
@@ -1529,7 +1529,7 @@ class SuCorFlow(Workflow):
 
         See Also
         --------
-        SuCorFlow.run : Execute the SuCor workflow.
+        SUCORFlow.run : Execute the SUCOR workflow.
         """
         return "sucor"
 
@@ -1580,7 +1580,7 @@ class SuCorFlow(Workflow):
     ):
         """Susceptibility distortion correction of opposite phase-encoding EPI.
 
-        SuCor estimates a displacement field along the phase-encoding (PE)
+        SUCOR estimates a displacement field along the phase-encoding (PE)
         axis from a pair of EPI volumes acquired with opposite PE polarity and
         corrects the data with a mass-conserving pullback of that field (see
         :func:`dipy.align.sucor.sucor`).
@@ -1863,7 +1863,7 @@ class SuCorFlow(Workflow):
                 )
                 continue
 
-            # sucor returns its input dtype: integer data would be rounded and
+            # sucor() returns its input dtype: integer data would be rounded and
             # clipped, so resample it as float (as the BOLD series)
             data_plus, data_minus = (
                 np.asarray(d, dtype=np.result_type(d, np.float32))
@@ -2066,7 +2066,7 @@ class SuCorFlow(Workflow):
     ):
         """Susceptibility, eddy-current and motion correction of two series.
 
-        The field is estimated by SuCor from the mean b0 of each series. Then
+        The field is estimated by SUCOR from the mean b0 of each series. Then
         every volume is predicted from the others and corrected against its
         prediction for its rigid motion and its eddy field, together with the
         susceptibility field, and this is repeated ``eddy_iters`` times.

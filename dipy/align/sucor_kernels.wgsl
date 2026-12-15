@@ -1,4 +1,4 @@
-// WebGPU kernels of SuCor's fluid refinement (Stage 4), float32.
+// WebGPU kernels of SUCOR's fluid refinement (Stage 4), float32.
 //
 // A level's volumes are C-ordered (s0, s1, n) arrays with the PE axis last:
 // voxel (i0, i1, k) of PE line ``i0 * s1 + i1`` is at index

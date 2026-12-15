@@ -2,7 +2,7 @@
 # cython: wraparound=False
 # cython: cdivision=True
 # cython: initializedcheck=False
-"""Line kernels of SuCor's fluid refinement (Stages 0 and 4), and the
+"""Line kernels of SUCOR's fluid refinement (Stages 0 and 4), and the
 resampling kernels of its eddy-current correction.
 
 Every kernel works on PE lines: rows of a C-contiguous (N, n) array, PE last.
