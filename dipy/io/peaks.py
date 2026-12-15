@@ -68,6 +68,7 @@ def load_pam(fname, *, verbose=False):
     pam.peak_values = peak_values
     pam.peak_indices = peak_indices
     pam.shm_coeff = pamh["shm_coeff"][:] if "shm_coeff" in pamh else None
+    pam.sh_basis = pamh["sh_basis"].asstr()[()] if "sh_basis" in pamh else None
     pam.sphere = Sphere(xyz=sphere_vertices)
     pam.B = pamh["B"][:] if "B" in pamh else None
     pam.total_weight = pamh["total_weight"][:][0] if "total_weight" in pamh else None
@@ -143,6 +144,11 @@ def save_pam(fname, pam, *, affine=None, verbose=False):
         msg += " and peak_indices should be a ndarray"
         raise ValueError(msg)
 
+    if getattr(pam, "shm_coeff", None) is not None and (
+        getattr(pam, "sh_basis", None) is None
+    ):
+        raise ValueError("Cannot save shm_coeff without sh_basis")
+
     f = h5py.File(fname, "w")
 
     group = f.create_group("pam")
@@ -152,6 +158,7 @@ def save_pam(fname, pam, *, affine=None, verbose=False):
 
     affine = pam.affine if hasattr(pam, "affine") else affine
     shm_coeff = pam.shm_coeff if hasattr(pam, "shm_coeff") else None
+    sh_basis = pam.sh_basis if hasattr(pam, "sh_basis") else None
     odf = pam.odf if hasattr(pam, "odf") else None
     vertices = None
     if hasattr(pam, "sphere") and pam.sphere is not None:
@@ -162,6 +169,8 @@ def save_pam(fname, pam, *, affine=None, verbose=False):
     _safe_save(group, pam.peak_values, "peak_values")
     _safe_save(group, pam.peak_indices, "peak_indices")
     _safe_save(group, shm_coeff, "shm_coeff")
+    if sh_basis is not None:
+        group.create_dataset("sh_basis", data=sh_basis)
     _safe_save(group, vertices, "sphere_vertices")
     _safe_save(group, pam.B, "B")
     _safe_save(group, np.array([pam.total_weight]), "total_weight")
@@ -268,6 +277,7 @@ def niftis_to_pam(
     peak_indices,
     *,
     shm_coeff=None,
+    sh_basis=None,
     sphere=None,
     gfa=None,
     B=None,
@@ -291,6 +301,8 @@ def niftis_to_pam(
         Indices (in sphere vertices) of the peaks in each voxel.
     shm_coeff : array, optional
         Spherical harmonics coefficients.
+    sh_basis : str, optional
+        Name of the spherical harmonics basis of ``shm_coeff``.
     sphere : `Sphere` class instance, optional
         The sphere providing discrete directions for evaluation.
     gfa : ndarray, optional
@@ -322,6 +334,7 @@ def niftis_to_pam(
 
     for name, value in [
         ("shm_coeff", shm_coeff),
+        ("sh_basis", sh_basis),
         ("sphere", sphere),
         ("B", B),
         ("total_weight", total_weight),

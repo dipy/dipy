@@ -44,6 +44,7 @@ def _pam5(tmp_path, name="peaks.pam5"):
     pam.peak_indices = np.zeros((2, 2, 2, 5), dtype=np.int32)
     pam.shm_coeff = np.zeros((2, 2, 2, 45), dtype=np.float32)
     pam.shm_coeff[..., 0] = 1.0
+    pam.sh_basis = "descoteaux07"
     pam.sphere = default_sphere
     pam.B = np.zeros((45, n_vertices), dtype=np.float32)
     pam.total_weight = 0.5

@@ -8,7 +8,9 @@ from dipy.core.gradients import generate_bvecs
 from dipy.data import get_fnames
 from dipy.io.gradients import read_bvals_bvecs
 from dipy.io.image import load_nifti_data
+from dipy.io.peaks import load_pam
 from dipy.reconst import mapmri
+from dipy.reconst.shm import descoteaux07_legacy_msg
 from dipy.testing import assert_warns
 from dipy.workflows.reconst import ReconstMAPMRIFlow
 
@@ -48,6 +50,11 @@ def reconst_mmri_core(tmp_path, flow, lap, pos):
             message="Solution may be inaccurate.*",
             category=UserWarning,
         )
+        warnings.filterwarnings(
+            "ignore",
+            message=descoteaux07_legacy_msg,
+            category=PendingDeprecationWarning,
+        )
         mmri_flow.run(
             data_files=data_path,
             bvals_files=bval_path,
@@ -73,6 +80,10 @@ def reconst_mmri_core(tmp_path, flow, lap, pos):
         out_path = mmri_flow.last_generated_outputs[out_name]
         out_data = load_nifti_data(out_path)
         npt.assert_equal(out_data.shape, volume.shape[:-1])
+
+    pam = load_pam(mmri_flow.last_generated_outputs["out_pam"])
+    npt.assert_equal(pam.shm_coeff.shape, volume.shape[:-1] + (45,))
+    npt.assert_equal(pam.sh_basis, "descoteaux07_legacy")
 
     bvals, bvecs = read_bvals_bvecs(bval_path, bvec_path)
     bvals[0] = 5.0

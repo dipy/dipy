@@ -165,6 +165,7 @@ def reconst_flow_core(tmp_path, flow, *, use_multishell_data=None, **kwargs):
         npt.assert_allclose(pam.peak_values, peaks_vals_data)
         npt.assert_allclose(pam.peak_indices, peaks_idx_data)
         npt.assert_allclose(pam.shm_coeff, shm_data, atol=1e-7)
+        npt.assert_equal(pam.sh_basis, "descoteaux07_legacy")
         npt.assert_allclose(pam.gfa, gfa_data)
 
 
@@ -495,6 +496,41 @@ def test_reconst_force_basic(monkeypatch, tmp_path):
         assert np.isfinite(data_arr).all(), f"Non-finite values in {metric}"
 
 
+def test_reconst_force_pam_sh_basis(monkeypatch, tmp_path):
+    """ReconstForceFlow saves SH coefficients and their basis in the PAM5 file."""
+    data_path, bval_path, bvec_path = get_fnames(name="small_64D")
+    volume, affine = load_nifti(data_path)
+    mask_path = tmp_path / "mask.nii.gz"
+    save_nifti(mask_path, np.ones(volume.shape[:3], dtype=np.uint8), affine)
+
+    bvals, _ = read_bvals_bvecs(bval_path, bvec_path)
+    sims = _make_fake_simulations(len(bvals))
+    rng = np.random.default_rng(7)
+    sims["odfs"] = rng.random((100, len(default_sphere.vertices))).astype(np.float32)
+    _patch_generate(monkeypatch, sims)
+
+    flow = ReconstForceFlow()
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=descoteaux07_legacy_msg,
+            category=PendingDeprecationWarning,
+        )
+        flow.run(
+            str(data_path),
+            str(bval_path),
+            str(bvec_path),
+            str(mask_path),
+            n_neighbors=5,
+            engine="serial",
+            out_dir=str(tmp_path),
+        )
+
+    pam = load_pam(flow.last_generated_outputs["out_pam"])
+    npt.assert_equal(pam.shm_coeff.shape[:3], volume.shape[:3])
+    npt.assert_equal(pam.sh_basis, "descoteaux07_legacy")
+
+
 def test_reconst_force_select_metrics(monkeypatch, tmp_path):
     """save_metrics limits which output files are written."""
     data_path, bval_path, bvec_path = get_fnames(name="small_64D")
@@ -734,6 +770,7 @@ def test_reconst_odffp(tmp_path):
     pam = load_pam(outputs["out_pam"])
     npt.assert_equal(pam.peak_dirs.shape, volume.shape[:3] + (2, 3))
     npt.assert_equal(pam.shm_coeff.shape, volume.shape[:3] + (45,))
+    npt.assert_equal(pam.sh_basis, "descoteaux07_legacy")
     npt.assert_array_almost_equal(pam.affine, affine)
     # The voxel outside the mask has no peaks.
     npt.assert_array_equal(pam.peak_dirs[0, 0, 0], 0)

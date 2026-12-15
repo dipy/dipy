@@ -68,6 +68,8 @@ from dipy.reconst.shm import (
     anisotropic_power,
     normalize_data,
     order_from_ncoef,
+    sf_to_sh,
+    sh_basis_name,
     smooth_pinv,
     sph_harm_lookup,
 )
@@ -102,6 +104,7 @@ class ReconstMAPMRIFlow(Workflow):
         min_separation_angle=25,
         npeaks=5,
         normalize_peaks=False,
+        sh_order_max=8,
         extract_pam_values=False,
         out_dir="",
         out_rtop="rtop.nii.gz",
@@ -175,6 +178,9 @@ class ReconstMAPMRIFlow(Workflow):
             Maximum number of peaks found.
         normalize_peaks : bool, optional
             If true, all peak values are calculated relative to `max(odf)`.
+        sh_order_max : int, optional
+            Spherical harmonics order (l) of the ODF coefficients saved in the pam
+            file.
         extract_pam_values : bool, optional
             Save or not to save pam volumes as single nifti files.
         out_dir : string or Path, optional
@@ -328,7 +334,14 @@ class ReconstMAPMRIFlow(Workflow):
                         peak_dirs[idx] *= peak_values[idx][:, None]
 
             pam = niftis_to_pam(
-                affine, peak_dirs, peak_values, peak_indices, odf=odf, sphere=sphere
+                affine,
+                peak_dirs,
+                peak_values,
+                peak_indices,
+                shm_coeff=sf_to_sh(odf, sphere, sh_order_max=sh_order_max),
+                sh_basis=sh_basis_name(None),
+                odf=odf,
+                sphere=sphere,
             )
             save_pam(opam, pam)
 

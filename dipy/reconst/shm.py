@@ -696,6 +696,30 @@ sph_harm_lookup = {
 }
 
 
+@warning_for_keywords()
+def sh_basis_name(basis_type, *, legacy=True):
+    """Name of the SH basis selected by ``basis_type`` and ``legacy``.
+
+    Parameters
+    ----------
+    basis_type : {None, 'tournier07', 'descoteaux07'}
+        Basis type as in :func:`sh_to_sf_matrix`; ``None`` is ``descoteaux07``.
+    legacy : bool, optional
+        True for the legacy definition of the basis.
+
+    Returns
+    -------
+    name : {'descoteaux07', 'descoteaux07_legacy', 'tournier07', 'tournier19'}
+        Basis name, as in ``dipy_skyline --sh_basis``.
+
+    """
+    if basis_type not in sph_harm_lookup:
+        raise ValueError(f"Invalid basis name {basis_type!r}")
+    if basis_type == "tournier07":
+        return "tournier07" if legacy else "tournier19"
+    return "descoteaux07_legacy" if legacy else "descoteaux07"
+
+
 @deprecated_params("sh_order", new_name="sh_order_max", since="1.9", until="2.0")
 @warning_for_keywords()
 def sph_harm_ind_list(sh_order_max, *, full_basis=False):

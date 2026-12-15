@@ -5,6 +5,7 @@ import numpy.testing as npt
 
 from dipy.data import get_fnames
 from dipy.io.image import load_nifti, load_nifti_data, save_nifti
+from dipy.io.peaks import load_pam
 from dipy.reconst.shm import descoteaux07_legacy_msg
 from dipy.workflows.reconst import ReconstDsiFlow
 
@@ -71,3 +72,7 @@ def reconst_flow_core(tmp_path, flow, **kwargs):
     gfa_path = dsi_flow.last_generated_outputs["out_gfa"]
     gfa_data = load_nifti_data(gfa_path)
     npt.assert_equal(gfa_data.shape, volume.shape[:-1])
+
+    pam = load_pam(dsi_flow.last_generated_outputs["out_pam"])
+    npt.assert_equal(pam.shm_coeff.shape[:-1], volume.shape[:-1])
+    npt.assert_equal(pam.sh_basis, "descoteaux07_legacy")

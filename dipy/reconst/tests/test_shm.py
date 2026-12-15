@@ -12,6 +12,7 @@ from numpy.testing import (
     assert_equal,
     assert_raises,
 )
+import pytest
 
 from dipy.core.geometry import euler_matrix
 from dipy.core.gradients import gradient_table
@@ -46,6 +47,7 @@ from dipy.reconst.shm import (
     real_sym_sh_basis,
     real_sym_sh_mrtrix,
     sf_to_sh,
+    sh_basis_name,
     sh_to_sf,
     sh_to_sf_matrix,
     smooth_pinv,
@@ -88,6 +90,24 @@ def test_order_from_ncoeff():
         m_full, l_full = sph_harm_ind_list(sh_order_max, full_basis=True)
         n_coef_full = m_full.shape[0]
         assert_equal(order_from_ncoef(n_coef_full, full_basis=True), sh_order_max)
+
+
+@pytest.mark.parametrize(
+    "basis_type, legacy, expected",
+    [
+        (None, True, "descoteaux07_legacy"),
+        ("descoteaux07", True, "descoteaux07_legacy"),
+        (None, False, "descoteaux07"),
+        ("tournier07", True, "tournier07"),
+        ("tournier07", False, "tournier19"),
+    ],
+)
+def test_sh_basis_name(basis_type, legacy, expected):
+    assert_equal(sh_basis_name(basis_type, legacy=legacy), expected)
+
+
+def test_sh_basis_name_invalid():
+    assert_raises(ValueError, sh_basis_name, "mrtrix")
 
 
 def test_sph_harm_ind_list():

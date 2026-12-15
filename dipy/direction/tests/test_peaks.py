@@ -723,6 +723,7 @@ def test_peaksFromModelParallel():
             assert_equal(pam.odf.dtype, pam_single.odf.dtype)
             assert_equal(pam.odf.shape, pam_single.odf.shape)
             assert_array_almost_equal(pam.odf, pam_single.odf)
+            assert_equal(pam.sh_basis, "descoteaux07_legacy")
 
 
 def test_peaks_shm_coeff():
@@ -756,6 +757,7 @@ def test_peaks_shm_coeff():
     odf2 = np.dot(pam.shm_coeff, pam.B)
     assert_array_almost_equal(pam.odf, odf2)
     assert_equal(pam.shm_coeff.shape[-1], 45)
+    assert_equal(pam.sh_basis, "descoteaux07_legacy")
 
     with warnings.catch_warnings():
         warnings.filterwarnings(
@@ -767,6 +769,7 @@ def test_peaks_shm_coeff():
             model, data[None, :], sphere, 0.5, 45, return_odf=True, return_sh=False
         )
     assert_equal(pam.shm_coeff, None)
+    assert_equal(pam.sh_basis, None)
 
     with warnings.catch_warnings():
         warnings.filterwarnings(
@@ -785,6 +788,7 @@ def test_peaks_shm_coeff():
 
     odf2 = np.dot(pam.shm_coeff, pam.B)
     assert_array_almost_equal(pam.odf, odf2)
+    assert_equal(pam.sh_basis, "tournier07")
 
 
 @set_random_number_generator()

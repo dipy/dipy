@@ -226,6 +226,12 @@ DIPY 1.13.0 changes
   in every volume; all their parameters are zero. They used to get the parameters
   of an arbitrary library entry, because a zero signal matches every entry equally.
 
+- ``dipy.direction.peaks.peaks_from_model``, ``dipy.reconst.force.force_peaks`` and
+  ``dipy.reconst.odffp.odffp_peaks`` set the ``sh_basis`` attribute of the returned
+  ``PeaksAndMetrics`` to the name of the basis of ``shm_coeff``. The new
+  ``dipy.reconst.shm.sh_basis_name`` returns that name from a ``basis_type`` and
+  ``legacy`` pair.
+
 **Core**
 
 - The ``use_logging`` parameter of ``dipy.core.gradients.GradientTable.info`` was
@@ -287,6 +293,19 @@ DIPY 1.13.0 changes
   mutates ``a`` in place and returns ``self`` instead of returning a new
   ``StatefulTractogram`` object.
 
+- PAM5 files written by ``dipy.io.peaks.save_pam`` gain an ``sh_basis`` key naming
+  the SH basis of ``shm_coeff`` (``descoteaux07``, ``descoteaux07_legacy``,
+  ``tournier07`` or ``tournier19``). ``load_pam`` returns it as the ``sh_basis``
+  attribute, ``None`` for files without the key. ``dipy.io.peaks.niftis_to_pam``
+  gains the ``sh_basis`` keyword. The ``dipy_fit_*`` ODF workflows (CSA, CSD, DSI,
+  FORCE, FORECAST, GQI, MAP-MRI, MSMT-CSD, ODF-FP, OPDT, Q-ball, RUMBA, SDT, SFM)
+  set it in their ``.pam5`` output. ``dipy_fit_dti``, ``dipy_fit_dki``,
+  ``dipy_fit_fwdti`` and ``dipy_niftis_to_pam`` have no SH coefficients, so their
+  ``.pam5`` files have neither ``shm_coeff`` nor ``sh_basis``. ``save_pam`` now
+  raises a ``ValueError`` when ``shm_coeff`` is set but ``sh_basis`` is not: set
+  ``pam.sh_basis`` to the basis of the coefficients before saving, or leave both
+  unset.
+
 **Workflows / CLI**
 
 - Color FA outputs from ``dipy_fit_dti``, ``dipy_fit_dki``, and ``dipy_fit_fwdti``
@@ -318,6 +337,10 @@ DIPY 1.13.0 changes
   when PyTorch finds an NVIDIA GPU. It previously always ran on the CPU with
   ``dipy_evac_plus``, and on the CPU unless ``--use_cuda`` was given with
   ``dipy_brain_mask``.
+
+- ``dipy_fit_mapmri`` (``ReconstMAPMRIFlow``) now saves the SH coefficients of its
+  ODF in the ``.pam5`` file, as the other ODF reconstruction workflows do. Its new
+  ``--sh_order_max`` option (default 8) sets their order.
 
 **Neural Networks**
 
