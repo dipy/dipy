@@ -2724,6 +2724,15 @@ def _stacked_ls_dki(design_matrix, y, inverse_design_matrix, weights, return_lev
         Lower triangular diffusion tensor, kurtosis elements and -log(S0).
     leverages : array (..., g) or None
         Leverages when ``return_leverages`` is True.
+
+    Notes
+    -----
+    The design columns are scaled to unit norm first: the b and b^2 columns
+    differ by about 1e3, which the normal equations would square. A full-rank
+    design solves the normal equations $A^T W^2 A x = A^T W^2 y$ of every
+    voxel, with leverages $h_m = w_m^2 a_m^T (A^T W^2 A)^{-1} a_m$, the
+    diagonal of $A (W A)^+ W$. A rank-deficient design falls back to the
+    per-voxel pseudo-inverse.
     """
     ols = y @ inverse_design_matrix.T
     if weights is False:
@@ -2732,20 +2741,17 @@ def _stacked_ls_dki(design_matrix, y, inverse_design_matrix, weights, return_lev
         leverages = np.einsum("ij,ji->i", design_matrix, inverse_design_matrix)
         return ols, np.broadcast_to(leverages, y.shape)
 
-    if type(weights) is np.ndarray:
+    if isinstance(weights, np.ndarray):
         w2 = weights
     else:
         w2 = np.exp(2.0 * (ols @ design_matrix.T))
 
-    # Unit-norm columns: b and b^2 columns differ by ~1e3, which the normal
-    # equations below would square.
     scale = np.linalg.norm(design_matrix, axis=0)
     scale[scale == 0] = 1.0
     a = design_matrix / scale
     g, n = a.shape
 
     if np.linalg.matrix_rank(a) < n:
-        # Rank-deficient design: the per-voxel pseudo-inverse, stacked.
         w = np.sqrt(w2)
         inv_w_a_w = np.linalg.pinv(w[..., :, None] * design_matrix) * w[..., None, :]
         result = (inv_w_a_w @ y[..., None])[..., 0]
@@ -2753,14 +2759,12 @@ def _stacked_ls_dki(design_matrix, y, inverse_design_matrix, weights, return_lev
             return result, None
         return result, np.einsum("mi,...im->...m", design_matrix, inv_w_a_w)
 
-    # Normal equations A^T W^2 A x = A^T W^2 y for every voxel.
     outer = (a[:, :, None] * a[:, None, :]).reshape(g, n * n)
     gram = (w2 @ outer).reshape(*w2.shape[:-1], n, n)
     rhs = (w2 * y) @ a
     result = np.linalg.solve(gram, rhs[..., None])[..., 0] / scale
     if not return_leverages:
         return result, None
-    # diag(A (W A)^+ W) = w_m^2 a_m^T (A^T W^2 A)^-1 a_m
     h = np.linalg.solve(gram, np.broadcast_to(a.T, gram.shape[:-1] + (g,)))
     return result, w2 * np.einsum("mi,...im->...m", a, h)
 
@@ -2844,7 +2848,7 @@ def ls_fit_dki(
         # weights correspond to *squared* residuals
         # define W = sqrt(weights), so that W are weights for residuals
         # e.g. weights for WLS are diag(fn**2), so W are diag(fn)
-        if type(weights) is np.ndarray:  # user supplied weights
+        if isinstance(weights, np.ndarray):  # user supplied weights
             W = np.diag(np.sqrt(weights))
         else:  # Define weights as diag(fn**2) (fn = fitted signal from OLS)
             result = np.dot(inverse_design_matrix, y)
