@@ -301,10 +301,9 @@ DIPY 1.13.0 changes
   FORCE, FORECAST, GQI, MAP-MRI, MSMT-CSD, ODF-FP, OPDT, Q-ball, RUMBA, SDT, SFM)
   set it in their ``.pam5`` output. ``dipy_fit_dti``, ``dipy_fit_dki``,
   ``dipy_fit_fwdti`` and ``dipy_niftis_to_pam`` have no SH coefficients, so their
-  ``.pam5`` files have neither ``shm_coeff`` nor ``sh_basis``. ``save_pam`` now
-  raises a ``ValueError`` when ``shm_coeff`` is set but ``sh_basis`` is not: set
-  ``pam.sh_basis`` to the basis of the coefficients before saving, or leave both
-  unset.
+  ``.pam5`` files have neither ``shm_coeff`` nor ``sh_basis``. ``save_pam`` saves
+  ``descoteaux07_legacy`` as ``sh_basis`` when ``shm_coeff`` is set but ``sh_basis``
+  is not.
 
 **Workflows / CLI**
 

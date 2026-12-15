@@ -144,11 +144,6 @@ def save_pam(fname, pam, *, affine=None, verbose=False):
         msg += " and peak_indices should be a ndarray"
         raise ValueError(msg)
 
-    if getattr(pam, "shm_coeff", None) is not None and (
-        getattr(pam, "sh_basis", None) is None
-    ):
-        raise ValueError("Cannot save shm_coeff without sh_basis")
-
     f = h5py.File(fname, "w")
 
     group = f.create_group("pam")
@@ -158,7 +153,9 @@ def save_pam(fname, pam, *, affine=None, verbose=False):
 
     affine = pam.affine if hasattr(pam, "affine") else affine
     shm_coeff = pam.shm_coeff if hasattr(pam, "shm_coeff") else None
-    sh_basis = pam.sh_basis if hasattr(pam, "sh_basis") else None
+    sh_basis = getattr(pam, "sh_basis", None)
+    if shm_coeff is not None and sh_basis is None:
+        sh_basis = "descoteaux07_legacy"
     odf = pam.odf if hasattr(pam, "odf") else None
     vertices = None
     if hasattr(pam, "sphere") and pam.sphere is not None:
@@ -357,6 +354,7 @@ def tensor_to_pam(
     affine,
     *,
     shm_coeff=None,
+    sh_basis=None,
     sphere=None,
     gfa=None,
     B=None,
@@ -380,6 +378,8 @@ def tensor_to_pam(
         The matrix defining the affine transform.
     shm_coeff : array, optional
         Spherical harmonics coefficients.
+    sh_basis : str, optional
+        Name of the spherical harmonics basis of ``shm_coeff``.
     sphere : `Sphere` class instance, optional
         The sphere providing discrete directions for evaluation.
     gfa : ndarray, optional
@@ -426,6 +426,7 @@ def tensor_to_pam(
         peak_values=peaks_values,
         peak_indices=peaks_indices.astype(np.int32),
         shm_coeff=shm_coeff,
+        sh_basis=sh_basis,
         sphere=sphere,
         gfa=gfa,
         B=B,

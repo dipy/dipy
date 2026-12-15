@@ -237,6 +237,7 @@ def test_create_window_uses_native_snapshot_dimensions():
 
 
 @pytest.mark.skipif(not has_imgui, reason="Requires imgui_bundle>=1.93.0")
+@pytest.mark.filterwarnings("ignore:.*Regular windows do not have icons:Warning")
 def test_set_drop_callback_passes_the_dropped_paths():
     if not glfw.init():
         pytest.skip("Requires a display")

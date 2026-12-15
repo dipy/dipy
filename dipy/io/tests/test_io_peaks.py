@@ -181,8 +181,10 @@ def test_io_peaks_sh_basis(tmp_path):
     npt.assert_equal(load_pam(tmp_path / "with_basis.pam5").sh_basis, "tournier19")
 
     pam.sh_basis = None
-    npt.assert_raises(ValueError, save_pam, tmp_path / "no_basis.pam5", pam)
-    npt.assert_(not (tmp_path / "no_basis.pam5").exists())
+    save_pam(tmp_path / "default_basis.pam5", pam)
+    npt.assert_equal(
+        load_pam(tmp_path / "default_basis.pam5").sh_basis, "descoteaux07_legacy"
+    )
 
     pam.shm_coeff = None
     save_pam(tmp_path / "no_sh.pam5", pam)
@@ -240,3 +242,22 @@ def test_tensor_to_pam(tmp_path):
     npt.assert_array_equal(pam.peak_dirs, pam2.peak_dirs)
     npt.assert_array_almost_equal(pam.peak_indices, pam2.peak_indices)
     del pam
+
+
+def test_tensor_to_pam_sh_basis(tmp_path):
+    pam = tensor_to_pam(
+        evals=np.ones((2, 2, 2, 3)),
+        evecs=np.tile(np.eye(3), (2, 2, 2, 1, 1)),
+        affine=np.eye(4),
+        shm_coeff=np.zeros((2, 2, 2, 15)),
+        sh_basis="tournier07",
+        sphere=default_sphere,
+        total_weight=0.5,
+        ang_thr=60,
+        gfa=np.zeros((2, 2, 2)),
+        qa=np.zeros((2, 2, 2, 3)),
+        B=np.zeros((15, default_sphere.vertices.shape[0])),
+        pam_file=tmp_path / "tt_basis.pam5",
+    )
+    npt.assert_equal(pam.sh_basis, "tournier07")
+    npt.assert_equal(load_pam(tmp_path / "tt_basis.pam5").sh_basis, "tournier07")
