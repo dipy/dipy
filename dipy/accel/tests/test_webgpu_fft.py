@@ -138,3 +138,6 @@ def test_fft_errors():
     npt.assert_raises(ValueError, webgpu_fft.fft, x[:, :8], norm="unitary")
     npt.assert_raises(ValueError, webgpu_fft.fftn, x[:, :8], s=(8,), axes=(0, 1))
     npt.assert_raises(TypeError, webgpu_fft.rfft, x[:, :8] + 1j)
+    npt.assert_raises(np.exceptions.AxisError, webgpu_fft.fft, x[:, :8], axis=5)
+    npt.assert_raises(np.exceptions.AxisError, webgpu_fft.fft, np.float64(1.0))
+    npt.assert_raises(ValueError, webgpu_fft.fftn, x[:, :8], axes=(1, -1))

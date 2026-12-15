@@ -334,6 +334,9 @@ def gibbs_removal(
     if device not in ("auto", "cpu", "webgpu"):
         raise ValueError(f"device must be 'auto', 'cpu' or 'webgpu', got {device!r}.")
 
+    if n_points < 1:
+        raise ValueError(f"n_points must be at least 1, got {n_points}.")
+
     num_processes = determine_num_processes(num_processes)
 
     # check the axis corresponding to different slices
