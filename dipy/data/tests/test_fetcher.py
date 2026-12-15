@@ -429,3 +429,42 @@ def test_already_there_msg_logs_folder(tmp_path, caplog, dipy_log_propagate):
     with caplog.at_level(logging.INFO, logger="dipy"):
         _already_there_msg(str(tmp_path))
     assert str(tmp_path) in caplog.text
+
+
+def test_fetch_qtab_dwi_and_get_fnames(tmp_path, monkeypatch):
+    from dipy.data import fetch_qtab_dwi, get_fnames
+    from dipy.workflows.io import FetchFlow
+
+    assert "qtab_dwi" in FetchFlow.get_fetcher_datanames()
+
+    captured = {}
+
+    def fake_fetch_data(files, folder, **kwargs):
+        captured["files"] = files
+        captured["folder"] = folder
+        captured["kwargs"] = kwargs
+
+    monkeypatch.setattr(fetcher, "fetch_data", fake_fetch_data)
+    files, folder = fetch_qtab_dwi()
+
+    assert Path(folder).name == "qtab_dwi"
+    assert len(files) == 8
+    for polarity in ("AP", "PA"):
+        for ext in (".nii.gz", ".bval", ".bvec", ".json"):
+            key = f"sub-0001_ses-01_dir-{polarity}_run-01_dwi{ext}"
+            assert key in files
+            url, md5 = files[key]
+            assert url.startswith("https://s3.amazonaws.com/openneuro.org/ds004146/")
+            assert len(md5) == 32
+
+    monkeypatch.setattr(fetcher, "fetch_qtab_dwi", lambda: (files, tmp_path))
+    fnames = get_fnames(name="qtab_dwi")
+    assert len(fnames) == 6
+    assert fnames == (
+        tmp_path / "sub-0001_ses-01_dir-AP_run-01_dwi.nii.gz",
+        tmp_path / "sub-0001_ses-01_dir-AP_run-01_dwi.bval",
+        tmp_path / "sub-0001_ses-01_dir-AP_run-01_dwi.bvec",
+        tmp_path / "sub-0001_ses-01_dir-PA_run-01_dwi.nii.gz",
+        tmp_path / "sub-0001_ses-01_dir-PA_run-01_dwi.bval",
+        tmp_path / "sub-0001_ses-01_dir-PA_run-01_dwi.bvec",
+    )

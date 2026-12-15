@@ -68,6 +68,12 @@
      -
      - mni_template
      - Fonov, V.S., Evans, A.C., Botteron, K., Almli, C.R., McKinstry, R.C., Collins, D.L., BDCG. Unbiased average age-appropriate atlases for pediatric studies. NeuroImage, Volume 54, Issue 1, January 2011, ISSN 1053–8119, doi:10.1016/j.neuroimage.2010.07.033; Fonov, V.S., Evans, A.C., McKinstry, R.C., Almli, C.R., Collins, D.L. Unbiased nonlinear average age-appropriate brain templates from birth to adulthood, NeuroImage, Volume 47, Supplement 1, July 2009, Page S102 Organization for Human Brain Mapping 2009 Annual Meeting, doi:10.1016/S1053-8119(09)70884-5 <a href='https://www.bic.mni.mcgill.ca/ServicesAtlases/ICBM152NLin2009'>ICBM 152 Nonlinear atlases version 2009</a>
+   * - QTAB opposite-PE DWI pair
+     - Human
+     - Multi-shell opposite phase-encoding (AP and PA) data: b-vals: [0, 1000, 3000] (s/mm^2); 23 volumes per polarity with BIDS JSON sidecars (OpenNeuro ds004146, sub-0001, ses-01, run-01)
+     - Siemens Prisma_fit 3 T
+     - qtab_dwi
+     - Strike, L.T., Hansell, N.K., Chuang, K.-H., Miller, J.L., de Zubicaray, G.I., Thompson, P.M., McMahon, K.L., and Wright, M.J. (2023). The Queensland Twin Adolescent Brain Project, a longitudinal study of adolescent brain development. Scientific Data 10, 195. doi:10.1038/s41597-023-02038-w
    * - qt-dMRI C57Bl6 mice dataset
      - Animal
      - 2 C57Bl6 mice test-retest qt-dMRI; Corpus callosum (CC) bundle masks
