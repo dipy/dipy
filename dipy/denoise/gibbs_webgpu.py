@@ -344,42 +344,49 @@ def gibbs_removal_webgpu(stack, *, G0, G1, shifts, n_points, device=None):
     result = device.create_buffer(
         size=nbytes, usage=storage | wgpu.BufferUsage.COPY_SRC
     )
+    buffers = [w1, w0, shift_buffer, src, img1, img0, spec, weighted, result]
     corrected = np.empty(stack.shape, dtype=np.float32)
-    for start in range(0, n_slices, size):
-        chunk = np.ascontiguousarray(stack[start : start + size], dtype=np.float32)
-        shape = chunk.shape
-        device.queue.write_buffer(src, 0, chunk)
-        encoder = device.create_command_encoder()
-        lines = {
-            "device": device,
-            "shape": shape,
-            "shifts": shift_buffer,
-            "n_points": n_points,
-        }
-        _encode_lines(encoder, src, img1, axis=2, **lines)
-        _encode_lines(encoder, src, img0, axis=1, **lines)
-        ffts = {"device": device, "shape": shape}
-        encode_fft(encoder, (img1, img0), spec, axis=2, **ffts)
-        encode_fft(encoder, spec, weighted, axis=1, **ffts)
-        combine = {
-            0: _uniform(device, (chunk.size, m, n, 0)),
-            1: weighted,
-            2: w1,
-            3: w0,
-            4: spec,
-        }
-        encode_dispatch(
-            encoder,
-            _combine_pipeline(device),
-            combine,
-            device=device,
-            n_workgroups=-(-chunk.size // 256),
-        )
-        encode_fft(encoder, spec, weighted, axis=1, inverse=True, **ffts)
-        encode_fft(
-            encoder, weighted, result, axis=2, inverse=True, magnitude=True, **ffts
-        )
-        device.queue.submit([encoder.finish()])
-        out = device.queue.read_buffer(result, size=chunk.nbytes)
-        corrected[start : start + size] = np.frombuffer(out, np.float32).reshape(shape)
+    try:
+        for start in range(0, n_slices, size):
+            chunk = np.ascontiguousarray(stack[start : start + size], dtype=np.float32)
+            shape = chunk.shape
+            device.queue.write_buffer(src, 0, chunk)
+            encoder = device.create_command_encoder()
+            lines = {
+                "device": device,
+                "shape": shape,
+                "shifts": shift_buffer,
+                "n_points": n_points,
+            }
+            _encode_lines(encoder, src, img1, axis=2, **lines)
+            _encode_lines(encoder, src, img0, axis=1, **lines)
+            ffts = {"device": device, "shape": shape}
+            encode_fft(encoder, (img1, img0), spec, axis=2, **ffts)
+            encode_fft(encoder, spec, weighted, axis=1, **ffts)
+            combine = {
+                0: _uniform(device, (chunk.size, m, n, 0)),
+                1: weighted,
+                2: w1,
+                3: w0,
+                4: spec,
+            }
+            encode_dispatch(
+                encoder,
+                _combine_pipeline(device),
+                combine,
+                device=device,
+                n_workgroups=-(-chunk.size // 256),
+            )
+            encode_fft(encoder, spec, weighted, axis=1, inverse=True, **ffts)
+            encode_fft(
+                encoder, weighted, result, axis=2, inverse=True, magnitude=True, **ffts
+            )
+            device.queue.submit([encoder.finish()])
+            out = device.queue.read_buffer(result, size=chunk.nbytes)
+            corrected[start : start + size] = np.frombuffer(out, np.float32).reshape(
+                shape
+            )
+    finally:
+        for buffer in buffers:
+            buffer.destroy()
     return corrected

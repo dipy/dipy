@@ -21,6 +21,7 @@ import functools
 import math
 
 import numpy as np
+from numpy.lib.array_utils import normalize_axis_index
 
 from dipy.accel.webgpu import default_device, encode_dispatch, wgpu
 
@@ -348,7 +349,9 @@ def _c2c(x, *, s, axes, norm, inverse, device):
     x = np.asarray(x)
     if axes is None:
         axes = range(x.ndim) if s is None else range(x.ndim - len(s), x.ndim)
-    axes = [a % x.ndim for a in axes]
+    axes = [normalize_axis_index(a, x.ndim) for a in axes]
+    if len(set(axes)) != len(axes):
+        raise ValueError("axes must be unique.")
     if s is not None:
         if len(s) != len(axes):
             raise ValueError("s and axes must have the same length.")
@@ -364,21 +367,25 @@ def _c2c(x, *, s, axes, norm, inverse, device):
         device.create_buffer_with_data(data=x, usage=usage),
         device.create_buffer(size=x.nbytes, usage=usage),
     )
-    encoder = device.create_command_encoder()
-    for i, axis in enumerate(axes):
-        encode_fft(
-            encoder,
-            bufs[i % 2],
-            bufs[(i + 1) % 2],
-            device=device,
-            shape=x.shape,
-            axis=axis,
-            inverse=inverse,
-            scale=_scale(x.shape[axis], norm=norm, inverse=inverse),
-        )
-    device.queue.submit([encoder.finish()])
-    out = device.queue.read_buffer(bufs[len(axes) % 2])
-    return np.frombuffer(out, dtype=np.complex64).reshape(x.shape).copy()
+    try:
+        encoder = device.create_command_encoder()
+        for i, axis in enumerate(axes):
+            encode_fft(
+                encoder,
+                bufs[i % 2],
+                bufs[(i + 1) % 2],
+                device=device,
+                shape=x.shape,
+                axis=axis,
+                inverse=inverse,
+                scale=_scale(x.shape[axis], norm=norm, inverse=inverse),
+            )
+        device.queue.submit([encoder.finish()])
+        out = device.queue.read_buffer(bufs[len(axes) % 2])
+        return np.frombuffer(out, dtype=np.complex64).reshape(x.shape).copy()
+    finally:
+        for buf in bufs:
+            buf.destroy()
 
 
 def fftn(x, *, s=None, axes=None, norm=None, device=None):
