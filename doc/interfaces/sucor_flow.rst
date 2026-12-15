@@ -72,11 +72,11 @@ two PE displacements. Prediction and correction are repeated
 ``--eddy_iters`` times (default 2), since corrected volumes give better
 predictions.
 
-With ``--eddy``, ``sucor_plus.nii.gz`` and ``sucor_minus.nii.gz`` are the
-corrected mean b0 of each series. The corrected series are
-``sucor_eddy_plus.nii.gz`` and ``sucor_eddy_minus.nii.gz``, both on the grid of
-the first input, with their rotated b-vectors in ``sucor_eddy_plus.bvec`` and
-``sucor_eddy_minus.bvec``. The b-vectors of a volume are rotated by the inverse
+With ``--eddy``, the fully corrected series are written to ``sucor_plus.nii.gz``
+and ``sucor_minus.nii.gz``, both on the grid of the first input, with their
+rotated b-vectors and matching b-values in ``sucor_plus.bvec`` /
+``sucor_plus.bval`` and ``sucor_minus.bvec`` / ``sucor_minus.bval``. The
+b-vectors of a volume are rotated by the inverse
 of the rotation found in it, as :func:`dipy.core.gradients.reorient_bvecs`
 does, and those of the second series also for the motion between the two
 acquisitions. The b-vectors are read and written in the convention of ``.bvec``
@@ -110,7 +110,8 @@ The outputs are:
 
 The two inputs, and the BOLD series, must share one voxel grid: their voxel
 positions may differ by at most 0.1 mm, and their affines must be in mm.
-Corrected series keep the header, such as the repetition time, of their input.
+Corrected series keep the header, such as the repetition time and on-disk data
+type, of their input.
 The compression and pile-up maps describe the field that was applied; the
 misfit and field standard deviation are in the frame of the first input.
 

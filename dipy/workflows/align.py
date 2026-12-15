@@ -1,4 +1,5 @@
 from pathlib import Path
+import shutil
 from warnings import warn
 
 import nibabel as nib
@@ -1569,10 +1570,10 @@ class SUCORFlow(Workflow):
         out_bold="sucor_bold.nii.gz",
         out_field="sucor_field.nii.gz",
         out_jacobian="sucor_jacobian.nii.gz",
-        out_eddy_plus="sucor_eddy_plus.nii.gz",
-        out_eddy_minus="sucor_eddy_minus.nii.gz",
-        out_bvecs_plus="sucor_eddy_plus.bvec",
-        out_bvecs_minus="sucor_eddy_minus.bvec",
+        out_bvecs_plus="sucor_plus.bvec",
+        out_bvecs_minus="sucor_minus.bvec",
+        out_bvals_plus="sucor_plus.bval",
+        out_bvals_minus="sucor_minus.bval",
         out_compression="sucor_compression.nii.gz",
         out_pileup_mask="sucor_pileup_mask.nii.gz",
         out_misfit="sucor_misfit.nii.gz",
@@ -1664,9 +1665,9 @@ class SUCORFlow(Workflow):
             :func:`dipy.align.sucor_eddy.eddy_correct_pair`).
             Needs the two full series and the four gradient files. The
             susceptibility field is then estimated from the mean b0 of each
-            series, ``out_plus`` and ``out_minus`` are those two corrected
-            mean b0 images, and the corrected series are ``out_eddy_plus`` and
-            ``out_eddy_minus``, both on the grid of the PE+ series.
+            series, and the fully corrected series are written to ``out_plus``
+            and ``out_minus``, both on the grid of the PE+ series, alongside
+            their rotated b-vectors and b-values.
         eddy_iters : int, optional
             With ``eddy``: number of rounds in which every volume is predicted
             from the others and corrected against its prediction.
@@ -1702,9 +1703,10 @@ class SUCORFlow(Workflow):
             Output directory.
         out_plus : str, optional
             Name of the corrected PE+ series. Corrected series keep the header
-            (e.g. TR) of their input.
+            (e.g. TR and on-disk data type) of their input.
         out_minus : str, optional
-            Name of the corrected PE- series. It stays in the PE- run's frame.
+            Name of the corrected PE- series. Without ``eddy``, it stays in the
+            PE- run's frame; with ``eddy``, it is on the PE+ grid.
         out_bold : str, optional
             Name of the corrected BOLD series (fMRI).
         out_field : str, optional
@@ -1713,15 +1715,15 @@ class SUCORFlow(Workflow):
         out_jacobian : str, optional
             Name of the Jacobian map ``1 + du/dx_PE`` (``1 - du/dx_PE`` for a
             'minus' BOLD series); values <= 0 mark folding.
-        out_eddy_plus : str, optional
-            With ``eddy``: name of the corrected PE+ series.
-        out_eddy_minus : str, optional
-            With ``eddy``: name of the corrected PE- series, on the PE+ grid.
         out_bvecs_plus : str, optional
             With ``eddy``: name of the b-vectors of the PE+ series, rotated by
             the motion of each volume.
         out_bvecs_minus : str, optional
             With ``eddy``: name of the rotated b-vectors of the PE- series.
+        out_bvals_plus : str, optional
+            With ``eddy``: name of the b-values file matching ``out_plus``.
+        out_bvals_minus : str, optional
+            With ``eddy``: name of the b-values file matching ``out_minus``.
         out_compression : str, optional
             With ``observability`` or ``uncertainty_samples >= 2``: name of the
             one-sided maximum PE compression map of the applied field.
@@ -1777,16 +1779,16 @@ class SUCORFlow(Workflow):
             obold,
             ofield,
             ojac,
-            oeddy_plus,
-            oeddy_minus,
             obvec_plus,
             obvec_minus,
+            obval_plus,
+            obval_minus,
             ocomp,
             opileup,
             omisfit,
             ofield_sd,
         ) in io_it:
-            eddy_out = (oeddy_plus, oeddy_minus, obvec_plus, obvec_minus)
+            eddy_out = (obvec_plus, obvec_minus, obval_plus, obval_minus)
             unc_out = (ocomp, opileup, omisfit, ofield_sd)
             pe_axis, source = _phase_encoding_axis(
                 pe_axis=requested_pe_axis,
@@ -1863,12 +1865,6 @@ class SUCORFlow(Workflow):
                 )
                 continue
 
-            # sucor() returns its input dtype: integer data would be rounded and
-            # clipped, so resample it as float (as the BOLD series)
-            data_plus, data_minus = (
-                np.asarray(d, dtype=np.result_type(d, np.float32))
-                for d in (data_plus, data_minus)
-            )
             vox_plus = nib.affines.voxel_sizes(affine_plus)
             b0_ref_pair = (
                 handle_b0_idx(b0_ref, bvalues_files_plus),
@@ -1902,7 +1898,7 @@ class SUCORFlow(Workflow):
                     field = rescale_field(field, scale, pe_axis=pe_axis)
                     saved_field = rescale_field(saved_field, scale, pe_axis=pe_axis)
                 corrected = apply_field(
-                    np.asarray(img_bold.dataobj, dtype=np.float32),
+                    np.asanyarray(img_bold.dataobj),
                     saved_field,
                     pe_axis=pe_axis,
                     pe_direction=bold_pe,
@@ -1915,20 +1911,11 @@ class SUCORFlow(Workflow):
                     corrected,
                     img_bold.affine,
                     hdr=img_bold.header,
-                    dtype=np.float32,
                 )
                 logger.info(f"Corrected BOLD series saved as {obold}")
             else:
-                save_nifti(
-                    oplus, c_plus, affine_plus, hdr=img_plus.header, dtype=np.float32
-                )
-                save_nifti(
-                    ominus,
-                    c_minus,
-                    affine_minus,
-                    hdr=img_minus.header,
-                    dtype=np.float32,
-                )
+                save_nifti(oplus, c_plus, affine_plus, hdr=img_plus.header)
+                save_nifti(ominus, c_minus, affine_minus, hdr=img_minus.header)
                 logger.info(f"Corrected series saved as {oplus} and {ominus}")
             jacobian = field_jacobian(saved_field, pe_axis=pe_axis)
             if minus_bold:
@@ -2085,8 +2072,8 @@ class SUCORFlow(Workflow):
             b-values and b-vectors files of the PE+ series, then of the PE-
             series.
         outputs : tuple of 8 paths
-            Corrected mean b0 of each series, field, Jacobian, corrected
-            series of each polarity and their rotated b-vectors.
+            Corrected PE+ and PE- series, field, Jacobian, rotated b-vectors
+            and matching b-values of each polarity.
         pe_axis : int
             Phase-encoding axis of the voxel array.
         eddy_iters : int
@@ -2116,10 +2103,10 @@ class SUCORFlow(Workflow):
             ominus,
             ofield,
             ojac,
-            oeddy_plus,
-            oeddy_minus,
             obvec_plus,
             obvec_minus,
+            obval_plus,
+            obval_minus,
         ) = outputs
         bvals_plus, bvecs_plus = read_bvals_bvecs(*gradient_files[:2])
         bvals_minus, bvecs_minus = read_bvals_bvecs(*gradient_files[2:])
@@ -2135,13 +2122,10 @@ class SUCORFlow(Workflow):
             verbose=True,
             **sucor_kwargs,
         )
-        save_nifti(oplus, c_plus.astype(np.float32, copy=False), affine)
-        save_nifti(ominus, c_minus.astype(np.float32, copy=False), affine_minus)
         save_nifti(ofield, field.astype(np.float32), affine)
         save_nifti(
             ojac, field_jacobian(field, pe_axis=pe_axis).astype(np.float32), affine
         )
-        logger.info(f"Corrected mean b0 images saved as {oplus} and {ominus}")
         logger.info(f"Field and Jacobian saved as {ofield} and {ojac}")
         self._save_uncertainty(
             b0_plus,
@@ -2178,14 +2162,23 @@ class SUCORFlow(Workflow):
             num_processes=sucor_kwargs["num_threads"],
             verbose=True,
         )
-        save_nifti(oeddy_plus, eddy_plus, affine, hdr=hdrs[0], dtype=np.float32)
+        save_nifti(oplus, eddy_plus, affine, hdr=hdrs[0])
         # the PE- timing with the PE+ qform and sform, which nibabel would
         # otherwise drop when the two differ within the grid tolerance
         hdr_minus = hdrs[1].copy()
         hdr_minus.set_qform(*hdrs[0].get_qform(coded=True))
         hdr_minus.set_sform(*hdrs[0].get_sform(coded=True))
-        save_nifti(oeddy_minus, eddy_minus, affine, hdr=hdr_minus, dtype=np.float32)
+        save_nifti(ominus, eddy_minus, affine, hdr=hdr_minus)
         np.savetxt(obvec_plus, rot_plus)
         np.savetxt(obvec_minus, rot_minus)
-        logger.info(f"Corrected series saved as {oeddy_plus} and {oeddy_minus}")
-        logger.info(f"Rotated b-vectors saved as {obvec_plus} and {obvec_minus}")
+        for src_bval, dst_bval in (
+            (gradient_files[0], obval_plus),
+            (gradient_files[2], obval_minus),
+        ):
+            if Path(src_bval).resolve() != Path(dst_bval).resolve():
+                shutil.copyfile(src_bval, dst_bval)
+        logger.info(f"Corrected series saved as {oplus} and {ominus}")
+        logger.info(
+            f"Rotated b-vectors and b-values saved as {obvec_plus}, {obval_plus}, "
+            f"{obvec_minus}, and {obval_minus}"
+        )

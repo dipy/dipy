@@ -2949,6 +2949,7 @@ def _apply_field_to_data(
     interpolation="linear",
     num_threads=None,
     jacobian_modulation=True,
+    out_dtype=None,
 ):
     """Apply a PE-last 3-D displacement field to a 3-D volume or 4-D series.
 
@@ -2972,13 +2973,22 @@ def _apply_field_to_data(
     jacobian_modulation : bool, optional
         If False, divide out the Jacobian factor via
         :func:`_inverse_mapped_width`.
+    out_dtype : dtype, optional
+        Output dtype. If None, ``np.result_type(data.dtype, np.float32)`` so
+        integer inputs are promoted to float in the output without upcasting
+        ``data`` or clipping full-range scanner values.
 
     Returns
     -------
     ndarray
-        Corrected volume or series with the same shape and dtype as ``data``.
+        Corrected volume or series with the same shape as ``data``.
     """
     get_weights, pullback = _INTERPOLATORS[interpolation]
+    target_dtype = (
+        np.result_type(data.dtype, np.float32)
+        if out_dtype is None
+        else np.dtype(out_dtype)
+    )
     n = field_pe_last.shape[-1]
     u_edges = _edges_from_field(field_pe_last.reshape(-1, n))
     mapped_edges = _pe_edges(n)[None, :] + sign * u_edges
@@ -2988,9 +2998,9 @@ def _apply_field_to_data(
     )
     if data.ndim == 3:
         return _apply_weights_to_volume(
-            data, pe_axis, weights, pullback, data.dtype, inverse_width=inverse_width
+            data, pe_axis, weights, pullback, target_dtype, inverse_width=inverse_width
         )
-    out = np.empty(data.shape, dtype=data.dtype)
+    out = np.empty(data.shape, dtype=target_dtype)
 
     def job(v):
         out[..., v] = _apply_weights_to_volume(
@@ -2998,7 +3008,7 @@ def _apply_field_to_data(
             pe_axis,
             weights,
             pullback,
-            data.dtype,
+            target_dtype,
             inverse_width=inverse_width,
         )
 
@@ -3056,7 +3066,8 @@ def apply_field(
     Returns
     -------
     ndarray
-        Corrected data with the same shape and dtype as ``data``.
+        Corrected data with the same shape as ``data`` and floating-point dtype
+        (``np.result_type(data.dtype, np.float32)``).
 
     See Also
     --------
@@ -3650,8 +3661,8 @@ def sucor(
         )
     # The two inputs may have different numbers of volumes, e.g. a diffusion
     # series and a single b0 image with the opposite phase encoding.
-    a_raw = _reference_volume(a_full, b0_ref, 0).astype(np.float64)
-    b_raw = _reference_volume(b_full, b0_ref, 1).astype(np.float64)
+    a_raw = np.asarray(_reference_volume(a_full, b0_ref, 0), dtype=np.float64)
+    b_raw = np.asarray(_reference_volume(b_full, b0_ref, 1), dtype=np.float64)
     for name, vol in (("data_plus", a_raw), ("data_minus", b_raw)):
         if not np.isfinite(vol).all():
             raise ValueError(

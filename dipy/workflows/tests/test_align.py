@@ -1041,7 +1041,8 @@ def test_sucor_flow_dmri(tmp_path):
     npt.assert_equal(f.shape, field.shape)
     npt.assert_equal(jac.shape, field.shape)
     npt.assert_array_equal(aff, affine)
-    # integer input is resampled as float, not rounded back to integers
+    # integer input is resampled as float and preserves int16 on disk via header scaling
+    npt.assert_equal(nib.load(out["out_plus"]).get_data_dtype(), np.int16)
     npt.assert_(np.any(c_plus != np.rint(c_plus)))
     # the corrected series keeps the repetition time of its input
     npt.assert_equal(nib.load(out["out_plus"]).header.get_zooms()[3], 2.4)
@@ -1157,20 +1158,19 @@ flow.run(
     out_dir=tmp,
 )
 out = flow.last_generated_outputs
-series, aff = load_nifti(out["out_eddy_plus"])
+series, aff = load_nifti(out["out_plus"])
 ok = (
     series.shape == (36, 40, 30, 3)
-    and load_nifti_data(out["out_eddy_minus"]).shape == (36, 40, 30, 3)
+    and load_nifti_data(out["out_minus"]).shape == (36, 40, 30, 3)
     and np.array_equal(aff, affine)
-    # with eddy the plain outputs are the corrected mean b0 of each series
-    and load_nifti_data(out["out_plus"]).shape == (36, 40, 30)
-    and load_nifti_data(out["out_minus"]).shape == (36, 40, 30)
     and np.allclose(np.loadtxt(out["out_bvecs_plus"]), bvecs.T, atol=0.05)
     and np.allclose(np.loadtxt(out["out_bvecs_minus"]), bvecs.T, atol=0.05)
+    and np.allclose(np.loadtxt(out["out_bvals_plus"]), bvals)
+    and np.allclose(np.loadtxt(out["out_bvals_minus"]), bvals)
     and np.isfinite(series).all()
     # each series keeps the repetition time of its own acquisition
-    and nib.load(out["out_eddy_plus"]).header.get_zooms()[3] == np.float32(2.4)
-    and nib.load(out["out_eddy_minus"]).header.get_zooms()[3] == np.float32(3.5)
+    and nib.load(out["out_plus"]).header.get_zooms()[3] == np.float32(2.4)
+    and nib.load(out["out_minus"]).header.get_zooms()[3] == np.float32(3.5)
 )
 f = load_nifti_data(out["out_field"])
 m = field > 0.2 * field.max()
@@ -1618,10 +1618,12 @@ def test_sucor_flow_eddy_and_validation(tmp_path):
         out_dir=tmp_path / "eddy_out",
     )
     out = flow.last_generated_outputs
-    npt.assert_equal(load_nifti_data(out["out_eddy_plus"]).shape, series.shape)
-    npt.assert_equal(load_nifti_data(out["out_eddy_minus"]).shape, series.shape)
+    npt.assert_equal(load_nifti_data(out["out_plus"]).shape, series.shape)
+    npt.assert_equal(load_nifti_data(out["out_minus"]).shape, series.shape)
     npt.assert_equal(np.loadtxt(out["out_bvecs_plus"]).shape, (3, 8))
     npt.assert_equal(np.loadtxt(out["out_bvecs_minus"]).shape, (3, 8))
+    npt.assert_equal(np.loadtxt(out["out_bvals_plus"]).shape, (8,))
+    npt.assert_equal(np.loadtxt(out["out_bvals_minus"]).shape, (8,))
     npt.assert_equal(load_nifti_data(out["out_compression"]).shape, shape)
 
     # 3-D input with eddy=True raises ValueError
