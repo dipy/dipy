@@ -3,6 +3,7 @@
 import enum
 import numbers
 from pathlib import Path
+import warnings
 
 import nibabel as nib
 from nibabel import Nifti1Image
@@ -589,7 +590,16 @@ def save_buan_profiles_hdf5(fname, dt, *, key=None):
     # Building PyTables indexes on every column and zlib level 9 dominated the
     # BUAN runtime; queries on data columns still work without the indexes and
     # zlib level 1 gives a similar file size for these integer-heavy tables.
-    with pd.HDFStore(filename_hdf5, complevel=1, complib="zlib") as store:
+    # pandas stores its table metadata (column lists) as pickled PyTables
+    # attributes, which PyTables >= 3.12 flags on every write; the pickled
+    # values are pandas' own metadata, not user data.
+    with (
+        warnings.catch_warnings(),
+        pd.HDFStore(filename_hdf5, complevel=1, complib="zlib") as store,
+    ):
+        warnings.filterwarnings(
+            "ignore", message="serializing objects with pickle", category=Warning
+        )
         store.append(key, df, data_columns=True, index=False)
 
 

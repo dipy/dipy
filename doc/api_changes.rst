@@ -91,6 +91,13 @@ DIPY 1.13.0 changes
   ``n_points + 1`` along an in-plane axis. Previous releases failed with an
   ``IndexError`` or, for 2-pixel images, ran without error.
 
+- ``gibbs_removal`` takes a ``device`` keyword: ``'auto'`` (default), ``'cpu'``
+  or ``'webgpu'``. ``'auto'`` runs the correction on the GPU through WebGPU when
+  the ``wgpu`` package finds one and the images are real with at most 512 voxels
+  per side, in single precision. Results then differ slightly from previous
+  releases: float32 rounding can change the sub-voxel shift picked for a few
+  voxels. Pass ``device='cpu'`` for the previous results.
+
 **Workflows**
 
 - ``dipy_denoise_mppca``, ``dipy_denoise_lpca`` and ``dipy_denoise`` take
@@ -98,6 +105,10 @@ DIPY 1.13.0 changes
   original values. The workflow exits with an error when the number of mask
   files differs from the number of input volumes, or when a mask does not match
   the spatial shape of its input volume.
+
+- ``dipy_gibbs_ringing`` takes ``--device`` (``auto``, ``cpu`` or ``webgpu``),
+  as ``gibbs_removal``. The default ``auto`` uses a GPU when one is available;
+  pass ``--device cpu`` for the results of previous releases.
 
 - ``dipy_reslice`` (``ResliceFlow``) changed how it picks the voxel size when
   ``--new_vox_size`` is not given. The old rule interpolated between the two
@@ -196,6 +207,9 @@ DIPY 1.13.0 changes
   about 1e-9 relative; single-voxel calls are unchanged.
   ``generate_force_simulations`` uses this for ``compute_dki=True``, so its AK, RK,
   MK and KFA values can differ from earlier libraries by about 1e-7 relative.
+- ``FORCEModel.fit`` no longer searches the library for voxels whose signal is zero
+  in every volume; all their parameters are zero. They used to get the parameters
+  of an arbitrary library entry, because a zero signal matches every entry equally.
 
 **Core**
 
@@ -222,6 +236,22 @@ DIPY 1.13.0 changes
   becomes::
 
       from dipy.utils.histeq import histeq
+
+**Data**
+
+- ``dipy.data.load_sdp_constraints`` now returns a list of
+  ``scipy.sparse.csr_array`` instead of ``scipy.sparse.csr_matrix``, since SciPy
+  2.0 deprecates the sparse matrix classes. The same objects are exposed as
+  ``sdp_constraints`` on ``DiffusionKurtosisModel`` and ``MapmriModel`` when
+  positivity constraints are used. Code that uses these matrices directly is
+  affected: ``*`` is now elementwise and ``.todense()`` returns an ``ndarray``.
+  Use ``@`` for matrix products::
+
+      A * x  # matrix product with csr_matrix, elementwise with csr_array
+
+  becomes::
+
+      A @ x
 
 **Testing**
 

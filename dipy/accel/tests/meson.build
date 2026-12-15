@@ -4,6 +4,7 @@ python_sources = [
   'test_omp.py',
   'test_parallel.py',
   'test_webgpu.py',
+  'test_webgpu_fft.py',
   ]
 
 py3.install_sources(
