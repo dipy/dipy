@@ -33,8 +33,8 @@ from dipy.reconst._force_heap cimport (
     heap_init_parallel,
     heap_update_batch_parallel,
     heap_finalize_parallel,
-    heap_push_one,
-    heap_sort_one
+    heap_push,
+    heap_reorder
 )
 
 
@@ -382,9 +382,7 @@ cdef void scan_bounds(
                     threshold[0] = 1e38
                     return
                 if scores[jj] - slack - q_eps > lows[0]:
-                    heap_push_one(
-                        lows, lows_ids, k, scores[jj] - slack - q_eps, 0
-                    )
+                    heap_push(lows, lows_ids, k, scores[jj] - slack - q_eps, 0)
                     limit = lows[0] - q_eps
     for jj in range(n_full, chunk_size):
         slack = q_resid * x_resid[jj]
@@ -397,7 +395,7 @@ cdef void scan_bounds(
                 threshold[0] = 1e38
                 return
             if scores[jj] - slack - q_eps > lows[0]:
-                heap_push_one(lows, lows_ids, k, scores[jj] - slack - q_eps, 0)
+                heap_push(lows, lows_ids, k, scores[jj] - slack - q_eps, 0)
                 limit = lows[0] - q_eps
     threshold[0] = limit
 
@@ -507,14 +505,14 @@ cdef void search_pruned_block(
                 for j in range(admitted[i].size):
                     if admitted[i].val[j] >= margin:
                         row = <size_t>admitted[i].idx[j]
-                        heap_push_one(
+                        heap_push(
                             out_d, out_i, k,
                             fvec_inner_product(
                                 &queries[i, 0], &database[row, 0], dim
                             ),
                             <int64_t>row
                         )
-                heap_sort_one(out_d, out_i, k)
+                heap_reorder(out_d, out_i, k)
 
     if admitted != NULL:
         for i in range(<Py_ssize_t>n_queries):
@@ -606,8 +604,8 @@ def search_inner_product_pruned(
     A low-rank bound discards rows that cannot reach the k-th best score; the
     rest are rescored with the SIMD dot product. Scores match the exhaustive
     search up to float32 rounding, and neighbors differ only among entries tied
-    with the k-th score. Non-finite queries, queries that keep too many rows,
-    and all queries when k is large use `search_inner_product`.
+    with the k-th score. Zero or non-finite queries, queries that keep too many
+    rows, and all queries when k is large use `search_inner_product`.
 
     Parameters
     ----------
@@ -682,7 +680,7 @@ def search_inner_product_pruned(
             np.nextafter(q_eps, np.float32(np.inf)),
             q_eps,
         )
-        exhaustive = (~finite).astype(np.uint8)
+        exhaustive = (~finite | (norms == 0)).astype(np.uint8)
         block_d = distances[start:stop]
         block_i = indices[start:stop]
         block_view = block
