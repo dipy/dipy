@@ -201,6 +201,12 @@ DIPY 1.13.0 changes
   ``KurtosisMicrostructureModel``, ``CorrelationTensorModel``,
   ``MeanDiffusionKurtosisModel`` and the fit methods wrapped by ``iter_fit_tensor``.
 
+- ``dipy.reconst.dki.ls_fit_dki`` and ``dipy.reconst.dki.params_to_dki_params`` now
+  accept stacked voxels with shape ``(..., g)`` and ``(..., 22)``. Stacked WLS and
+  OLS fits solve all voxels at once and agree with the per-voxel pseudo-inverse to
+  about 1e-9 relative; single-voxel calls are unchanged.
+  ``generate_force_simulations`` uses this for ``compute_dki=True``, so its AK, RK,
+  MK and KFA values can differ from earlier libraries by about 1e-7 relative.
 - ``FORCEModel.fit`` no longer searches the library for voxels whose signal is zero
   in every volume; all their parameters are zero. They used to get the parameters
   of an arbitrary library entry, because a zero signal matches every entry equally.
