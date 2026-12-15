@@ -220,6 +220,22 @@ DIPY 1.13.0 changes
 
       from dipy.utils.histeq import histeq
 
+**Data**
+
+- ``dipy.data.load_sdp_constraints`` now returns a list of
+  ``scipy.sparse.csr_array`` instead of ``scipy.sparse.csr_matrix``, since SciPy
+  2.0 deprecates the sparse matrix classes. The same objects are exposed as
+  ``sdp_constraints`` on ``DiffusionKurtosisModel`` and ``MapmriModel`` when
+  positivity constraints are used. Code that uses these matrices directly is
+  affected: ``*`` is now elementwise and ``.todense()`` returns an ``ndarray``.
+  Use ``@`` for matrix products::
+
+      A * x  # matrix product with csr_matrix, elementwise with csr_array
+
+  becomes::
+
+      A @ x
+
 **Testing**
 
 - ``dipy.testing.memory.get_type_refcount`` is deprecated and is removed in 2.0.0

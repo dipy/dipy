@@ -443,8 +443,8 @@ def load_sdp_constraints(model_name, *, order=None):
 
     Returns
     -------
-    sdp_constraints : array
-        Constraint matrices
+    sdp_constraints : list of scipy.sparse.csr_array
+        Constraint matrices.
 
     Notes
     -----
