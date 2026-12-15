@@ -190,6 +190,11 @@ DIPY 1.13.0 changes
   ``KurtosisMicrostructureModel``, ``CorrelationTensorModel``,
   ``MeanDiffusionKurtosisModel`` and the fit methods wrapped by ``iter_fit_tensor``.
 
+- ``FORCEModel.fit`` leaves out voxels whose signal is zero in every volume, as if
+  they were outside ``mask``: their maps are now zero and ``fit.mask`` is False
+  there. They used to get the parameters of an arbitrary library entry, because a
+  zero signal matches every entry equally.
+
 **Core**
 
 - The ``use_logging`` parameter of ``dipy.core.gradients.GradientTable.info`` was

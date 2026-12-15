@@ -820,3 +820,33 @@ def test_force_fit_pruned_best_match(rng):
     best = top[np.arange(n_vox), np.argmax(penalised, axis=1)]
     for name in ("fa", "md", "wm_fraction", "nd"):
         npt.assert_allclose(getattr(fit, name), sims[name][best], rtol=0, atol=1e-6)
+
+
+@set_random_number_generator()
+def test_force_fit_leaves_zero_voxels_out(rng):
+    """A voxel with a zero signal gets zero maps, like a voxel outside the mask."""
+    n_lib, dim = 500, 20
+    sims = {
+        "signals": rng.random((n_lib, dim)).astype(np.float32),
+        "labels": np.zeros((n_lib, 4), dtype=np.uint8),
+        "fraction_array": rng.random((n_lib, 3)).astype(np.float32),
+        "num_fibers": rng.integers(0, 4, n_lib).astype(np.float32),
+    }
+    for name in ("fa", "md", "rd", "wm_fraction", "gm_fraction", "csf_fraction"):
+        sims[name] = rng.random(n_lib).astype(np.float32) + 0.1
+    sims["dispersion"] = rng.random(n_lib).astype(np.float32)
+    sims["nd"] = rng.random(n_lib).astype(np.float32)
+    model = FORCEModel(None, simulations=sims)
+    data = rng.random((2, 3, dim)).astype(np.float32) + 0.1
+    data[0, 1] = 0
+    mask = np.ones((2, 3), dtype=bool)
+    mask[1, 2] = False
+    fitted = mask.copy()
+    fitted[0, 1] = False
+
+    fit = model.fit(data, mask=mask)
+
+    npt.assert_array_equal(fit.mask, fitted)
+    npt.assert_array_equal(fit.fa[~fitted], 0)
+    npt.assert_array_equal(fit.fa, model.fit(data, mask=fitted).fa)
+    npt.assert_array_equal(model.fit(data).mask, data.any(axis=-1))
