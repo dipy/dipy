@@ -6,6 +6,7 @@ import pytest
 from scipy.ndimage import gaussian_filter
 
 from dipy.data import get_fnames
+from dipy.denoise.gibbs import gibbs_removal
 from dipy.io.image import load_nifti, load_nifti_data, save_nifti
 from dipy.testing import assert_false, assert_greater, assert_less, assert_true
 from dipy.testing.decorators import set_random_number_generator
@@ -187,6 +188,12 @@ def test_gibbs_flow(tmp_path):
     gibbs_flow = GibbsRingingFlow()
     gibbs_flow.run(data_path, out_dir=tmp_path)
     assert_true(Path(gibbs_flow.last_generated_outputs["out_unring"]).is_file())
+
+    gibbs_flow = GibbsRingingFlow()
+    gibbs_flow.run(data_path, device="cpu", out_dir=tmp_path, out_unring="cpu.nii.gz")
+    unring = load_nifti_data(gibbs_flow.last_generated_outputs["out_unring"])
+    expected = gibbs_removal(image4d, inplace=False, device="cpu")
+    npt.assert_allclose(unring, expected, rtol=1e-6)
 
 
 def test_select_denoising_method():

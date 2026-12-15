@@ -103,8 +103,8 @@ def test_spdot(rng=None):
     k = 10
     A = rng.standard_normal((n, m))
     B = rng.standard_normal((m, k))
-    A_sparse = sps.csr_matrix(A)
-    B_sparse = sps.csr_matrix(B)
+    A_sparse = sps.csr_array(A)
+    B_sparse = sps.csr_array(B)
     dense_dot = np.dot(A, B)
     # Try all the different variations:
     npt.assert_array_almost_equal(dense_dot, spdot(A_sparse, B_sparse).todense())
@@ -119,7 +119,7 @@ def test_sparse_nnls(rng=None):
     X = rng.standard_normal((1000, 10))
     y = np.dot(X, beta)
     beta_hat = sparse_nnls(y, X)
-    beta_hat_sparse = sparse_nnls(y, sps.csr_matrix(X))
+    beta_hat_sparse = sparse_nnls(y, sps.csr_array(X))
     # We should be able to get back the right answer for this simple case
     npt.assert_array_almost_equal(beta, beta_hat, decimal=1)
     npt.assert_array_almost_equal(beta, beta_hat_sparse, decimal=1)

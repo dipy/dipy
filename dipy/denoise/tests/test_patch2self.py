@@ -531,3 +531,61 @@ def test_patch2self_v3_small_spatial_uses_minimum_chunk_size(rng=None):
     assert np.all(np.isfinite(out))
     for i in range(out.shape[-1]):
         assert out[..., i].std() > 0
+
+
+def _leave_one_volume_out_reference(data, bvals, make_model):
+    out = np.empty(data.shape, dtype=np.float64)
+    for idx in (np.flatnonzero(bvals <= 50), np.flatnonzero(bvals > 50)):
+        X = data[..., idx].reshape(-1, idx.size)
+        for j, vol in enumerate(idx):
+            keep = np.arange(idx.size) != j
+            fit = make_model().fit(X[:, keep], X[:, j])
+            out[..., vol] = fit.predict(X[:, keep]).reshape(data.shape[:3])
+    return out
+
+
+def _offset_volumes(rng):
+    data = 100 + 20 * rng.standard_normal((6, 6, 6, 12)) + 50 * np.arange(12)
+    bvals = np.concatenate([np.zeros(2), np.full(10, 1000.0)])
+    return data, bvals
+
+
+@needs_sklearn
+@pytest.mark.parametrize("gram", [True, False])
+def test_patch2self_v1_ols_matches_linear_regression(gram):
+    from sklearn.linear_model import LinearRegression
+
+    rng = np.random.default_rng(2026)
+    data, bvals = _offset_volumes(rng)
+    expected = _leave_one_volume_out_reference(data, bvals, LinearRegression)
+
+    out = p2s.patch2self(
+        data,
+        bvals,
+        model="ols",
+        version=1,
+        gram=gram,
+        shift_intensity=False,
+        clip_negative_vals=False,
+    )
+    assert_allclose(out, expected, rtol=0, atol=1e-6)
+
+
+@needs_sklearn
+@pytest.mark.parametrize("copy_X", [True, False])
+def test_patch2self_v1_custom_estimator_matches_reference(copy_X):
+    from sklearn.linear_model import LinearRegression
+
+    rng = np.random.default_rng(2026)
+    data, bvals = _offset_volumes(rng)
+    expected = _leave_one_volume_out_reference(data, bvals, LinearRegression)
+
+    out = p2s.patch2self(
+        data,
+        bvals,
+        model=LinearRegression(copy_X=copy_X),
+        version=1,
+        shift_intensity=False,
+        clip_negative_vals=False,
+    )
+    assert_allclose(out, expected, rtol=0, atol=1e-6)

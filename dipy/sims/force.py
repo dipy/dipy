@@ -34,7 +34,7 @@ from dipy.core.gradients import gradient_table
 from dipy.data import default_sphere
 from dipy.reconst import dti
 from dipy.reconst.bingham import _single_bingham_to_sf as bingham_to_sf
-from dipy.reconst.dki import DiffusionKurtosisModel
+from dipy.reconst.dki import DiffusionKurtosisFit, DiffusionKurtosisModel, ls_fit_dki
 from dipy.sims._force_core import (
     DEFAULT_THREE_FIBER_MIN_ANGLE,
     DEFAULT_TWO_FIBER_MIN_ANGLE,
@@ -971,7 +971,7 @@ def generate_force_simulations(
         gtab_dki = gradient_table(bvals[use_mask], bvecs=bvecs[use_mask])
         dki_model = DiffusionKurtosisModel(gtab_dki)
 
-        dki_batch_size = 2000
+        dki_batch_size = 20000
         pbar = tqdm(
             total=num_simulations, desc="Kurtosis Estimation", disable=not verbose
         )
@@ -979,7 +979,13 @@ def generate_force_simulations(
         for start in range(0, num_simulations, dki_batch_size):
             end = min(start + dki_batch_size, num_simulations)
             data_batch = signals_mm[start:end][:, use_mask]
-            dki_fit = dki_model.multi_fit(data_batch)[0]
+            params, _ = ls_fit_dki(
+                dki_model.design_matrix,
+                data_batch,
+                dki_model.inverse_design_matrix,
+                min_diffusivity=dki_model.min_diffusivity,
+            )
+            dki_fit = DiffusionKurtosisFit(dki_model, params)
             ak_arr[start:end] = dki_fit.ak().astype(dtype)
             rk_arr[start:end] = dki_fit.rk().astype(dtype)
             mk_arr[start:end] = dki_fit.mk().astype(dtype)
