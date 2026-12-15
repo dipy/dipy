@@ -823,8 +823,8 @@ def test_force_fit_pruned_best_match(rng):
 
 
 @set_random_number_generator()
-def test_force_fit_leaves_zero_voxels_out(rng):
-    """A voxel with a zero signal gets zero maps, like a voxel outside the mask."""
+def test_force_fit_zero_voxels(rng):
+    """A voxel with a zero signal gets zero parameters; other voxels are unchanged."""
     n_lib, dim = 500, 20
     sims = {
         "signals": rng.random((n_lib, dim)).astype(np.float32),
@@ -839,14 +839,12 @@ def test_force_fit_leaves_zero_voxels_out(rng):
     model = FORCEModel(None, simulations=sims)
     data = rng.random((2, 3, dim)).astype(np.float32) + 0.1
     data[0, 1] = 0
-    mask = np.ones((2, 3), dtype=bool)
-    mask[1, 2] = False
-    fitted = mask.copy()
-    fitted[0, 1] = False
+    signal = data.any(axis=-1)
 
-    fit = model.fit(data, mask=mask)
+    fit = model.fit(data)
 
-    npt.assert_array_equal(fit.mask, fitted)
-    npt.assert_array_equal(fit.fa[~fitted], 0)
-    npt.assert_array_equal(fit.fa, model.fit(data, mask=fitted).fa)
-    npt.assert_array_equal(model.fit(data).mask, data.any(axis=-1))
+    assert fit.fa[0, 1] == 0
+    assert fit.wm_fraction[0, 1] == 0
+    npt.assert_array_equal(fit.fa, model.fit(data, mask=signal).fa)
+    npt.assert_array_equal(model.fit(np.zeros_like(data)).fa, 0)
+    assert model.fit(data[0, 1]).fa == 0

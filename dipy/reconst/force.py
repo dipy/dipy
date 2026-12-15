@@ -1167,6 +1167,11 @@ class FORCEModel(ReconstModel):
         params["predicted_signal"] = posterior_mean_signal(d["signals"], W, neighbors)
         return params
 
+    @multi_voxel_fit(
+        batched=True,
+        shared_obj=("_penalty_array", "_index", "simulations"),
+        chunk_size={"serial": 10_000, "ray": "auto"},
+    )
     def fit(self, data, *, mask=None, **kwargs):
         """Fit model to data.
 
@@ -1175,8 +1180,7 @@ class FORCEModel(ReconstModel):
         data : ndarray
             Diffusion data for a single voxel (1D) or multiple voxels (ND).
         mask : ndarray, optional
-            Brain mask (for multi-voxel data). Voxels whose signal is zero in
-            every volume are left out, like voxels outside the mask.
+            Brain mask (for multi-voxel data).
         **kwargs : dict
             Additional arguments passed to multi_voxel_fit decorator:
             - engine : str, optional
@@ -1188,16 +1192,23 @@ class FORCEModel(ReconstModel):
 
         Returns
         -------
-        fit : FORCEFit or MultiVoxelFit
-            Fitted model for a single voxel (1-D input) or for every voxel.
+        fit : FORCEFit or ndarray of FORCEFit
+            Fitted model for a single voxel (1-D input) or an object array
+            of fitted models for a batch of voxels (2-D input).
 
         Notes
         -----
-        A zero signal matches every library entry equally, so it carries no
-        fit; its maps are zero.
+        This method is decorated with @multi_voxel_fit(batched=True)
+        which handles multi-voxel dispatch, mask application, and aggregation
+        into a MultiVoxelFit.  The method itself handles both 1-D
+        (single voxel) and 2-D (batch) inputs directly.
+
+        A voxel whose signal is zero in every volume matches every library
+        entry equally; it is not searched and all its parameters are zero.
 
         For parallel execution, use engine="ray", n_jobs=4 arguments in model
         fit() call.
+
 
         **Memory warning (joblib / dask engines):** When engine="joblib"
         or engine="dask", the full simulation library (including the
@@ -1206,36 +1217,6 @@ class FORCEModel(ReconstModel):
         consume several gigabytes of RAM.  For num_simulations > ~10 000
         use engine="ray" instead, which places the library in a shared
         object store and avoids redundant copies across workers.
-        """
-        if data.ndim > 1 and (mask is None or np.shape(mask) == data.shape[:-1]):
-            signal = np.any(data, axis=-1)
-            mask = signal if mask is None else np.logical_and(mask, signal)
-        return self._fit_voxels(data, mask=mask, **kwargs)
-
-    @multi_voxel_fit(
-        batched=True,
-        shared_obj=("_penalty_array", "_index", "simulations"),
-        chunk_size={"serial": 10_000, "ray": "auto"},
-    )
-    def _fit_voxels(self, data, *, mask=None, **kwargs):
-        """Fit a voxel (1D data) or a batch of voxels (2D data).
-
-        ``multi_voxel_fit`` applies the mask, splits the work and assembles the
-        MultiVoxelFit.
-
-        Parameters
-        ----------
-        data : ndarray
-            Diffusion data, one voxel or one row per voxel.
-        mask : ndarray, optional
-            Voxels to fit, consumed by ``multi_voxel_fit``.
-        **kwargs : dict
-            Orchestration arguments of ``multi_voxel_fit``.
-
-        Returns
-        -------
-        fit : FORCEFit or ndarray of FORCEFit
-            Fit of the voxel, or object array of fits for a batch.
         """
         if self.simulations is None:
             raise RuntimeError(
@@ -1250,6 +1231,9 @@ class FORCEModel(ReconstModel):
         single = data.ndim == 1
         data2d = data.reshape(1, -1) if single else data
         data2d = np.ascontiguousarray(data2d, dtype=np.float32)
+        nonzero = np.any(data2d, axis=1)
+        if not nonzero.all():
+            data2d = data2d[nonzero]
 
         norms = np.linalg.norm(data2d, axis=1, keepdims=True).astype(np.float32)
         norms[norms == 0] = 1.0
@@ -1307,6 +1291,14 @@ class FORCEModel(ReconstModel):
         for param, (u, a) in micro_results:
             params_arrays[f"uncertainty_{param}"] = u
             params_arrays[f"ambiguity_{param}"] = a
+
+        if not nonzero.all():
+            for k, v in params_arrays.items():
+                if v is not None:
+                    full = np.zeros((nonzero.size,) + v.shape[1:], dtype=v.dtype)
+                    full[nonzero] = v
+                    params_arrays[k] = full
+        n_vox = nonzero.size
 
         if kwargs.pop("_raw", False):
             return params_arrays
