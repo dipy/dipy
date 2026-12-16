@@ -11,15 +11,15 @@ from dipy.io.streamline import load_tractogram
 from dipy.tracking.streamline import Streamlines
 from dipy.utils.optpkg import optional_package
 
-_, has_fury, _ = optional_package("fury", min_version="2.1.0")
+_, has_fury, _ = optional_package("fury", min_version="2.2.0")
 if not has_fury:
-    pytest.skip("Requires fury>=2.1.0", allow_module_level=True)
+    pytest.skip("Requires fury>=2.2.0", allow_module_level=True)
 else:
     from fury import window
     from fury.colormap import line_colors
     from fury.lib import OrthographicCamera
 
-    from dipy.viz.colormap import create_colormap
+    from dipy.viz import colormap
     from dipy.viz.skyline.render.streamline import (
         ClusterStreamline3D,
         Streamline3D,
@@ -232,7 +232,7 @@ def test_apply_buan_colors_reuses_precomputed_indices():
     colors, reused_idx = apply_buan_colors(lines, pvals, buan_color_idx=color_idx)
 
     npt.assert_array_equal(reused_idx, color_idx)
-    lut = create_colormap(
+    lut = colormap.create_colormap(
         np.linspace(0, 1, len(pvals)),
         auto=False,
         hsv_range=((0.0, 0.1), (0.8, 0.2), (0.8, 0.8)),

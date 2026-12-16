@@ -16,7 +16,7 @@ from dipy.sims.voxel import multi_tensor
 from dipy.utils.optpkg import optional_package
 
 _, have_matplotlib, _ = optional_package("matplotlib")
-_, has_fury_v2, _ = optional_package("fury", min_version="2.1.0")
+_, has_fury_v2, _ = optional_package("fury", min_version="2.2.0")
 if has_fury_v2:
     from fury import window
 

@@ -12,11 +12,11 @@ from dipy.io.stateful_tractogram import Space, StatefulTractogram
 from dipy.io.streamline import save_tractogram
 from dipy.utils.optpkg import optional_package
 
-_, has_fury_v2, _ = optional_package("fury", min_version="2.1.0")
+_, has_fury_v2, _ = optional_package("fury", min_version="2.2.0")
 missing_viewer_packages = missing_viz_requirements()
 if not has_fury_v2 or missing_viewer_packages:
     pytest.skip(
-        "Requires fury>=2.1.0 and the Skyline viewer packages",
+        "Requires fury>=2.2.0 and the Skyline viewer packages",
         allow_module_level=True,
     )
 else:

@@ -41,6 +41,13 @@ DIPY 1.13.0 changes
 
       from dipy.accel.parallel import paramap
 
+- ``dipy.viz`` requires FURY 2.2.0 or later (it accepted FURY 0.10 to 0.12 before).
+  ``dipy.viz.actor`` re-exports FURY's ``actor`` module and ``dipy.viz.colormap``
+  re-exports the public functions of ``fury.colormap``, so use FURY's ``scalar_bar``,
+  ``create_colormap(hsv_range=)`` and ``contour_from_roi``. ``contour_from_roi`` draws
+  the blocky voxel surface unless you pass ``iterations`` (for example
+  ``iterations=20``) to smooth it.
+
 **Align**
 
 - ``dipy.align.reslice.reslice`` now takes ``new_zooms`` as an optional

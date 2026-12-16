@@ -5,7 +5,7 @@ Interactive Visualization with DIPY Skyline (Python)
 
 This tutorial shows how to use DIPY Skyline programmatically from Python to
 visualize brain images, tractograms, peak directions and ODFs. Skyline is
-DIPY's GPU-based interactive viewer (built on FURY >= 2.1.0) and the successor
+DIPY's GPU-based interactive viewer (built on FURY >= 2.2.0) and the successor
 of Horizon :footcite:p:`Garyfallidis2019`. The ``horizon()`` function is
 deprecated and forwards to Skyline.
 

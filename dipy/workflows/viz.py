@@ -7,7 +7,7 @@ from dipy.utils.tripwire import TripWire
 from dipy.workflows.workflow import Workflow
 
 fury_pckg_msg = (
-    "Skyline requires FURY version 2.1.0 or higher. "
+    "Skyline requires FURY version 2.2.0 or higher. "
     "Please install or upgrade FURY using pip install -U fury."
 )
 missing_viewer_packages = missing_viz_requirements()
@@ -18,7 +18,7 @@ if missing_viewer_packages:
     )
 else:
     fury, has_fury, _ = optional_package(
-        "fury", trip_msg=fury_pckg_msg, min_version="2.1.0"
+        "fury", trip_msg=fury_pckg_msg, min_version="2.2.0"
     )
     if has_fury:
         from dipy.viz import skyline_from_files

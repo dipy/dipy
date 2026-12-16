@@ -15,7 +15,7 @@ from dipy.tracking.streamline import (
 )
 from dipy.utils.logging import logger
 from dipy.utils.optpkg import optional_package
-from dipy.viz.colormap import create_colormap, scalars_to_lut_indices
+from dipy.viz import colormap
 from dipy.viz.skyline.UI.elements import (
     color_picker,
     colors_equal,
@@ -34,12 +34,12 @@ from dipy.viz.skyline.io import load_npy
 from dipy.viz.skyline.render.renderer import Visualization
 
 fury_trip_msg = (
-    "Skyline requires Fury version 2.1.0 or higher."
+    "Skyline requires Fury version 2.2.0 or higher."
     " Please upgrade Fury by `pip install -U fury` to use Skyline."
 )
 fury, has_fury_v2, _ = optional_package(
     "fury",
-    min_version="2.1.0",
+    min_version="2.2.0",
     trip_msg=fury_trip_msg,
 )
 if has_fury_v2:
@@ -98,11 +98,11 @@ def apply_buan_colors(
     if buan_color_idx is None:
         _, indx = assignment_map(streamlines, streamlines, n)
         buan_color_pvals = buan_pvals[indx].astype(np.float32)
-        buan_color_idx = scalars_to_lut_indices(
+        buan_color_idx = colormap.scalars_to_lut_indices(
             buan_color_pvals, (buan_pvals.min(), buan_pvals.max()), n
         )
 
-    lut = create_colormap(
+    lut = colormap.create_colormap(
         np.linspace(0, 1, n),
         auto=False,
         hsv_range=(hue, saturation, (value, value)),

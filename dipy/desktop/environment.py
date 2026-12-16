@@ -32,7 +32,7 @@ def missing_viz_requirements():
     Returns
     -------
     list of str
-        Requirement specifiers such as ``"fury>=2.1.0"``. Empty when the extra
+        Requirement specifiers such as ``"fury>=2.2.0"``. Empty when the extra
         is satisfied, or when DIPY has no installed metadata to read.
 
     Notes
