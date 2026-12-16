@@ -131,10 +131,27 @@ def test_brain_mask_qc():
         # 64 + 100 voxels of 15.625 mm3: far too small for a brain
         checked = qc.apply_rules(qc=result, rules=stage_rules(cli="dipy_brain_mask"))
         broken = {r["rule"]: r["value"] for r in checked["broken"]}
-        npt.assert_equal(set(broken), {"min_volume_ml", "min_largest_component"})
+        npt.assert_equal(
+            set(broken), {"min_volume_ml", "min_largest_component", "max_flat_face"}
+        )
         npt.assert_almost_equal(broken["min_volume_ml"], 164 * 15.625 / 1000)
         npt.assert_almost_equal(broken["min_largest_component"], 100 / 164)
         npt.assert_equal(checked["status"], "FAIL")
+
+
+def test_flat_face_fraction():
+    grid = np.indices((40, 40, 30)) - np.array([19.5, 19.5, 14.5])[:, None, None, None]
+    brain = ((grid / np.array([16, 16, 12])[:, None, None, None]) ** 2).sum(0) < 1
+    npt.assert_equal(qc.flat_face_fraction(mask=brain) < 0.3, True)
+
+    # a cut through the middle leaves a face as wide as the brain
+    cut = brain.copy()
+    cut[..., 15:] = False
+    npt.assert_almost_equal(qc.flat_face_fraction(mask=cut), 1.0)
+
+    # a mask ending at the field of view edge is cut as well
+    npt.assert_almost_equal(qc.flat_face_fraction(mask=brain[..., :15]), 1.0)
+    npt.assert_equal(qc.flat_face_fraction(mask=np.zeros((4, 4, 4), bool)), 0.0)
 
 
 def test_run_stage_qc_error():

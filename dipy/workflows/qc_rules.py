@@ -32,6 +32,7 @@ _MASK_RULES = {
     "max_volume_ml": 2200,
     "min_largest_component": 0.95,
     "max_fov_fraction": 0.60,
+    "max_flat_face": 0.30,
 }
 
 _BUNDLE_RULES = {

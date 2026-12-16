@@ -236,6 +236,40 @@ def foreground_mask(*, volume):
     return volume > otsu(volume)
 
 
+def flat_face_fraction(*, mask):
+    """Largest flat face of a mask, relative to its largest cross-section.
+
+    A brain narrows smoothly towards its edges, so the voxels leaving the
+    mask between two consecutive slices are few. A mask cut by a plane, or
+    ending at the field of view edge, leaves all its cross-section at once.
+
+    Parameters
+    ----------
+    mask : ndarray of bool
+        3D mask.
+
+    Returns
+    -------
+    float
+        Largest number of voxels leaving the mask between two consecutive
+        slices along an axis, the field of view edges included, over the
+        largest cross-section along that axis; 0 for an empty mask. About
+        0.05 to 0.15 for a brain, 1 for a mask cut through its widest part.
+    """
+    largest = 0.0
+    for axis in range(3):
+        slices = np.moveaxis(np.pad(mask, 1), axis, 0).reshape(mask.shape[axis] + 2, -1)
+        area = slices.sum(axis=1).max()
+        if not area:
+            continue
+        leaving = np.maximum(
+            (slices[:-1] & ~slices[1:]).sum(axis=1),
+            (slices[1:] & ~slices[:-1]).sum(axis=1),
+        )
+        largest = max(largest, float(leaving.max() / area))
+    return largest
+
+
 def snr(*, volume, mask):
     """Signal-to-noise ratio as mean foreground over background std.
 
@@ -1469,6 +1503,7 @@ def qc_brain_mask(*, outputs, inputs, io_config, cli="dipy_brain_mask"):
     fraction = float(mask.mean())
     voxel_volume = abs(np.linalg.det(affine[:3, :3]))
     volume_ml = float(mask.sum() * voxel_volume / 1000)
+    flat_face = flat_face_fraction(mask=mask)
     fov_max = QC_THRESHOLDS["mask_fov_fraction"]
     metrics = [
         _metric(
@@ -1502,6 +1537,16 @@ def qc_brain_mask(*, outputs, inputs, io_config, cli="dipy_brain_mask"):
             value=100 * largest,
             unit="%",
             measures={"largest_component": largest},
+        ),
+        _metric(
+            name="Largest flat face",
+            value=100 * flat_face,
+            unit="%",
+            help="Share of the widest brain section left at once by the mask "
+            "between two neighboring slices. A brain narrows smoothly, about "
+            "5 to 15 %; a mask truncated by a plane, or a brain cut by the "
+            "field of view, reaches 100 %.",
+            measures={"flat_face": flat_face},
         ),
         _metric(
             name="Fraction of field of view",
