@@ -4,6 +4,7 @@ import warnings
 from dipy import __version__ as dipy_version
 from dipy.utils.logging import configure_logger
 from dipy.workflows.base import IntrospectiveArgumentParser
+from dipy.workflows.references import pinned_arguments
 
 #  Disabling the FutureWarning from h5py below.
 #  This disables the FutureWarning warning for all the workflows.
@@ -39,7 +40,7 @@ def run_flow(flow, *, extra_args=None):
     the workflow's run method.
     """
     parser = IntrospectiveArgumentParser()
-    sub_flows_dicts = parser.add_workflow(flow)
+    sub_flows_dicts = parser.add_workflow(flow, pinned=pinned_arguments(extra_args))
 
     # Common workflow arguments
     parser.add_argument(

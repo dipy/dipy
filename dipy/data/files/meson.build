@@ -41,6 +41,7 @@ data_files = [
     'life_matlab_weights.npy',
     'minimal_bundles.zip',
     'record_horizon.log.gz',
+    'references.bib',
     'repulsion100.npz',
     'repulsion200.npz',
     'repulsion724.npz',

@@ -1,6 +1,5 @@
 cython_sources = [
   '_force_core',
-  '_multi_tensor_omp',
   ]
 
 foreach ext: cython_sources

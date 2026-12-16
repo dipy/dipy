@@ -96,7 +96,7 @@ suppress_warnings = ["ref.python"]
 
 # Sphinx extension for BibTeX style citations.
 # https://github.com/mcmtroffaes/sphinxcontrib-bibtex
-bibtex_bibfiles = ["references.bib"]
+bibtex_bibfiles = ["../dipy/data/files/references.bib"]
 # bibtex_default_style = 'plain'
 
 # ghissue config

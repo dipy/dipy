@@ -26,6 +26,7 @@ python_sources = [
   '__init__.py',
   'arrfuncs.py',
   'assets.py',
+  'bibliography.py',
   'compatibility.py',
   'convert.py',
   'deprecator.py',

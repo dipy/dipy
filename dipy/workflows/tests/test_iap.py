@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 
 import numpy.testing as npt
+import pytest
 
 from dipy.utils.deprecator import ExpiredDeprecationError, deprecated_params
 from dipy.utils.logging import logger
@@ -14,10 +15,15 @@ from dipy.workflows.base import (
     get_args_default,
     none_or_dtype,
 )
-from dipy.workflows.cli import cli_flows
+from dipy.workflows.cli import cli_extra_args, cli_flows
 from dipy.workflows.docstring_parser import NumpyDocString
 from dipy.workflows.flow_runner import run_flow
-from dipy.workflows.reconst import ReconstQBallBaseFlow, ReconstRUMBAFlow
+from dipy.workflows.reconst import (
+    ReconstDtiFlow,
+    ReconstQBallBaseFlow,
+    ReconstRUMBAFlow,
+)
+from dipy.workflows.references import pinned_arguments
 from dipy.workflows.tests.workflow_tests_utils import (
     DummyCombinedWorkflow,
     DummyFlow,
@@ -27,6 +33,26 @@ from dipy.workflows.tests.workflow_tests_utils import (
     DummyWorkflowOptionalStr,
 )
 from dipy.workflows.workflow import Workflow
+
+
+class MultiLineReferenceFlow(Workflow):
+    def run(self, in_file):
+        """Flow with hand-written references over several lines.
+
+        Parameters
+        ----------
+        in_file : string
+            fake input
+
+        References
+        ----------
+        First author, a title that
+        wraps onto a second line.
+
+        Second author, another title.
+
+        .. footbibliography::
+        """
 
 
 def test_none_or_dtype():
@@ -176,6 +202,35 @@ def test_iap_epilog_and_description():
     parser.add_workflow(dummy_flow)
     assert "dummy references" in parser.epilog
     assert "Workflow used to test combined" in parser.description
+
+
+def test_iap_epilog_keeps_hand_written_references_apart():
+    parser = IntrospectiveArgumentParser()
+    parser.add_workflow(MultiLineReferenceFlow())
+    assert (
+        "First author, a title that\nwraps onto a second line.\n\n"
+        "Second author, another title."
+    ) in parser.epilog
+    assert "footbibliography" not in parser.epilog
+
+
+def test_iap_epilog_lists_library_references():
+    parser = IntrospectiveArgumentParser()
+    parser.add_workflow(ReconstDtiFlow())
+    assert "Batchelor" in parser.epilog
+    assert "Arsigny" in parser.epilog
+    assert "footbibliography" not in parser.epilog
+
+
+@pytest.mark.parametrize(
+    "cli_name, listed", [("dipy_fit_csa", False), ("dipy_fit_opdt", True)]
+)
+def test_iap_epilog_follows_the_pinned_arguments(cli_name, listed):
+    parser = IntrospectiveArgumentParser()
+    parser.add_workflow(
+        ReconstQBallBaseFlow(), pinned=pinned_arguments(cli_extra_args[cli_name])
+    )
+    assert ("Tristan-Vega" in parser.epilog) is listed
 
 
 def test_flow_runner():

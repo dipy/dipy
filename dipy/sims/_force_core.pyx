@@ -11,6 +11,7 @@ Low-level signal generation for multi-compartment diffusion simulations.
 
 import numpy as np
 cimport numpy as cnp
+from libc.math cimport exp
 
 ctypedef cnp.float64_t DTYPE_t
 ctypedef cnp.uint8_t LABEL_t
@@ -49,6 +50,11 @@ def set_diffusivity_ranges(
         Gray matter isotropic diffusivity range in mm^2/s.
     csf_d : float
         CSF isotropic diffusivity in mm^2/s.
+
+    Returns
+    -------
+    ranges : dict
+        ``(min, max)`` per range argument, and ``csf_d`` as a float.
     """
     global WM_D_PAR_MIN, WM_D_PAR_MAX, WM_D_PERP_MIN, WM_D_PERP_MAX
     global GM_D_MIN, GM_D_MAX, CSF_D
@@ -72,6 +78,12 @@ def set_diffusivity_ranges(
     ) = _validate_val_or_pair("wm_d_perp_range", wm_d_perp_range)
     GM_D_MIN, GM_D_MAX = _validate_val_or_pair("gm_d_iso_range", gm_d_iso_range)
     CSF_D = float(csf_d)
+    return {
+        "wm_d_par_range": (WM_D_PAR_MIN, WM_D_PAR_MAX),
+        "wm_d_perp_range": (WM_D_PERP_MIN, WM_D_PERP_MAX),
+        "gm_d_iso_range": (GM_D_MIN, GM_D_MAX),
+        "csf_d": CSF_D,
+    }
 
 
 cdef inline double get_dperp_extra(double d_par, double f_intra) noexcept:
@@ -225,14 +237,106 @@ def is_angle_valid(angle, *, threshold=30):
     )
 
 
+cdef class FiberSignalTable:
+    """Evaluate dispersed stick and zeppelin signals from a Chebyshev table.
+
+    The zeppelin uses ``exp(-b |g|^2 d_perp)``, so non-unit gradient
+    directions give the exact quadratic form ``g^T D g``.
+
+    Parameters
+    ----------
+    coef : ndarray (n_dirs, n_odi, M, n_coef)
+        Output of :func:`dipy.sims.force.fiber_signal_table`.
+    odfs : ndarray (n_dirs, n_odi, n_dirs)
+        Normalized fiber ODFs the table was built from.
+    bvals : ndarray (M,)
+        B-values.
+    bvecs : ndarray (M, 3)
+        Gradient directions.
+    d_min : float
+        Lower end of the table's diffusivity interval.
+    d_max : float
+        Upper end of the table's diffusivity interval.
+    """
+    cdef const double[:, :, :, ::1] coef
+    cdef double[::1] b_iso
+    cdef readonly object odfs
+    cdef readonly double d_min, d_max
+    cdef double[::1] t_in
+    cdef double[::1] t_ex
+    cdef double[::1] iso_ex
+
+    def __init__(self, coef, odfs, bvals, bvecs, double d_min, double d_max):
+        if not d_max > d_min:
+            raise ValueError("d_max must be greater than d_min")
+        self.coef = coef
+        bvals = np.asarray(bvals, dtype=np.float64)
+        bvecs = np.asarray(bvecs, dtype=np.float64)
+        self.b_iso = np.ascontiguousarray(bvals * np.sum(bvecs**2, axis=1))
+        if self.coef.shape[2] != self.b_iso.shape[0]:
+            raise ValueError("coef and bvals disagree on the number of measurements")
+        if tuple(odfs.shape[:2]) != (self.coef.shape[0], self.coef.shape[1]):
+            raise ValueError("coef and odfs disagree on the direction/ODI grid")
+        self.odfs = odfs
+        self.d_min = d_min
+        self.d_max = d_max
+        self.t_in = np.empty(self.coef.shape[3], dtype=np.float64)
+        self.t_ex = np.empty(self.coef.shape[3], dtype=np.float64)
+        self.iso_ex = np.empty(self.b_iso.shape[0], dtype=np.float64)
+
+    @property
+    def n_measurements(self):
+        return self.b_iso.shape[0]
+
+    cdef void _basis(self, double d, double[::1] out) noexcept:
+        """Chebyshev polynomials T_0..T_n at ``d`` mapped onto [-1, 1]."""
+        cdef Py_ssize_t j
+        cdef double span = self.d_max - self.d_min
+        cdef double x = (2.0 * d - (self.d_max + self.d_min)) / span
+        if x > 1.0:
+            x = 1.0
+        elif x < -1.0:
+            x = -1.0
+        out[0] = 1.0
+        if out.shape[0] > 1:
+            out[1] = x
+        for j in range(2, out.shape[0]):
+            out[j] = 2.0 * x * out[j - 1] - out[j - 2]
+
+    cdef void set_diffusivities(self, double d_par, double d_perp) noexcept:
+        """Prepare the series for the voxel's shared WM diffusivities."""
+        cdef Py_ssize_t m
+        self._basis(d_par, self.t_in)
+        self._basis(d_par - d_perp, self.t_ex)
+        for m in range(self.b_iso.shape[0]):
+            self.iso_ex[m] = exp(-self.b_iso[m] * d_perp)
+
+    cdef void add_fiber(
+        self,
+        Py_ssize_t idx,
+        Py_ssize_t odi_idx,
+        double f_in,
+        double weight,
+        double[::1] S
+    ) noexcept:
+        """Add ``weight * (f_in * stick + (1 - f_in) * zeppelin)`` to ``S``."""
+        cdef Py_ssize_t m, j
+        cdef Py_ssize_t n_coef = self.coef.shape[3]
+        cdef double acc_in, acc_ex, c
+        for m in range(self.coef.shape[2]):
+            acc_in = 0.0
+            acc_ex = 0.0
+            for j in range(n_coef):
+                c = self.coef[idx, odi_idx, m, j]
+                acc_in += self.t_in[j] * c
+                acc_ex += self.t_ex[j] * c
+            S[m] += weight * (f_in * acc_in + (1.0 - f_in) * self.iso_ex[m] * acc_ex)
+
+
 cpdef tuple generate_single_fiber(
     cnp.ndarray[DTYPE_t, ndim=2] target_sphere,
-    cnp.ndarray[DTYPE_t, ndim=3] evecs,
-    object bingham_sf,
+    FiberSignalTable fiber_table,
     cnp.ndarray[DTYPE_t, ndim=1] odi_list,
-    cnp.ndarray[DTYPE_t, ndim=1] bvals,
-    cnp.ndarray[DTYPE_t, ndim=2] bvecs,
-    object multi_tensor_func,
     bint tortuosity
 ):
     """
@@ -242,18 +346,10 @@ cpdef tuple generate_single_fiber(
     ----------
     target_sphere : ndarray (N, 3)
         Unit sphere vertices.
-    evecs : ndarray (N, 3, 3)
-        Eigenvector matrices for each sphere direction.
-    bingham_sf : dict
-        Pre-computed Bingham spherical functions.
+    fiber_table : FiberSignalTable
+        Tabulated dispersed-fiber signals for the acquisition.
     odi_list : ndarray
         List of orientation dispersion index values.
-    bvals : ndarray
-        B-values.
-    bvecs : ndarray (M, 3)
-        Gradient directions.
-    multi_tensor_func : callable
-        Function to compute multi-tensor signal.
     tortuosity : bool
         Whether to use tortuosity constraint.
 
@@ -270,7 +366,7 @@ cpdef tuple generate_single_fiber(
         double d_par = sample_wm_d_par()
         double d_perp_extra
         double S0 = 100.0
-        int idx
+        int idx, odi_idx
 
     if tortuosity:
         d_perp_extra = get_dperp_extra(d_par, f_intra)
@@ -279,29 +375,18 @@ cpdef tuple generate_single_fiber(
 
     labels = np.zeros(n_dirs, dtype=np.uint8)
 
-    mevals_ex = np.zeros_like(target_sphere, dtype=np.float64)
-    mevals_ex[:, 0] = d_par
-    mevals_ex[:, 1] = d_perp_extra
-    mevals_ex[:, 2] = d_perp_extra
-
-    mevals_in = np.zeros_like(target_sphere, dtype=np.float64)
-    mevals_in[:, 0] = d_par
-    mevals_in[:, 1] = 0.0
-    mevals_in[:, 2] = 0.0
-
     idx = int(np.random.randint(0, n_dirs))
     true_stick = target_sphere[idx]
 
-    factor = float(np.random.choice(odi_list))
+    # Same RNG draw as np.random.choice(odi_list), but yields the grid index.
+    odi_idx = int(np.random.choice(odi_list.shape[0]))
+    factor = float(odi_list[odi_idx])
 
-    fodf_gt = bingham_sf[idx][factor]
-    fodf_gt = np.ascontiguousarray(fodf_gt, dtype=np.float64)
-    fodf_gt = fodf_gt / np.sum(fodf_gt)
+    fodf_gt = fiber_table.odfs[idx, odi_idx]
 
-    S_in = multi_tensor_func(mevals_in, evecs, fodf_gt * 100.0, bvals, bvecs)
-    S_ex = multi_tensor_func(mevals_ex, evecs, fodf_gt * 100.0, bvals, bvecs)
-
-    S = f_intra * S_in + f_extra * S_ex
+    S = np.zeros(fiber_table.n_measurements, dtype=np.float64)
+    fiber_table.set_diffusivities(d_par, d_perp_extra)
+    fiber_table.add_fiber(idx, odi_idx, f_intra, 1.0, S)
 
     nearest = _closest_direction(target_sphere, true_stick)
     labels[nearest] = 1
@@ -323,12 +408,8 @@ cpdef tuple generate_single_fiber(
 
 cpdef tuple generate_two_fibers(
     cnp.ndarray[DTYPE_t, ndim=2] target_sphere,
-    cnp.ndarray[DTYPE_t, ndim=3] evecs,
-    object bingham_sf,
+    FiberSignalTable fiber_table,
     cnp.ndarray[DTYPE_t, ndim=1] odi_list,
-    cnp.ndarray[DTYPE_t, ndim=1] bvals,
-    cnp.ndarray[DTYPE_t, ndim=2] bvecs,
-    object multi_tensor_func,
     bint tortuosity,
     double min_crossing_angle=DEFAULT_TWO_FIBER_MIN_ANGLE
 ):
@@ -339,18 +420,10 @@ cpdef tuple generate_two_fibers(
     ----------
     target_sphere : ndarray (N, 3)
         Unit sphere vertices.
-    evecs : ndarray (N, 3, 3)
-        Eigenvector matrices for each sphere direction.
-    bingham_sf : dict
-        Pre-computed Bingham spherical functions.
+    fiber_table : FiberSignalTable
+        Tabulated dispersed-fiber signals for the acquisition.
     odi_list : ndarray
         List of orientation dispersion index values.
-    bvals : ndarray
-        B-values.
-    bvecs : ndarray (M, 3)
-        Gradient directions.
-    multi_tensor_func : callable
-        Function to compute multi-tensor signal.
     tortuosity : bool
         Whether to use tortuosity constraint.
     min_crossing_angle : float, optional
@@ -368,7 +441,7 @@ cpdef tuple generate_two_fibers(
         double fiber_frac1
         double wm_nd, wm_d_perp
         int i
-        int idx0, idx1
+        int idx0, idx1, odi_idx
 
     f_in = np.random.uniform(0.6, 0.9, 2).astype(np.float64)
     fiber_frac1 = float(np.random.uniform(0.2, 0.8))
@@ -381,16 +454,6 @@ cpdef tuple generate_two_fibers(
         d_perp_extra = sample_wm_d_perp()
 
     labels = np.zeros(n_dirs, dtype=np.uint8)
-
-    mevals_ex = np.zeros_like(target_sphere, dtype=np.float64)
-    mevals_ex[:, 0] = d_par
-    mevals_ex[:, 1] = d_perp_extra
-    mevals_ex[:, 2] = d_perp_extra
-
-    mevals_in = np.zeros_like(target_sphere, dtype=np.float64)
-    mevals_in[:, 0] = d_par
-    mevals_in[:, 1] = 0.0
-    mevals_in[:, 2] = 0.0
 
     _MAX_ANGLE_TRIES = 10000
     index = np.random.randint(0, n_dirs, 2)
@@ -414,25 +477,19 @@ cpdef tuple generate_two_fibers(
     true_stick1 = target_sphere[idx0]
     true_stick2 = target_sphere[idx1]
 
-    factor = float(np.random.choice(odi_list))
+    # Same RNG draw as np.random.choice(odi_list), but yields the grid index.
+    odi_idx = int(np.random.choice(odi_list.shape[0]))
+    factor = float(odi_list[odi_idx])
 
-    S = np.zeros(bvals.shape[0], dtype=np.float64)
+    S = np.zeros(fiber_table.n_measurements, dtype=np.float64)
     fodf = np.zeros(n_dirs, dtype=np.float64)
+    fiber_table.set_diffusivities(d_par, d_perp_extra)
 
     for i in range(2):
-        fodf_gt = bingham_sf[int(index[i])][factor]
-        fodf_gt = np.ascontiguousarray(fodf_gt, dtype=np.float64)
-        fodf_gt = fodf_gt / np.sum(fodf_gt)
-
-        fodf += fiber_fractions[i] * fodf_gt
-
-        S_in = multi_tensor_func(mevals_in, evecs, fodf_gt * 100.0, bvals, bvecs)
-        S_ex = multi_tensor_func(mevals_ex, evecs, fodf_gt * 100.0, bvals, bvecs)
-
-        f_intra = float(f_in[i])
-        f_extra = 1.0 - f_intra
-
-        S += fiber_fractions[i] * (f_intra * S_in + f_extra * S_ex)
+        fodf += fiber_fractions[i] * fiber_table.odfs[int(index[i]), odi_idx]
+        fiber_table.add_fiber(
+            int(index[i]), odi_idx, float(f_in[i]), fiber_fractions[i], S
+        )
 
     labels[_closest_direction(target_sphere, true_stick1)] = 1
     labels[_closest_direction(target_sphere, true_stick2)] = 1
@@ -460,12 +517,8 @@ cpdef tuple generate_two_fibers(
 
 cpdef tuple generate_three_fibers(
     cnp.ndarray[DTYPE_t, ndim=2] target_sphere,
-    cnp.ndarray[DTYPE_t, ndim=3] evecs,
-    object bingham_sf,
+    FiberSignalTable fiber_table,
     cnp.ndarray[DTYPE_t, ndim=1] odi_list,
-    cnp.ndarray[DTYPE_t, ndim=1] bvals,
-    cnp.ndarray[DTYPE_t, ndim=2] bvecs,
-    object multi_tensor_func,
     bint tortuosity,
     double min_crossing_angle=DEFAULT_THREE_FIBER_MIN_ANGLE
 ):
@@ -476,18 +529,10 @@ cpdef tuple generate_three_fibers(
     ----------
     target_sphere : ndarray (N, 3)
         Unit sphere vertices.
-    evecs : ndarray (N, 3, 3)
-        Eigenvector matrices for each sphere direction.
-    bingham_sf : dict
-        Pre-computed Bingham spherical functions.
+    fiber_table : FiberSignalTable
+        Tabulated dispersed-fiber signals for the acquisition.
     odi_list : ndarray
         List of orientation dispersion index values.
-    bvals : ndarray
-        B-values.
-    bvecs : ndarray (M, 3)
-        Gradient directions.
-    multi_tensor_func : callable
-        Function to compute multi-tensor signal.
     tortuosity : bool
         Whether to use tortuosity constraint.
     min_crossing_angle : float, optional
@@ -505,7 +550,7 @@ cpdef tuple generate_three_fibers(
         double wm_nd = 0.0
         double wm_d_perp = 0.0
         int k
-        int idx0, idx1, idx2
+        int idx0, idx1, idx2, odi_idx
 
     f_in = np.random.uniform(0.6, 0.9, 3).astype(np.float64)
     fiber_fracs = np.random.dirichlet([1.0, 1.0, 1.0]).astype(np.float64)
@@ -519,16 +564,6 @@ cpdef tuple generate_three_fibers(
         d_perp_extra = sample_wm_d_perp()
 
     labels = np.zeros(n_dirs, dtype=np.uint8)
-
-    mevals_ex = np.zeros_like(target_sphere, dtype=np.float64)
-    mevals_ex[:, 0] = d_par
-    mevals_ex[:, 1] = d_perp_extra
-    mevals_ex[:, 2] = d_perp_extra
-
-    mevals_in = np.zeros_like(target_sphere, dtype=np.float64)
-    mevals_in[:, 0] = d_par
-    mevals_in[:, 1] = 0.0
-    mevals_in[:, 2] = 0.0
 
     _MAX_ANGLE_TRIES = 10000
     index = np.random.randint(0, n_dirs, 3)
@@ -565,22 +600,19 @@ cpdef tuple generate_three_fibers(
     true_stick2 = target_sphere[idx1]
     true_stick3 = target_sphere[idx2]
 
-    factor = float(np.random.choice(odi_list))
+    # Same RNG draw as np.random.choice(odi_list), but yields the grid index.
+    odi_idx = int(np.random.choice(odi_list.shape[0]))
+    factor = float(odi_list[odi_idx])
 
     fodf = np.zeros(n_dirs, dtype=np.float64)
-    S = np.zeros(bvals.shape[0], dtype=np.float64)
+    S = np.zeros(fiber_table.n_measurements, dtype=np.float64)
+    fiber_table.set_diffusivities(d_par, d_perp_extra)
 
     for k in range(3):
-        fodf_gt = bingham_sf[int(index[k])][factor]
-        fodf_gt = np.ascontiguousarray(fodf_gt, dtype=np.float64)
-        fodf_gt = fodf_gt / np.sum(fodf_gt)
-
-        fodf += fiber_fracs[k] * fodf_gt
-
-        S_in = multi_tensor_func(mevals_in, evecs, fodf_gt * 100.0, bvals, bvecs)
-        S_ex = multi_tensor_func(mevals_ex, evecs, fodf_gt * 100.0, bvals, bvecs)
-
-        S += fiber_fracs[k] * (float(f_in[k]) * S_in + (1.0 - float(f_in[k])) * S_ex)
+        fodf += fiber_fracs[k] * fiber_table.odfs[int(index[k]), odi_idx]
+        fiber_table.add_fiber(
+            int(index[k]), odi_idx, float(f_in[k]), float(fiber_fracs[k]), S
+        )
 
     labels[_closest_direction(target_sphere, true_stick1)] = 1
     labels[_closest_direction(target_sphere, true_stick2)] = 1
@@ -608,12 +640,8 @@ cpdef tuple generate_three_fibers(
 cpdef tuple create_wm_signal(
     int num_fib,
     cnp.ndarray[DTYPE_t, ndim=2] target_sphere,
-    cnp.ndarray[DTYPE_t, ndim=3] evecs,
-    object bingham_sf,
+    FiberSignalTable fiber_table,
     cnp.ndarray[DTYPE_t, ndim=1] odi_list,
-    cnp.ndarray[DTYPE_t, ndim=1] bvals,
-    cnp.ndarray[DTYPE_t, ndim=2] bvecs,
-    object multi_tensor_func,
     bint tortuosity,
     double two_fiber_min_angle=DEFAULT_TWO_FIBER_MIN_ANGLE,
     double three_fiber_min_angle=DEFAULT_THREE_FIBER_MIN_ANGLE
@@ -627,18 +655,10 @@ cpdef tuple create_wm_signal(
         Number of fiber populations (1, 2, or 3).
     target_sphere : ndarray (N, 3)
         Unit sphere vertices.
-    evecs : ndarray (N, 3, 3)
-        Eigenvector matrices for each sphere direction.
-    bingham_sf : dict
-        Pre-computed Bingham spherical functions.
+    fiber_table : FiberSignalTable
+        Tabulated dispersed-fiber signals for the acquisition.
     odi_list : ndarray
         List of orientation dispersion index values.
-    bvals : ndarray
-        B-values.
-    bvecs : ndarray (M, 3)
-        Gradient directions.
-    multi_tensor_func : callable
-        Function to compute multi-tensor signal.
     tortuosity : bool
         Whether to use tortuosity constraint.
     two_fiber_min_angle : float, optional
@@ -653,20 +673,15 @@ cpdef tuple create_wm_signal(
     """
     if num_fib == 1:
         return generate_single_fiber(
-            target_sphere, evecs, bingham_sf, odi_list,
-            bvals, bvecs, multi_tensor_func, tortuosity
+            target_sphere, fiber_table, odi_list, tortuosity
         )
     elif num_fib == 2:
         return generate_two_fibers(
-            target_sphere, evecs, bingham_sf, odi_list,
-            bvals, bvecs, multi_tensor_func, tortuosity,
-            two_fiber_min_angle
+            target_sphere, fiber_table, odi_list, tortuosity, two_fiber_min_angle
         )
     elif num_fib == 3:
         return generate_three_fibers(
-            target_sphere, evecs, bingham_sf, odi_list,
-            bvals, bvecs, multi_tensor_func, tortuosity,
-            three_fiber_min_angle
+            target_sphere, fiber_table, odi_list, tortuosity, three_fiber_min_angle
         )
     else:
         raise ValueError("num_fib must be 1, 2 or 3")
@@ -756,12 +771,9 @@ cpdef tuple create_csf_signal(
 
 cpdef tuple create_mixed_signal(
     cnp.ndarray[DTYPE_t, ndim=2] target_sphere,
-    cnp.ndarray[DTYPE_t, ndim=3] evecs,
-    object bingham_sf,
+    FiberSignalTable fiber_table,
     cnp.ndarray[DTYPE_t, ndim=1] odi_list,
     cnp.ndarray[DTYPE_t, ndim=1] bvals,
-    cnp.ndarray[DTYPE_t, ndim=2] bvecs,
-    object multi_tensor_func,
     double wm_threshold,
     bint tortuosity,
     double two_fiber_min_angle=DEFAULT_TWO_FIBER_MIN_ANGLE,
@@ -777,18 +789,12 @@ cpdef tuple create_mixed_signal(
     ----------
     target_sphere : ndarray (N, 3)
         Unit sphere vertices.
-    evecs : ndarray (N, 3, 3)
-        Eigenvector matrices for each sphere direction.
-    bingham_sf : dict
-        Pre-computed Bingham spherical functions.
+    fiber_table : FiberSignalTable
+        Tabulated dispersed-fiber signals for the acquisition.
     odi_list : ndarray
         List of orientation dispersion index values.
     bvals : ndarray
         B-values.
-    bvecs : ndarray (M, 3)
-        Gradient directions.
-    multi_tensor_func : callable
-        Function to compute multi-tensor signal.
     wm_threshold : float
         Minimum WM fraction to include fiber labels.
     tortuosity : bool
@@ -828,12 +834,8 @@ cpdef tuple create_mixed_signal(
     wm_result = create_wm_signal(
         num_fiber,
         target_sphere,
-        evecs,
-        bingham_sf,
+        fiber_table,
         odi_list,
-        bvals,
-        bvecs,
-        multi_tensor_func,
         tortuosity,
         two_fiber_min_angle,
         three_fiber_min_angle,
