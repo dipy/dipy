@@ -4,6 +4,7 @@ import functools
 import json
 import multiprocessing
 import shutil
+import sys
 import tempfile
 import threading
 
@@ -55,15 +56,41 @@ def threadpool_controller():
 
 
 def _clear_openblas_controlling_thread():
-    """Release OpenBLAS controlling-thread ownership in threadpoolctl >= 3.6.
+    """Release OpenBLAS controlling-thread ownership in threadpoolctl >= 3.8.
 
-    On non-OpenMP OpenBLAS builds, threadpoolctl ignores ``set_num_threads``
-    calls from any thread other than the thread that last changed the limit
-    until ownership is cleared. Called only while holding ``_BLAS_LOCK``.
+    On non-OpenMP OpenBLAS builds, threadpoolctl >= 3.8 ignores
+    ``set_num_threads`` calls from any thread other than the thread that last
+    changed the limit until ownership is cleared. Called only while holding
+    ``_BLAS_LOCK``.
     """
     clear = getattr(OpenBLASController, "clear_controlling_thread", None)
     if clear is not None:
         clear(force=True)
+
+
+def _is_per_thread_blas(lib):
+    """Return True when ``lib.set_num_threads`` is scoped to the calling thread.
+
+    In ``threadpoolctl < 3.8``, ``OpenBLASController`` always calls the
+    process-wide ``openblas_set_num_threads`` even for OpenMP builds. Starting
+    in 3.8 (which introduced ``OpenBLASController.clear_controlling_thread``),
+    OpenMP OpenBLAS calls ``omp_set_num_threads``, which is per-thread on
+    POSIX (``libgomp``/``libomp``/``libiomp``) though still process-wide on
+    Windows (MSVC OpenMP). MKL always uses ``MKL_Set_Num_Threads_Local``.
+    Other BLAS controllers (pthreads OpenBLAS, BLIS, FlexiBLAS) are
+    process-wide and must be coordinated under ``_BLAS_LOCK``.
+    """
+    internal_api = getattr(lib, "internal_api", None)
+    if internal_api == "mkl":
+        return True
+    if (
+        internal_api == "openblas"
+        and getattr(lib, "threading_layer", None) == "openmp"
+        and sys.platform != "win32"
+        and hasattr(OpenBLASController, "clear_controlling_thread")
+    ):
+        return True
+    return False
 
 
 @contextlib.contextmanager
@@ -72,10 +99,11 @@ def blas_single_thread():
 
     Useful around threaded or OpenMP loops that make many small BLAS calls,
     which would otherwise wake multithreaded BLAS worker pools and
-    oversubscribe CPU cores. Handles both per-thread OpenMP BLAS libraries
-    (such as conda-forge OpenBLAS, where each thread saves and restores its
-    own limit) and process-wide BLAS libraries (pthreads/Windows OpenBLAS
-    and Accelerate, coordinated via a lock and reference count).
+    oversubscribe CPU cores. Handles both per-thread BLAS libraries (MKL, and
+    POSIX OpenMP OpenBLAS under ``threadpoolctl >= 3.8``, where each thread
+    saves and restores its own limit) and process-wide BLAS libraries
+    (pthreads/Windows OpenBLAS, OpenMP OpenBLAS under ``threadpoolctl < 3.8``,
+    BLIS, and FlexiBLAS, coordinated via a lock and reference count).
 
     Yields
     ------
@@ -94,39 +122,40 @@ def blas_single_thread():
     """
     global _BLAS_DEPTH, _BLAS_SHARED_ORIG
     blas_libs = threadpool_controller().select(user_api="blas").lib_controllers
-    per_thread = [
-        lib for lib in blas_libs if getattr(lib, "threading_layer", None) == "openmp"
-    ]
-    shared = [
-        lib for lib in blas_libs if getattr(lib, "threading_layer", None) != "openmp"
-    ]
+    per_thread = [lib for lib in blas_libs if _is_per_thread_blas(lib)]
+    shared = [lib for lib in blas_libs if not _is_per_thread_blas(lib)]
 
     saved_local = [(lib, lib.num_threads) for lib in per_thread]
-    for lib, _ in saved_local:
-        lib.set_num_threads(1)
-
-    if shared:
-        with _BLAS_LOCK:
-            if _BLAS_DEPTH == 0:
-                _clear_openblas_controlling_thread()
-                _BLAS_SHARED_ORIG = [(lib, lib.num_threads) for lib in shared]
-                for lib, _ in _BLAS_SHARED_ORIG:
-                    lib.set_num_threads(1)
-            _BLAS_DEPTH += 1
+    entered_shared = False
     try:
+        for lib, _ in saved_local:
+            lib.set_num_threads(1)
+
+        if shared:
+            with _BLAS_LOCK:
+                if _BLAS_DEPTH == 0:
+                    _clear_openblas_controlling_thread()
+                    _BLAS_SHARED_ORIG = [(lib, lib.num_threads) for lib in shared]
+                    for lib, _ in _BLAS_SHARED_ORIG:
+                        lib.set_num_threads(1)
+                _BLAS_DEPTH += 1
+                entered_shared = True
+
         yield
     finally:
-        if shared:
+        if entered_shared:
             with _BLAS_LOCK:
                 _BLAS_DEPTH -= 1
                 if _BLAS_DEPTH == 0 and _BLAS_SHARED_ORIG is not None:
                     _clear_openblas_controlling_thread()
                     for lib, orig in _BLAS_SHARED_ORIG:
-                        lib.set_num_threads(orig)
+                        if orig is not None:
+                            lib.set_num_threads(orig)
                     _clear_openblas_controlling_thread()
                     _BLAS_SHARED_ORIG = None
         for lib, orig in saved_local:
-            lib.set_num_threads(orig)
+            if orig is not None:
+                lib.set_num_threads(orig)
 
 
 def available_ram():

@@ -57,6 +57,62 @@ def cdf_lines(const real[:, ::1] img, real[:, ::1] cdf):
                 cdf[i, k + 1] = <real> acc
 
 
+cdef inline real _edge_displacement(const real* u, Py_ssize_t e,
+                                    Py_ssize_t n) noexcept nogil:
+    """Displacement at voxel edge ``e`` (``0 <= e <= n``) from voxel centers.
+
+    Interior edges average the two voxels they separate. The two field-of-view
+    end edges copy the adjacent interior edge when ``n > 2`` (canceling the
+    alternating checkerboard component along a line); for ``n <= 2`` they take
+    the end voxel's displacement.
+    """
+    if e == 0:
+        return (u[0] + u[1]) * <real> 0.5 if n > 2 else u[0]
+    if e == n:
+        return (u[n - 2] + u[n - 1]) * <real> 0.5 if n > 2 else u[n - 1]
+    return (u[e - 1] + u[e]) * <real> 0.5
+
+
+cdef inline real _sample_cdf_edge(const real* cdf, Py_ssize_t e, real disp,
+                                  Py_ssize_t n, real* slope_out, real* w_out,
+                                  Py_ssize_t* il_out) noexcept nogil:
+    """Linearly sample ``cdf`` at the mapped voxel edge ``e - 0.5 + disp``.
+
+    The voxel edge left of the mapped edge ``me`` is ``floor(me)`` or one
+    more, decided by comparing ``me`` with ``floor(me) + 0.5``, which is
+    exact. (``floor(me + 0.5)`` is not: in float32 it lands on the wrong side
+    for edges on the grid, which is everywhere the displacement is zero.)
+    Optionally writes the local CDF slope (0 where the mapped edge left the
+    field of view), interpolation weight, and left voxel-edge index.
+    """
+    cdef real raw = (e - <real> 0.5) + disp
+    cdef real lo = -0.5, hi = n - 0.5, top = <real> (n - 1)
+    cdef real me = raw
+    cdef real f, w, cl, slope
+    cdef Py_ssize_t il
+    if me < lo:
+        me = lo
+    if me > hi:
+        me = hi
+    f = <real> floor(me)
+    if me > f + <real> 0.5:
+        f = f + 1
+    if f < 0:
+        f = 0
+    if f > top:
+        f = top
+    il = <Py_ssize_t> f
+    w = me - (f - <real> 0.5)
+    cl = cdf[il]
+    slope = cdf[il + 1] - cl
+    if slope_out != NULL:
+        slope_out[0] = slope if raw == me else 0
+    if w_out != NULL:
+        w_out[0] = w
+        il_out[0] = il
+    return w * slope + cl
+
+
 cdef inline void _arm(const real* cdf, const real* ue, real sign, Py_ssize_t n,
                       real* cm, real* sm, real* w_out,
                       Py_ssize_t* il_out) noexcept nogil:
@@ -64,38 +120,18 @@ cdef inline void _arm(const real* cdf, const real* ue, real sign, Py_ssize_t n,
     ``e - 0.5 + sign * ue[e]``, linear between voxel edges. ``sm[e]``: the
     CDF's slope there, 0 where the mapped edge left the field of view.
     ``w_out``, ``il_out`` (or NULL): the interpolation weight and the index of
-    the voxel edge on the left.
-
-    The voxel edge left of the mapped edge ``me`` is ``floor(me)`` or one
-    more, decided by comparing ``me`` with ``floor(me) + 0.5``, which is
-    exact. (``floor(me + 0.5)`` is not: in float32 it lands on the wrong side
-    for edges on the grid, which is everywhere the displacement is zero.)"""
-    cdef Py_ssize_t e, il
-    cdef real raw, me, f, w, cl, slope
-    cdef real lo = -0.5, hi = n - 0.5, top = <real> (n - 1)
-    for e in range(n + 1):
-        raw = (e - <real> 0.5) + sign * ue[e]
-        me = raw
-        if me < lo:
-            me = lo
-        if me > hi:
-            me = hi
-        f = <real> floor(me)
-        if me > f + <real> 0.5:
-            f = f + 1
-        if f < 0:
-            f = 0
-        if f > top:
-            f = top
-        il = <Py_ssize_t> f
-        w = me - (f - <real> 0.5)
-        cl = cdf[il]
-        slope = cdf[il + 1] - cl
-        cm[e] = w * slope + cl
-        sm[e] = slope if raw == me else 0
-        if w_out != NULL:
-            w_out[e] = w
-            il_out[e] = il
+    the voxel edge on the left."""
+    cdef Py_ssize_t e
+    if w_out != NULL:
+        for e in range(n + 1):
+            cm[e] = _sample_cdf_edge(
+                cdf, e, sign * ue[e], n, &sm[e], &w_out[e], &il_out[e]
+            )
+    else:
+        for e in range(n + 1):
+            cm[e] = _sample_cdf_edge(
+                cdf, e, sign * ue[e], n, &sm[e], <real*> NULL, NULL
+            )
 
 
 cdef inline double _line(const real* cdf_a, const real* cdf_b, const real* u,
@@ -113,20 +149,8 @@ cdef inline double _line(const real* cdf_a, const real* cdf_b, const real* u,
     cdef real da, db, res, per, ga, gb, prev_a = 0, prev_b = 0, gcb, v
     cdef double ssd = 0
 
-    # Displacement of the voxel edges. The two field-of-view end edges take
-    # the displacement of the interior edge next to them, not of the end
-    # voxel: the interior edge averages cancel the alternating component
-    # (+a, -a, ...) of a line, and end edges that followed the end voxel
-    # would let the data at the ends drive that component along the whole
-    # line. Lines of 2 voxels have no interior edge to copy.
-    for e in range(1, n):
-        ue[e] = (u[e - 1] + u[e]) * <real> 0.5
-    if n > 2:
-        ue[0] = ue[1]
-        ue[n] = ue[n - 1]
-    else:
-        ue[0] = u[0]
-        ue[n] = u[n - 1]
+    for e in range(n + 1):
+        ue[e] = _edge_displacement(u, e, n)
 
     _arm(cdf_a, ue, 1, n, cma, sa, NULL, NULL)
     _arm(cdf_b, ue, -1, n, cmb, sb, w_b, il_b)
@@ -632,10 +656,9 @@ def pullback_field(const double[:, ::1] cdf, const double[:, ::1] u,
         Output.
     """
     cdef Py_ssize_t n = u.shape[1], R = out.shape[0]
-    cdef Py_ssize_t r, i, e, k
+    cdef Py_ssize_t r, i, e
     cdef bint subset = rows is not None
-    cdef bint interior = n > 2
-    cdef double ue, me, kf, c, prev
+    cdef double ue, c, prev
     _require(n >= 1 and cdf.shape[0] == u.shape[0] and cdf.shape[1] == n + 1,
              "cdf must have shape (N, n + 1) for u of shape (N, n)")
     _require(out.shape[1] == n, "out must have n columns")
@@ -650,22 +673,10 @@ def pullback_field(const double[:, ::1] cdf, const double[:, ::1] u,
             i = rows[r] if subset else r
             prev = 0
             for e in range(n + 1):
-                if e == 0:
-                    ue = 0.5 * (u[i, 0] + u[i, 1]) if interior else u[i, 0]
-                elif e == n:
-                    ue = (0.5 * (u[i, n - 2] + u[i, n - 1]) if interior
-                          else u[i, n - 1])
-                else:
-                    ue = 0.5 * (u[i, e - 1] + u[i, e])
-                me = (e - 0.5) + ue
-                me = -0.5 if me < -0.5 else (n - 0.5 if me > n - 0.5 else me)
-                kf = floor(me + 0.5)
-                if kf - 0.5 > me:
-                    kf -= 1
-                if kf > n - 1:
-                    kf = <double> (n - 1)
-                k = <Py_ssize_t> kf
-                c = (cdf[i, k + 1] - cdf[i, k]) * (me - (kf - 0.5)) + cdf[i, k]
+                ue = _edge_displacement(&u[i, 0], e, n)
+                c = _sample_cdf_edge(
+                    &cdf[i, 0], e, ue, n, <double*> NULL, <double*> NULL, NULL
+                )
                 if e > 0:
                     out[r, e - 1] = fabs(c - prev)
                 prev = c

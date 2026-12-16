@@ -26,7 +26,7 @@ from dipy.core.gradients import (
     mask_non_weighted_bvals,
     reorient_bvecs,
 )
-from dipy.io.bids import phase_encoding_axis, read_sidecar
+from dipy.io.bids import phase_encoding_axis
 from dipy.io.gradients import read_bvals_bvecs
 from dipy.io.image import load_nifti, save_nifti, save_qa_metric
 from dipy.io.stateful_tractogram import StatefulTractogram
@@ -35,7 +35,13 @@ from dipy.tracking.streamline import set_number_of_points, transform_streamlines
 from dipy.utils.deprecator import deprecated_params, warning_for_keywords
 from dipy.utils.logging import logger
 from dipy.utils.optpkg import optional_package
-from dipy.workflows.utils import handle_b0_idx, handle_vol_idx
+from dipy.workflows.utils import (
+    handle_b0_idx,
+    handle_vol_idx,
+    resolve_phase_encoding_axis,
+    sidecar_metadata,
+    sidecar_pe_axis,
+)
 from dipy.workflows.workflow import Workflow
 
 pd, have_pd, _ = optional_package("pandas")
@@ -1240,27 +1246,6 @@ class BundleWarpFlow(Workflow):
         np.save(Path(out_dir) / out_matched_pairs, mp)
 
 
-def _sidecar_metadata(*, nifti_path):
-    """Read JSON sidecar metadata for a NIfTI image in its parent folder.
-
-    Uses ``Path.absolute()`` rather than ``Path.resolve()`` so symlinked
-    (DataLad/git-annex) images still locate sidecars next to the link.
-
-    Parameters
-    ----------
-    nifti_path : str or Path
-        Path to the NIfTI image.
-
-    Returns
-    -------
-    dict
-        Merged JSON sidecar metadata, empty if no applicable sidecar exists.
-    """
-    # absolute, not resolve: annexed images are symlinks away from their JSON
-    path = Path(nifti_path).absolute()
-    return read_sidecar(root=path.parent, path=path)[1]
-
-
 def _readout_time(*, nifti_path):
     """Read TotalReadoutTime (s) from the BIDS JSON sidecar of a NIfTI file.
 
@@ -1275,114 +1260,11 @@ def _readout_time(*, nifti_path):
         Total readout time in seconds, or None if no sidecar or numeric value
         is present.
     """
-    metadata = _sidecar_metadata(nifti_path=nifti_path)
+    metadata = sidecar_metadata(nifti_path=nifti_path)
     try:
         return float(metadata["TotalReadoutTime"])
     except (KeyError, TypeError, ValueError):
         return None
-
-
-def _sidecar_pe_axis(*, nifti_path):
-    """Read the phase-encoding axis from the BIDS JSON sidecar of a NIfTI file.
-
-    Parameters
-    ----------
-    nifti_path : str or Path
-        Path to the NIfTI image.
-
-    Returns
-    -------
-    int or None
-        Voxel axis index (0, 1, or 2), or None if no sidecar gives one.
-    """
-    metadata = _sidecar_metadata(nifti_path=nifti_path)
-    # dcm2niix writes PhaseEncodingAxis when it cannot tell the polarity
-    for key in ("PhaseEncodingDirection", "PhaseEncodingAxis"):
-        if metadata.get(key):
-            return phase_encoding_axis(direction=metadata[key])
-    return None
-
-
-def _header_pe_axis(*, nifti_path):
-    """Read the phase-encoding axis from the NIfTI header ``dim_info`` field.
-
-    Parameters
-    ----------
-    nifti_path : str or Path
-        Path to the NIfTI image.
-
-    Returns
-    -------
-    int or None
-        Phase-encoding dimension index (0, 1, or 2), or None if unset.
-    """
-    get_dim_info = getattr(nib.load(nifti_path).header, "get_dim_info", None)
-    return None if get_dim_info is None else get_dim_info()[1]
-
-
-def _phase_encoding_axis(*, pe_axis, pe_direction, nifti_paths):
-    """Phase-encoding axis of the images ``nifti_paths``, and where it is from.
-
-    In order: ``pe_direction``, ``pe_axis``, the JSON sidecars of the images,
-    their NIfTI headers. Sidecars that give both images the same
-    ``PhaseEncodingDirection`` are refused.
-
-    Parameters
-    ----------
-    pe_axis : int or None
-        Axis given by the user.
-    pe_direction : str or None
-        BIDS ``PhaseEncodingDirection`` given by the user.
-    nifti_paths : sequence of str or Path
-        The images of one opposite-PE pair.
-
-    Returns
-    -------
-    axis : int
-        0, 1 or 2.
-    source : str
-        What gave the axis, for the log.
-
-    Raises
-    ------
-    ValueError
-        If the axis is not given and cannot be read, if the images
-        disagree about it, or if their sidecars give the same polarity.
-    """
-    names = " and ".join(str(p) for p in nifti_paths)
-    plus_dir, minus_dir = (
-        _sidecar_metadata(nifti_path=p).get("PhaseEncodingDirection")
-        for p in nifti_paths
-    )
-    if plus_dir and plus_dir == minus_dir:
-        raise ValueError(
-            f"The sidecars of {names} give the same phase-encoding direction "
-            f"{plus_dir!r}; SUCOR needs opposite polarities."
-        )
-    if pe_direction:
-        return phase_encoding_axis(direction=pe_direction), "pe_direction"
-    if pe_axis is not None:
-        if pe_axis not in (0, 1, 2):
-            raise ValueError(f"pe_axis must be 0, 1 or 2, not {pe_axis!r}")
-        return int(pe_axis), "pe_axis"
-    for source, read in (
-        ("JSON sidecar", _sidecar_pe_axis),
-        ("NIfTI header", _header_pe_axis),
-    ):
-        found = [(p, read(nifti_path=p)) for p in nifti_paths]
-        found = [(p, axis) for p, axis in found if axis is not None]
-        if len({axis for _, axis in found}) > 1:
-            raise ValueError(
-                f"The {source}s of {names} give different phase-encoding axes "
-                f"({', '.join(str(axis) for _, axis in found)}); an opposite-PE "
-                "pair shares its axis. Give pe_axis or pe_direction."
-            )
-        if found:
-            return int(found[0][1]), f"the {source} of {found[0][0]}"
-    raise ValueError(
-        f"The phase-encoding axis is in neither the JSON sidecars nor the NIfTI "
-        f"headers of {names}. Give pe_axis or pe_direction."
-    )
 
 
 def _bold_polarity(*, bold_file, pair, pe_axis):
@@ -1408,7 +1290,7 @@ def _bold_polarity(*, bold_file, pair, pe_axis):
     """
     bold_dir, plus_dir, minus_dir = (
         d
-        if (d := _sidecar_metadata(nifti_path=p).get("PhaseEncodingDirection"))
+        if (d := sidecar_metadata(nifti_path=p).get("PhaseEncodingDirection"))
         and phase_encoding_axis(direction=d) == pe_axis
         else None
         for p in (bold_file, *pair)
@@ -1790,7 +1672,7 @@ class SUCORFlow(Workflow):
         ) in io_it:
             eddy_out = (obvec_plus, obvec_minus, obval_plus, obval_minus)
             unc_out = (ocomp, opileup, omisfit, ofield_sd)
-            pe_axis, source = _phase_encoding_axis(
+            pe_axis, source = resolve_phase_encoding_axis(
                 pe_axis=requested_pe_axis,
                 pe_direction=pe_direction,
                 nifti_paths=(fplus, fminus),
@@ -1803,7 +1685,7 @@ class SUCORFlow(Workflow):
             if bold_file:
                 img_bold = nib.load(bold_file)  # header only until the field is fit
                 _check_same_grid(img_plus, img_bold)
-                if _sidecar_pe_axis(nifti_path=bold_file) not in (None, pe_axis):
+                if sidecar_pe_axis(nifti_path=bold_file) not in (None, pe_axis):
                     raise ValueError(
                         f"The sidecar of {bold_file} gives a phase-encoding axis "
                         f"other than {pe_axis}, the axis of the pair."

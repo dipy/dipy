@@ -48,6 +48,12 @@ DIPY 1.13.0 changes
   the blocky voxel surface unless you pass ``iterations`` (for example
   ``iterations=20``) to smooth it.
 
+- ``dipy.accel.multiproc.determine_num_processes`` now uses
+  ``get_usable_cpu_affinity`` rather than ``multiprocessing.cpu_count`` when
+  ``num_processes`` is ``None`` or negative. Processes constrained by CPU
+  affinity, containers, cgroups, or job schedulers (such as SLURM) now default
+  to the number of usable cores instead of the host's total core count.
+
 **Align**
 
 - ``dipy.align.reslice.reslice`` now takes ``new_zooms`` as an optional

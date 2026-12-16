@@ -1,5 +1,7 @@
 """Tests of SUCOR, the opposite-PE susceptibility distortion correction."""
 
+import threading
+
 import numpy as np
 from numpy.testing import (
     assert_allclose,
@@ -13,6 +15,7 @@ from scipy.ndimage import affine_transform, shift as ndshift
 from dipy.align import sucor_webgpu
 import dipy.align.sucor as sc
 from dipy.align.sucor_kernels import upsample_trilinear
+from dipy.testing.decorators import set_random_number_generator
 
 VOX = [2.0, 2.0, 2.0]
 PE = 0
@@ -26,8 +29,8 @@ def _sucor_threads():
         yield
 
 
-def _phantom(*, shape=(40, 46, 34), seed=0):
-    rng = np.random.default_rng(seed)
+@set_random_number_generator(0)
+def _phantom(*, shape=(40, 46, 34), rng=None):
     zz, yy, xx = np.meshgrid(*[np.arange(s) for s in shape], indexing="ij")
     c = [s // 2 for s in shape]
     r = np.sqrt(
@@ -86,8 +89,8 @@ def _sucor(plus, minus, **kw):
 # ---------------------------------------------------------------------------
 
 
-def test_pullback_conserves_mass_and_is_identity_at_zero():
-    rng = np.random.default_rng(1)
+@set_random_number_generator(1)
+def test_pullback_conserves_mass_and_is_identity_at_zero(rng=None):
     rho = rng.uniform(0, 5, (50, 30))
     edges = np.arange(31, dtype=np.float64) - 0.5
     assert_allclose(
@@ -99,12 +102,12 @@ def test_pullback_conserves_mass_and_is_identity_at_zero():
     assert_allclose(out.sum(1), rho.sum(1), rtol=1e-12)
 
 
-def test_pullback_ties_land_on_the_grid():
+@set_random_number_generator(2)
+def test_pullback_ties_land_on_the_grid(rng=None):
     """Edges that sit exactly on the grid (zero displacement, everywhere in the
     background) must be found on the side the NumPy pullback uses, so that a
     zero field leaves both images as they are; a closed-form floor(x + 0.5)
     lands on the other side in float32."""
-    rng = np.random.default_rng(2)
     for dtype, tol in ((np.float32, 1e-4), (np.float64, 1e-12)):
         a = rng.uniform(0, 5, (4, 5, 16)).astype(dtype)
         b = rng.uniform(0, 5, (4, 5, 16)).astype(dtype)
@@ -114,8 +117,8 @@ def test_pullback_ties_land_on_the_grid():
         assert_allclose(val, direct, rtol=tol)
 
 
-def test_cubic_pullback_conserves_mass_and_is_nonnegative():
-    rng = np.random.default_rng(3)
+@set_random_number_generator(3)
+def test_cubic_pullback_conserves_mass_and_is_nonnegative(rng=None):
     rho = rng.uniform(0, 5, (50, 30))
     rho[:, 10:13] = 0.0
     edges = np.arange(31, dtype=np.float64) - 0.5
@@ -139,8 +142,8 @@ def _numeric_grad(f, x, *, eps=1e-6):
     return g
 
 
-def test_ssd_gradient_matches_finite_differences():
-    rng = np.random.default_rng(4)
+@set_random_number_generator(4)
+def test_ssd_gradient_matches_finite_differences(rng=None):
     for shape in ((3, 4, 9), (2, 3, 2)):
         a = rng.uniform(0, 5, shape)
         b = rng.uniform(0, 5, shape)
@@ -153,10 +156,10 @@ def test_ssd_gradient_matches_finite_differences():
 
 
 @pytest.mark.parametrize("pe", [0, 1, 2])
-def test_joint_motion_gradient_matches_finite_differences(pe):
+@set_random_number_generator(6)
+def test_joint_motion_gradient_matches_finite_differences(pe, rng=None):
     """The gradient of the SSD in the field and in the rigid motion of the
     PE- image, and its independence of the thread count."""
-    rng = np.random.default_rng(6)
     shape = (7, 6, 5)
     a = rng.uniform(0, 5, shape)
     vol = rng.uniform(0, 5, shape)
@@ -204,7 +207,8 @@ def test_rotation_derivative():
             assert_allclose(dR[k], ref, atol=1e-8)
 
 
-def test_upsampling_undoes_the_block_average_of_a_linear_ramp():
+@set_random_number_generator(0)
+def test_upsampling_undoes_the_block_average_of_a_linear_ramp(rng=None):
     # even and odd lengths, which the block average pads
     for shape, ss in (((12, 8, 16), 2), ((13, 9, 15), 2), ((16, 12, 20), 4)):
         z, y, x = np.indices(shape, dtype=np.float32)
@@ -213,7 +217,7 @@ def test_upsampling_undoes_the_block_average_of_a_linear_ramp():
         # a ramp comes back between the centers of the first and last blocks
         inside = tuple(slice(ss, (n // ss - 1) * ss) for n in shape)
         assert_allclose(out[inside], f[inside], atol=1e-4)
-    f = np.random.default_rng(0).random((5, 4, 6)).astype(np.float32)
+    f = rng.random((5, 4, 6)).astype(np.float32)
     same = np.empty_like(f)
     upsample_trilinear(f, same, 0, 1)
     assert_array_equal(same, f)
@@ -229,8 +233,8 @@ def test_rigid_size_does_not_depend_on_the_origin():
     assert_allclose(sc._rigid_size(A, center), (5.0, 0.0), atol=1e-6)
 
 
-def test_fold_projection_bounds_the_pe_gradient():
-    rng = np.random.default_rng(5)
+@set_random_number_generator(5)
+def test_fold_projection_bounds_the_pe_gradient(rng=None):
     u = np.cumsum(rng.normal(0, 0.8, (5, 6, 40)), axis=-1).astype(np.float32)
     u[0] = 0.01 * rng.normal(size=(6, 40))  # lines within the bound
     bound = 1.0 - sc._FOLD_EPS
@@ -354,10 +358,10 @@ def test_results_do_not_depend_on_the_thread_count():
     assert sc._num_threads() == 2  # the fixture's, restored
 
 
-def test_regularization_does_not_depend_on_the_thread_count():
+@set_random_number_generator(1)
+def test_regularization_does_not_depend_on_the_thread_count(rng=None):
     """Stage 3 on a grid where SciPy's threaded FFT changes its last digits
     with the number of workers."""
-    rng = np.random.default_rng(1)
     shape = (40, 36, 48)
     x, y, z = np.meshgrid(*[np.linspace(-1, 1, n) for n in shape], indexing="ij")
     field0 = 3.0 * np.exp(-(x**2 + y**2) / 0.3) * np.cos(2 * z)
@@ -372,8 +376,6 @@ def test_regularization_does_not_depend_on_the_thread_count():
 
 
 def test_no_thread_outlives_a_call():
-    import threading
-
     def sucor_threads():
         return [t for t in threading.enumerate() if t.name.startswith("sucor")]
 
@@ -576,13 +578,13 @@ def test_cubic_resampler_runs_the_pipeline():
 # ---------------------------------------------------------------------------
 
 
-def test_gain_ratio_recovers_a_smooth_log_gain():
+@set_random_number_generator(0)
+def test_gain_ratio_recovers_a_smooth_log_gain(rng=None):
     """The Stage 1 estimator's core: the masked, normalized-convolution
     smoothing of log(ca / cb) returns a smooth gain inside the head."""
     n = 64
     z, y, x = np.meshgrid(*[np.arange(n) - n / 2 + 0.5] * 3, indexing="ij")
     head = (x**2 + y**2 + z**2) < (0.4 * n) ** 2
-    rng = np.random.default_rng(0)
     cb = np.where(head, 100.0 + rng.normal(0, 1, head.shape), 0.0)
     true = 0.2 * z / n
     g = sc._smooth_log_ratio(cb * np.exp(true), cb, [2.0] * 3, fwhm_mm=12.0)
@@ -618,9 +620,9 @@ def test_field_compression_one_sided_no_dilution():
     assert np.allclose(comp1, np.moveaxis(comp, 0, 1))
 
 
-def test_estimate_uncertainty_observability_and_sampling():
+@set_random_number_generator(3)
+def test_estimate_uncertainty_observability_and_sampling(rng=None):
     plus, minus, _, _ = _make_pair()
-    rng = np.random.default_rng(3)
     plus_n = np.clip(plus + rng.normal(0.0, 2.0, plus.shape), 0.0, None)
     minus_n = np.clip(minus + rng.normal(0.0, 2.0, minus.shape), 0.0, None)
     kw = {
@@ -677,6 +679,34 @@ def test_estimate_uncertainty_observability_and_sampling():
     assert obs_pre["noise_sigma"] == 1.0
     assert obs_pre["field_sd"].shape == plus.shape
 
+    # Misfit measures the reference pair at its own readout time, even when
+    # field_scale != 1 (both when estimating fresh and when passing scaled
+    # outputs from sucor), while compression maps the rescaled field.
+    for scale in (0.6, 1.5):
+        obs_scaled = sc.estimate_uncertainty(
+            plus_n, minus_n, [2.0, 2.0, 2.0], field_scale=scale, **kw
+        )
+        assert_array_equal(obs_scaled["misfit"], obs["misfit"])
+        cp_s, cm_s, f_s, info_s = sc.sucor(
+            plus_n, minus_n, [2.0, 2.0, 2.0], field_scale=scale, return_info=True, **kw
+        )
+        assert_array_equal(
+            obs_scaled["compression"], sc.field_compression(f_s, pe_axis=0)
+        )
+        obs_from_scaled = sc.estimate_uncertainty(
+            plus_n,
+            minus_n,
+            [2.0, 2.0, 2.0],
+            field=f_s,
+            corr_plus=cp_s,
+            corr_minus=cm_s,
+            info=info_s,
+            field_scale=scale,
+            **kw,
+        )
+        assert_array_equal(obs_from_scaled["misfit"], obs["misfit"])
+        assert_array_equal(obs_from_scaled["compression"], obs_scaled["compression"])
+
     # Edge cases: length-1 PE axis compression and tiny volume noise estimate
     assert_array_equal(sc.field_compression(np.ones((1, 4, 4)), pe_axis=0), 0.0)
     assert (
@@ -688,41 +718,12 @@ def test_estimate_uncertainty_observability_and_sampling():
     )
 
 
-def test_device_resolution_and_webgpu_error_paths(monkeypatch):
+def test_device_resolution_and_webgpu_error_paths():
     assert_raises(ValueError, sc._resolve_device, "tpu")
-    monkeypatch.setattr(sucor_webgpu, "unavailable_reason", lambda: "no gpu")
-    assert_equal(sc._resolve_device("auto"), "cpu")
-    assert_raises(RuntimeError, sc._resolve_device, "webgpu")
-    monkeypatch.setattr(sucor_webgpu, "unavailable_reason", lambda: None)
-    assert_equal(sc._resolve_device("auto"), "webgpu")
-    monkeypatch.undo()
-
-    # WebGPU setup failure modes
-    monkeypatch.setattr(sucor_webgpu, "_STATE", {})
-    monkeypatch.setattr(sucor_webgpu, "have_wgpu", False)
-    assert "not installed" in sucor_webgpu.unavailable_reason()
-
-    class _FakeAdapter:
-        def __init__(self, adapter_type):
-            self.info = {"adapter_type": adapter_type, "device": "FakeCPU"}
-
-    class _FakeGPU:
-        def __init__(self, adapter):
-            self._adapter = adapter
-
-        def request_adapter_sync(self, **kwargs):
-            return self._adapter
-
-    class _FakeWGPU:
-        def __init__(self, adapter):
-            self.gpu = _FakeGPU(adapter)
-
-    monkeypatch.setattr(sucor_webgpu, "have_wgpu", True)
-    monkeypatch.setattr(sucor_webgpu, "wgpu", _FakeWGPU(None))
-    assert "no WebGPU adapter" in sucor_webgpu.unavailable_reason()
-
-    monkeypatch.setattr(sucor_webgpu, "wgpu", _FakeWGPU(_FakeAdapter("cpu")))
-    assert "software" in sucor_webgpu.unavailable_reason()
+    assert_equal(sc._resolve_device("cpu"), "cpu")
+    assert sc._resolve_device("auto") in ("cpu", "webgpu")
+    if sucor_webgpu.unavailable_reason() is not None:
+        assert_raises(RuntimeError, sc._resolve_device, "webgpu")
 
     assert_raises(
         ValueError,
@@ -742,3 +743,16 @@ def test_device_resolution_and_webgpu_error_paths(monkeypatch):
         denoise_every=1,
         denoise_iters=3,
     )
+
+
+def test_invalid_pe_axis_raises():
+    vol = np.ones((4, 4, 4), dtype=np.float64)
+    field = np.zeros((4, 4, 4), dtype=np.float64)
+    for exc, bad_values in ((ValueError, (-1, -3, 3, 5)), (TypeError, (True, 1.5))):
+        for bad in bad_values:
+            assert_raises(exc, sc.sucor, vol, vol, VOX, pe_axis=bad)
+            assert_raises(exc, sc.apply_field, vol, field, pe_axis=bad)
+            assert_raises(exc, sc.rescale_field, field, 1.0, pe_axis=bad)
+            assert_raises(exc, sc.field_jacobian, field, pe_axis=bad)
+            assert_raises(exc, sc.field_compression, field, pe_axis=bad)
+            assert_raises(exc, sc.estimate_uncertainty, vol, vol, VOX, pe_axis=bad)

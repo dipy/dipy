@@ -118,8 +118,14 @@ def _angular_gram(bvecs):
 def _qspace_kernel(theta, bvals, is_dir, l_ang, l_b, mix):
     """Covariance of the signals of every two volumes, for unit signal variance.
 
-        k(i,j) = [(1-mix) + mix * exp(-theta^2 / (2 l_ang^2))]
+        k(i,j) = [(1-mix) + mix * exp(-sin(theta)^2 / (2 l_ang^2))]
                  * exp(-(b_i-b_j)^2 / (2 l_b^2))
+
+    Because ``sin(theta)^2 = 1 - <g_i, g_j>^2 = 0.5 * ||g_i g_i^T - g_j g_j^T||_F^2``
+    is a squared Euclidean distance on the antipodally symmetric embedding
+    ``g -> g g^T``, the angular factor is unconditionally positive
+    semi-definite for every ``l_ang > 0`` while matching
+    ``exp(-theta^2 / (2 l_ang^2))`` at small angles.
 
     Parameters
     ----------
@@ -142,7 +148,7 @@ def _qspace_kernel(theta, bvals, is_dir, l_ang, l_b, mix):
     b = np.asarray(bvals, dtype=np.float64)
     db = (b[:, None] - b[None, :]) / max(l_b, 1e-6)
     bterm = np.exp(-0.5 * db * db)
-    ang = np.exp(-0.5 * (theta / max(l_ang, 1e-6)) ** 2)
+    ang = np.exp(-0.5 * (np.sin(theta) / max(l_ang, 1e-6)) ** 2)
     dd = is_dir[:, None] & is_dir[None, :]
     ater = (1.0 - mix) + mix * np.where(dd, ang, ~is_dir[:, None] & ~is_dir[None, :])
     return ater * bterm
@@ -285,7 +291,8 @@ def _gp_leave_one_out(S, bvals, bvecs, *, max_fit_voxels=4000, rng_seed=0):
 
     K = _qspace_kernel(theta, bvals, is_dir, hyper["l_ang"], hyper["l_b"], hyper["mix"])
     K = K + hyper["noise"] * np.eye(N)
-    Kinv = np.linalg.inv(K)
+    L = np.linalg.cholesky(K)
+    Kinv = cho_solve((L, True), np.eye(N))
     diag = np.diag(Kinv)[:, None]  # (N, 1)
     loo = Kinv @ Sc  # alpha, (N, n_vox)
     loo /= diag
@@ -771,6 +778,7 @@ def estimate_volume_eddy_field(acq, pred, pe_axis, *, field_model="linear"):
     --------
     eddy_correct_series : Full iterative eddy-current and motion correction.
     """
+    pe_axis = _S._check_pe_axis(pe_axis)
     field, cdf, a_shape = _fit_volume_eddy_field(
         acq, pred, pe_axis, field_model=field_model
     )
@@ -1377,7 +1385,7 @@ def eddy_correct_series(
     n_workers = num_processes
     series = np.asarray(series)  # volumes go to float64 one at a time
     X, Y, Z, N = series.shape
-    pe_axis %= 3
+    pe_axis = _S._check_pe_axis(pe_axis)
     bvecs = _bvecs_3xn(bvecs, N)
     affine = np.eye(4) if affine is None else np.asarray(affine, dtype=np.float64)
     if n_iter < 1:
@@ -1653,6 +1661,7 @@ def eddy_correct_pair(
     """
     plus_full, minus_full = np.asarray(data_plus), np.asarray(data_minus)
     field = np.asarray(field)
+    pe_axis = _S._check_pe_axis(pe_axis)
     if affine is None:
         voxel_size = (1.0, 1.0, 1.0) if voxel_size is None else voxel_size
         affine = np.diag([float(v) for v in voxel_size] + [1.0])

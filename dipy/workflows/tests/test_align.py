@@ -32,12 +32,14 @@ from dipy.workflows.align import (
     SlrWithQbxFlow,
     SynRegistrationFlow,
     _bold_polarity,
-    _phase_encoding_axis,
     _readout_scale,
     _readout_time,
-    _sidecar_pe_axis,
 )
-from dipy.workflows.utils import handle_b0_idx
+from dipy.workflows.utils import (
+    handle_b0_idx,
+    resolve_phase_encoding_axis,
+    sidecar_pe_axis,
+)
 
 _, have_pd, _ = optional_package("pandas")
 
@@ -1239,19 +1241,23 @@ def test_sucor_flow_reads_the_phase_encoding_axis(tmp_path):
     # in neither the sidecars nor the headers: it has to be given
     npt.assert_raises(
         ValueError,
-        _phase_encoding_axis,
+        resolve_phase_encoding_axis,
         pe_axis=None,
         pe_direction=None,
         nifti_paths=pair,
     )
     npt.assert_raises(ValueError, SUCORFlow().run, str(fplus), str(fminus))
     npt.assert_raises(
-        ValueError, _phase_encoding_axis, pe_axis=3, pe_direction=None, nifti_paths=pair
+        ValueError,
+        resolve_phase_encoding_axis,
+        pe_axis=3,
+        pe_direction=None,
+        nifti_paths=pair,
     )
 
     # the NIfTI header, of either image
     _set_phase_dim(fminus, 0)
-    axis, source = _phase_encoding_axis(
+    axis, source = resolve_phase_encoding_axis(
         pe_axis=None, pe_direction=None, nifti_paths=pair
     )
     npt.assert_equal(axis, 0)
@@ -1265,7 +1271,7 @@ def test_sucor_flow_reads_the_phase_encoding_axis(tmp_path):
     _set_phase_dim(fplus, 1)
     npt.assert_raises(
         ValueError,
-        _phase_encoding_axis,
+        resolve_phase_encoding_axis,
         pe_axis=None,
         pe_direction=None,
         nifti_paths=pair,
@@ -1273,25 +1279,30 @@ def test_sucor_flow_reads_the_phase_encoding_axis(tmp_path):
 
     # the sidecars come before the headers, and what is given before both
     sidecars[0].write_text('{"PhaseEncodingDirection": "k"}')
-    axis, source = _phase_encoding_axis(
+    axis, source = resolve_phase_encoding_axis(
         pe_axis=None, pe_direction=None, nifti_paths=pair
     )
     npt.assert_equal(axis, 2)
     npt.assert_("JSON sidecar" in source)
     sidecars[1].write_text('{"PhaseEncodingAxis": "k"}')
     npt.assert_equal(
-        _phase_encoding_axis(pe_axis=None, pe_direction=None, nifti_paths=pair)[0], 2
+        resolve_phase_encoding_axis(pe_axis=None, pe_direction=None, nifti_paths=pair)[
+            0
+        ],
+        2,
     )
     npt.assert_equal(
-        _phase_encoding_axis(pe_axis=1, pe_direction=None, nifti_paths=pair)[0], 1
+        resolve_phase_encoding_axis(pe_axis=1, pe_direction=None, nifti_paths=pair)[0],
+        1,
     )
     npt.assert_equal(
-        _phase_encoding_axis(pe_axis=1, pe_direction="i-", nifti_paths=pair)[0], 0
+        resolve_phase_encoding_axis(pe_axis=1, pe_direction="i-", nifti_paths=pair)[0],
+        0,
     )
     sidecars[1].write_text('{"PhaseEncodingDirection": "j-"}')
     npt.assert_raises(
         ValueError,
-        _phase_encoding_axis,
+        resolve_phase_encoding_axis,
         pe_axis=None,
         pe_direction=None,
         nifti_paths=pair,
@@ -1299,7 +1310,11 @@ def test_sucor_flow_reads_the_phase_encoding_axis(tmp_path):
     # the same polarity twice is not a pair, even with the axis given
     sidecars[1].write_text('{"PhaseEncodingDirection": "k"}')
     npt.assert_raises(
-        ValueError, _phase_encoding_axis, pe_axis=2, pe_direction=None, nifti_paths=pair
+        ValueError,
+        resolve_phase_encoding_axis,
+        pe_axis=2,
+        pe_direction=None,
+        nifti_paths=pair,
     )
 
 
@@ -1311,8 +1326,8 @@ def test_sucor_sidecars_of_names_that_are_not_bids(tmp_path):
             f'{{"PhaseEncodingDirection": "{direction}", '
             f'"TotalReadoutTime": {readout}}}'
         )
-    npt.assert_equal(_sidecar_pe_axis(nifti_path=tmp_path / "AP_dwi.nii.gz"), 1)
-    npt.assert_equal(_sidecar_pe_axis(nifti_path=tmp_path / "PA_dwi.nii.gz"), 0)
+    npt.assert_equal(sidecar_pe_axis(nifti_path=tmp_path / "AP_dwi.nii.gz"), 1)
+    npt.assert_equal(sidecar_pe_axis(nifti_path=tmp_path / "PA_dwi.nii.gz"), 0)
     npt.assert_equal(_readout_time(nifti_path=tmp_path / "AP_dwi.nii.gz"), 0.05)
     npt.assert_equal(_readout_time(nifti_path=tmp_path / "PA_dwi.nii.gz"), 0.07)
     # nor the sidecar of another series of the same suffix
@@ -1506,6 +1521,30 @@ def test_sucor_flow_observability_and_uncertainty(tmp_path):
     for key in ("out_compression", "out_pileup_mask", "out_misfit", "out_field_sd"):
         arr = load_nifti_data(out[key])
         npt.assert_equal(arr.shape, load_nifti_data(fplus).shape[:3])
+
+    # Pair mode with field_scale != 1 keeps the same reference-pair misfit
+    flow_scaled = SUCORFlow()
+    flow_scaled._force_overwrite = True
+    flow_scaled.run(
+        str(fplus),
+        str(fminus),
+        pe_axis=0,
+        skip_refine=True,
+        skip_align_arms=True,
+        skip_harmonize_gain=True,
+        estimate_readout=0.04,
+        apply_readout=0.06,
+        observability=True,
+        out_dir=tmp_path / "unc_scaled",
+    )
+    out_scaled = flow_scaled.last_generated_outputs
+    npt.assert_allclose(
+        load_nifti_data(out_scaled["out_misfit"]),
+        load_nifti_data(out["out_misfit"]),
+        atol=1e-6,
+        rtol=1e-4,
+    )
+
     npt.assert_raises(
         ValueError,
         SUCORFlow().run,

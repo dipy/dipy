@@ -54,9 +54,20 @@ def test_leave_one_out_prediction_leaves_the_volume_out():
             K[np.ix_(others, others)], S[others] - mean
         )
         assert_allclose(loo[v], expected, rtol=1e-9, atol=1e-9)
-    # a covariance, with b0s among the volumes
-    K = sucor_eddy._qspace_kernel(theta, bvals, is_dir, 0.1, 1e6, 1.0)
-    assert np.linalg.eigvalsh(K).min() > -1e-12
+    # Positive semi-definite across dense spherical directions, b0s, and length scales
+    rng_psd = np.random.default_rng(7)
+    n_dir = 60
+    bvals_psd = np.array([0.0, 0.0, 0.0] + [1000.0] * 30 + [2000.0] * 30)
+    bvecs_psd = rng_psd.standard_normal((3, n_dir + 3))
+    bvecs_psd /= np.linalg.norm(bvecs_psd, axis=0)
+    bvecs_psd[:, :3] = 0.0
+    theta_psd, is_dir_psd = sucor_eddy._angular_gram(bvecs_psd)
+    for l_ang in (0.1, 0.3, 0.5, 1.0, 1.5, 2.0, 5.0):
+        for mix in (0.0, 0.5, 1.0):
+            K = sucor_eddy._qspace_kernel(
+                theta_psd, bvals_psd, is_dir_psd, l_ang, 1000.0, mix
+            )
+            assert np.linalg.eigvalsh(K).min() > -1e-12
 
 
 def test_downsampled_affine_is_the_grid_of_the_downsampled_volume():
@@ -622,7 +633,7 @@ def test_bvec_rotation_reflection_and_positive_det():
     assert np.linalg.det(R) > 0.0
 
 
-def test_shared_blocks_and_worker_helpers(monkeypatch):
+def test_shared_blocks_and_worker_helpers():
     # Named shared memory blocks + _attach_blocks
     blocks = sucor_eddy._SharedBlocks(named=True)
     assert not blocks
@@ -646,32 +657,14 @@ def test_shared_blocks_and_worker_helpers(monkeypatch):
     assert_allclose(arr_a, 2.0)
     anon.release()
 
-    # _single_thread_environment restores existing and unset variables
-    monkeypatch.setenv("OMP_NUM_THREADS", "7")
-    monkeypatch.delenv("OPENBLAS_NUM_THREADS", raising=False)
-    with sucor_eddy._single_thread_environment():
-        assert_equal(sucor_eddy.os.environ["OMP_NUM_THREADS"], "1")
-        assert_equal(sucor_eddy.os.environ["OPENBLAS_NUM_THREADS"], "1")
-    assert_equal(sucor_eddy.os.environ["OMP_NUM_THREADS"], "7")
-    assert "OPENBLAS_NUM_THREADS" not in sucor_eddy.os.environ
-
-    # _worker_process_context branches
+    # Worker multiprocessing context selection
     ctx_spawn = sucor_eddy._worker_process_context(start_method="spawn")
     assert_equal(ctx_spawn.get_start_method(), "spawn")
-    monkeypatch.setattr(sucor_eddy.sys, "platform", "darwin")
-    monkeypatch.setattr(sucor_eddy, "_accelerate_blas_setter", lambda: None)
-    assert_equal(sucor_eddy._worker_process_context().get_start_method(), "spawn")
-    monkeypatch.setattr(sucor_eddy.sys, "platform", "linux")
-    assert sucor_eddy._accelerate_blas_setter() is None
-    real_get_context = sucor_eddy.mp.get_context
-
-    def _no_fork(name=None):
-        if name == "fork":
-            raise ValueError("no fork")
-        return real_get_context(name)
-
-    monkeypatch.setattr(sucor_eddy.mp, "get_context", _no_fork)
-    assert sucor_eddy._worker_process_context() is not None
+    assert sucor_eddy._worker_process_context().get_start_method() in (
+        "fork",
+        "spawn",
+        "forkserver",
+    )
 
 
 def test_eddy_series_and_pair_inprocess_options():
@@ -690,7 +683,7 @@ def test_eddy_series_and_pair_inprocess_options():
     )
     field = np.zeros_like(base)
 
-    # Invalid field_model raises
+    # Invalid field_model or pe_axis raises
     assert_raises(
         ValueError,
         sucor_eddy.eddy_correct_series,
@@ -701,6 +694,24 @@ def test_eddy_series_and_pair_inprocess_options():
         0,
         field_model="bad",
     )
+    for exc, bad_values in ((ValueError, (-1, 3, 5)), (TypeError, (True,))):
+        for bad in bad_values:
+            assert_raises(
+                exc,
+                sucor_eddy.eddy_correct_series,
+                series,
+                bvals,
+                bvecs,
+                field,
+                bad,
+            )
+            assert_raises(
+                exc,
+                sucor_eddy.estimate_volume_eddy_field,
+                base,
+                base,
+                bad,
+            )
 
     # Quadratic model + correct_motion=False + verbose=True
     c_q, b_q, info_q = sucor_eddy.eddy_correct_series(

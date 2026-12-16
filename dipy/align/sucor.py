@@ -2081,7 +2081,7 @@ def _run_level(
         ``ssd0``, ``ssd``, ``nit``, ``max_steps``, ``early_stop`` and ``dt``.
     """
     ndim = field_lv.ndim
-    pe = pe_axis % ndim
+    pe = _check_pe_axis(pe_axis)
     a_pe = np.ascontiguousarray(np.moveaxis(lr_lv, pe, -1), dtype=np.float32)
     b_pe = np.ascontiguousarray(np.moveaxis(rl_lv, pe, -1), dtype=np.float32)
     u = np.array(np.moveaxis(field_lv, pe, -1), dtype=np.float32, order="C")
@@ -2324,7 +2324,7 @@ def _fluid_refine(
         ``fold_lines``, the number of PE lines the projection changed.
     """
     shape = data_plus.shape
-    pe = pe_axis % len(shape)
+    pe = _check_pe_axis(pe_axis)
 
     mean = 0.5 * (float(data_plus.mean()) + float(data_minus.mean()))
     if not mean > 0:
@@ -2642,7 +2642,7 @@ def _estimate_arm_alignment(
     diag : dict
         Translation (mm) and rotation (degrees) found.
     """
-    pe = pe_axis % data_plus.ndim
+    pe = _check_pe_axis(pe_axis)
     a = np.clip(np.asarray(data_plus, np.float64), 0.0, None)
     b = np.clip(np.asarray(data_minus, np.float64), 0.0, None)
     head = _head_mask(a)
@@ -2719,6 +2719,7 @@ def _estimate_arm_gain(
     fwhm_mm=24.0,
     downsample=2,
     tau=1.5,
+    refine=True,
     device="cpu",
 ):
     """Smooth multiplicative gain between the arms, as ``log(g+ / g-)`` (Stage 1).
@@ -2737,13 +2738,15 @@ def _estimate_arm_gain(
     voxel_size : sequence of 3 floats
         Voxel sizes in mm.
     pe_axis : int, optional
-        Phase-encoding axis.
+        Phase-encoding axis (0, 1, or 2).
     fwhm_mm : float, optional
         Smoothing of the log ratio.
     downsample : int, optional
         Block-averaging factor of the correction.
     tau : float, optional
         As in :func:`sucor`, for that inner correction.
+    refine : bool, optional
+        Whether to run Stage-4 refinement on the block-averaged arms.
     device : {'cpu', 'webgpu'}, optional
         Where the refinement runs.
 
@@ -2754,7 +2757,7 @@ def _estimate_arm_gain(
     diag : dict
         ``rms_log_gain``: its root mean square inside the head.
     """
-    pe = pe_axis % data_plus.ndim
+    pe = _check_pe_axis(pe_axis)
     ds = max(1, int(downsample))
     a_ds, b_ds = _block_mean(data_plus, ds), _block_mean(data_minus, ds)
     vox_ds = [float(v) * ds for v in voxel_size]
@@ -2764,7 +2767,7 @@ def _estimate_arm_gain(
         pe,
         vox_ds,
         tau=tau,
-        refine=True,
+        refine=refine,
         device=device,
         verbose=False,
     )
@@ -2790,6 +2793,34 @@ _INTERPOLATORS = {
     "linear": (_linear_weights, _pullback_batch),
     "cubic": (_cubic_weights, _pullback_batch_cubic),
 }
+
+
+def _check_pe_axis(pe_axis):
+    """Validate that ``pe_axis`` is a spatial voxel axis (0, 1, or 2).
+
+    Parameters
+    ----------
+    pe_axis : int
+        Phase-encoding axis index.
+
+    Returns
+    -------
+    int
+        Validated axis index (0, 1, or 2).
+
+    Raises
+    ------
+    TypeError
+        If ``pe_axis`` is not an integer.
+    ValueError
+        If ``pe_axis`` is not in ``(0, 1, 2)``.
+    """
+    if isinstance(pe_axis, bool) or not isinstance(pe_axis, (int, np.integer)):
+        raise TypeError(f"pe_axis must be an int (0, 1 or 2), not {pe_axis!r}")
+    pe = int(pe_axis)
+    if pe not in (0, 1, 2):
+        raise ValueError(f"pe_axis must be 0, 1 or 2, not {pe_axis!r}")
+    return pe
 
 
 def _check_interpolation(interpolation):
@@ -3087,7 +3118,7 @@ def apply_field(
     data = np.asarray(data)
     if data.shape[:3] != np.shape(field):
         raise ValueError(f"data {data.shape} and field {np.shape(field)} differ")
-    pe = pe_axis % 3
+    pe = _check_pe_axis(pe_axis)
     return _apply_field_to_data(
         data,
         _pe_last(field, pe),
@@ -3129,7 +3160,7 @@ def rescale_field(field, scale, *, pe_axis=0):
     sucor : Estimate a displacement field from an opposite-PE EPI pair.
     apply_field : Apply a displacement field to EPI data.
     """
-    pe = pe_axis % 3
+    pe = _check_pe_axis(pe_axis)
     rescaled, _ = _project_pe_bound(_pe_last(field, pe) * scale, -1)
     return np.moveaxis(rescaled, -1, pe)
 
@@ -3158,7 +3189,7 @@ def field_jacobian(field, *, pe_axis=0):
     apply_field : Apply a displacement field to EPI data.
     field_compression : Compute one-sided maximum PE gradient magnitude.
     """
-    pe = pe_axis % 3
+    pe = _check_pe_axis(pe_axis)
     return np.moveaxis(_jacobian_pe_last(_pe_last(field, pe)), -1, pe)
 
 
@@ -3189,7 +3220,7 @@ def field_compression(field, *, pe_axis=0):
     estimate_uncertainty : Compute observability and field-uncertainty maps.
     sucor : Estimate a displacement field from an opposite-PE EPI pair.
     """
-    pe = pe_axis % 3
+    pe = _check_pe_axis(pe_axis)
     f = _pe_last(field, pe)
     if f.shape[-1] < 2:
         return np.zeros(np.asarray(field).shape, dtype=np.float32)
@@ -3294,14 +3325,18 @@ def estimate_uncertainty(
         Pre-computed displacement field from :func:`sucor`. If None,
         :func:`sucor` is run once on the reference pair.
     corr_plus, corr_minus : ndarray, optional
-        Pre-computed corrected PE+ and PE- images (3-D or 4-D). If omitted,
-        ``field / field_scale`` is applied to the 3-D reference pair, which
-        does not undo the fold projection of a rescaled field: with
-        ``field_scale != 1``, pass them.
+        Pre-computed corrected PE+ and PE- images (3-D or 4-D) corrected with
+        the unscaled reference-pair field (``field_scale == 1``). When omitted,
+        or when ``field_scale != 1`` and ``info`` does not record
+        ``field_scale == 1.0``, the reference pair is corrected with the
+        unscaled field (``info["field_unscaled"]`` when present, otherwise
+        ``field / field_scale``) so that ``misfit`` always measures the
+        residual between the reference pair at its own readout time.
     info : dict, optional
         Diagnostics dictionary returned by ``sucor(..., return_info=True)``;
         used to align ``corr_minus`` onto the PE+ grid when Stage 0 moved the
-        PE- arm.
+        PE- arm, and to recover the exact unscaled field when
+        ``field_scale != 1``.
     pe_axis : int, optional
         Phase-encoding axis of the voxel array (0, 1 or 2).
     b0_ref : int or pair of int, optional
@@ -3352,10 +3387,12 @@ def estimate_uncertainty(
         raise ValueError("n_samples must be 0 or at least 2")
     if not (0.0 < float(pileup_threshold) <= 1.0):
         raise ValueError("pileup_threshold must lie in (0, 1]")
+    if not field_scale > 0:
+        raise ValueError(f"field_scale must be positive, not {field_scale!r}")
 
     a = np.asarray(_reference_volume(data_plus, b0_ref, 0), dtype=np.float64)
     b = np.asarray(_reference_volume(data_minus, b0_ref, 1), dtype=np.float64)
-    pe = pe_axis % 3
+    pe = _check_pe_axis(pe_axis)
     vox = [float(v) for v in voxel_size]
 
     sucor_kw = {
@@ -3374,29 +3411,39 @@ def estimate_uncertainty(
     run_info = dict(info) if info is not None else {}
     if field is None:
         c_p, c_m, field, run_info = sucor(a, b, vox, return_info=True, **sucor_kw)
+        reuse_corr = field_scale == 1.0
+    else:
+        field = np.asarray(field, dtype=np.float64)
+        reuse_corr = (
+            corr_plus is not None
+            and corr_minus is not None
+            and (field_scale == 1.0 or run_info.get("field_scale") == 1.0)
+        )
+        if reuse_corr:
+            c_p = np.asarray(_reference_volume(corr_plus, b0_ref, 0), dtype=np.float64)
+            c_m = np.asarray(_reference_volume(corr_minus, b0_ref, 1), dtype=np.float64)
+
+    if reuse_corr:
         if run_info.get("minus_affine") is not None:
             c_m = minus_to_plus(c_m, run_info["minus_affine"], vox)
     else:
-        field = np.asarray(field, dtype=np.float64)
-        if corr_plus is not None and corr_minus is not None:
-            c_p = np.asarray(_reference_volume(corr_plus, b0_ref, 0), dtype=np.float64)
-            c_m = np.asarray(_reference_volume(corr_minus, b0_ref, 1), dtype=np.float64)
-            if run_info.get("minus_affine") is not None:
-                c_m = minus_to_plus(c_m, run_info["minus_affine"], vox)
+        if "field_unscaled" in run_info:
+            f_est = np.asarray(run_info["field_unscaled"], dtype=np.float64)
+        elif field_scale != 1.0:
+            f_est = field / float(field_scale)
         else:
-            b_al = b
-            if run_info.get("minus_affine") is not None:
-                b_al = _apply_world_affine(
-                    b,
-                    np.asarray(run_info["minus_affine"], dtype=np.float64),
-                    a.shape,
-                    vox,
-                )
-            f_est = field / float(field_scale) if field_scale != 1.0 else field
-            f_last = _pe_last(f_est, pe)
-            apply_kw = {"interpolation": interpolation, "num_threads": num_threads}
-            c_p = _apply_field_to_data(a, f_last, pe, +1, **apply_kw)
-            c_m = _apply_field_to_data(b_al, f_last, pe, -1, **apply_kw)
+            f_est = field
+        f_last = _pe_last(f_est, pe)
+        apply_kw = {"interpolation": interpolation, "num_threads": num_threads}
+        c_p = _apply_field_to_data(a, f_last, pe, +1, **apply_kw)
+        if run_info.get("minus_affine") is not None:
+            A_align = np.asarray(run_info["minus_affine"], dtype=np.float64)
+            fm = _field_in_moving_frame(f_est, A_align, vox)
+            fm, _ = _project_pe_bound(fm, pe)
+            c_m = _apply_field_to_data(b, _pe_last(fm, pe), pe, -1, **apply_kw)
+            c_m = minus_to_plus(c_m, A_align, vox)
+        else:
+            c_m = _apply_field_to_data(b, f_last, pe, -1, **apply_kw)
 
     compression = field_compression(field, pe_axis=pe)
     pileup_mask = compression >= float(pileup_threshold)
@@ -3619,7 +3666,8 @@ def sucor(
         is None when the motion was below tolerance and not removed),
         ``arm_gain`` (Stage 1), ``stage4`` (per-level ``iters`` and ``ssd``;
         ``fold_lines``, the PE lines changed by the projection that ends
-        Stage 4), ``fold_lines`` (the same without Stage 4) and, when Stage 0
+        Stage 4), ``fold_lines`` (the same without Stage 4), ``field_scale``,
+        ``field_unscaled`` (when ``field_scale != 1``), and, when Stage 0
         removed motion, ``minus_affine``, ``field_minus``,
         ``fold_minus_pct_raw`` and ``fold_minus_lines``.
 
@@ -3674,7 +3722,7 @@ def sucor(
                 f"the volume of {name} the field is estimated from "
                 "has no positive signal"
             )
-    pe = pe_axis % 3
+    pe = _check_pe_axis(pe_axis)
     info = {}
 
     # Stage 0: remove PE-even inter-arm motion. ``b_est`` is the PE- arm on
@@ -3707,7 +3755,13 @@ def sucor(
             logger.info("Stage 1: inter-arm gain ...")
         t0 = time.time()
         log_gain, info["arm_gain"] = _estimate_arm_gain(
-            a_est, b_est, voxel_size, pe_axis=pe, tau=tau, device=device
+            a_est,
+            b_est,
+            voxel_size,
+            pe_axis=pe,
+            tau=tau,
+            refine=refine,
+            device=device,
         )
         if verbose:
             logger.info(
@@ -3739,7 +3793,11 @@ def sucor(
     # displacement in voxels is proportional to the total readout time. Stage 4
     # ends with the fold projection; a rescaled field, or Stage 3's when Stage 4
     # is skipped, is projected here.
+    info["field_scale"] = float(field_scale)
     if field_scale != 1.0:
+        if return_info:
+            f_unscaled = field if refine else _project_pe_bound(field, -1)[0]
+            info["field_unscaled"] = np.moveaxis(f_unscaled, -1, pe)
         field = field * field_scale
     if field_scale != 1.0 or not refine:
         field, info["fold_lines"] = _project_pe_bound(field, -1)

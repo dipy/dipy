@@ -71,6 +71,7 @@ from dipy.workflows.cli import cli_flows
 from dipy.workflows.multi_io import _resolve_path_or_pattern, connect_output_paths
 from dipy.workflows.qc import qc_result, run_stage_qc
 from dipy.workflows.stage_isolation import execute_stage_isolated
+from dipy.workflows.utils import resolve_phase_encoding_axis, sidecar_metadata
 from dipy.workflows.workflow import Workflow
 
 try:  # standard module since Python 3.11
@@ -2764,18 +2765,16 @@ def _fill_phase_encoding(*, io_config):
     io_config : dict
         Values of the ``[io]`` section, modified in place.
     """
-    from dipy.workflows.align import _phase_encoding_axis, _sidecar_metadata
-
     opposite = io_config.get("dwi_opp_phase")
     if not (opposite or io_config.get("t1w")) or io_config.get("pe_dir"):
         return
     dwi = Path(str(io_config.get("dwi", "")))
-    metadata = _sidecar_metadata(nifti_path=dwi)
+    metadata = sidecar_metadata(nifti_path=dwi)
     pe_dir = metadata.get("PhaseEncodingDirection") or metadata.get("PhaseEncodingAxis")
     source = "the JSON sidecar of the DWI"
     if not pe_dir and opposite:
         try:
-            axis, source = _phase_encoding_axis(
+            axis, source = resolve_phase_encoding_axis(
                 pe_axis=None, pe_direction=None, nifti_paths=(dwi, opposite)
             )
             pe_dir = "ijk"[axis]
