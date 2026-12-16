@@ -12,7 +12,7 @@ import zipfile
 
 import pytest
 
-from dipy.data import SPHERE_FILES
+from dipy.data import SPHERE_FILES, fetch_qtab_dwi, get_fnames
 import dipy.data.fetcher as fetcher
 from dipy.data.fetcher import (
     DIPY_MIRROR_URL,
@@ -27,6 +27,7 @@ from dipy.data.fetcher import (
     check_md5,
     fetch_data,
 )
+from dipy.workflows.io import FetchFlow
 
 _BAD_MD5 = "0" * 32
 
@@ -432,9 +433,6 @@ def test_already_there_msg_logs_folder(tmp_path, caplog, dipy_log_propagate):
 
 
 def test_fetch_qtab_dwi_and_get_fnames(tmp_path, monkeypatch):
-    from dipy.data import fetch_qtab_dwi, get_fnames
-    from dipy.workflows.io import FetchFlow
-
     assert "qtab_dwi" in FetchFlow.get_fetcher_datanames()
 
     captured = {}

@@ -2081,24 +2081,30 @@ fetch_atlas_schaefer_2018 = _make_fetcher(
     data_size="~80MB",
 )
 
-_QTAB_DWI_URL = "https://s3.amazonaws.com/openneuro.org/ds004146/sub-0001/ses-01/dwi/"
-_QTAB_DWI_FILES = [
-    "sub-0001_ses-01_dir-AP_run-01_dwi.nii.gz",
-    "sub-0001_ses-01_dir-AP_run-01_dwi.bval",
-    "sub-0001_ses-01_dir-AP_run-01_dwi.bvec",
-    "sub-0001_ses-01_dir-AP_run-01_dwi.json",
-    "sub-0001_ses-01_dir-PA_run-01_dwi.nii.gz",
-    "sub-0001_ses-01_dir-PA_run-01_dwi.bval",
-    "sub-0001_ses-01_dir-PA_run-01_dwi.bvec",
-    "sub-0001_ses-01_dir-PA_run-01_dwi.json",
-]
-
 fetch_qtab_dwi = _make_fetcher(
     "fetch_qtab_dwi",
     dipy_home / "qtab_dwi",
-    _QTAB_DWI_URL,
-    _QTAB_DWI_FILES,
-    [Path(f) for f in _QTAB_DWI_FILES],
+    "https://s3.amazonaws.com/openneuro.org/ds004146/sub-0001/ses-01/dwi/",
+    [
+        "sub-0001_ses-01_dir-AP_run-01_dwi.nii.gz",
+        "sub-0001_ses-01_dir-AP_run-01_dwi.bval",
+        "sub-0001_ses-01_dir-AP_run-01_dwi.bvec",
+        "sub-0001_ses-01_dir-AP_run-01_dwi.json",
+        "sub-0001_ses-01_dir-PA_run-01_dwi.nii.gz",
+        "sub-0001_ses-01_dir-PA_run-01_dwi.bval",
+        "sub-0001_ses-01_dir-PA_run-01_dwi.bvec",
+        "sub-0001_ses-01_dir-PA_run-01_dwi.json",
+    ],
+    [
+        Path("sub-0001_ses-01_dir-AP_run-01_dwi.nii.gz"),
+        Path("sub-0001_ses-01_dir-AP_run-01_dwi.bval"),
+        Path("sub-0001_ses-01_dir-AP_run-01_dwi.bvec"),
+        Path("sub-0001_ses-01_dir-AP_run-01_dwi.json"),
+        Path("sub-0001_ses-01_dir-PA_run-01_dwi.nii.gz"),
+        Path("sub-0001_ses-01_dir-PA_run-01_dwi.bval"),
+        Path("sub-0001_ses-01_dir-PA_run-01_dwi.bvec"),
+        Path("sub-0001_ses-01_dir-PA_run-01_dwi.json"),
+    ],
     md5_list=[
         "714d9dec914e29436e18a738ab8e34d9",
         "f2baee375baa0093048a8a981cf373a3",
