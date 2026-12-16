@@ -1,6 +1,7 @@
 import re
 import tomllib
 
+import numpy as np
 import numpy.testing as npt
 
 from dipy.workflows import templates
@@ -174,9 +175,51 @@ def test_apply_rules_follows_the_rules_of_this_run():
     npt.assert_equal(relaxed["status"], "PASS")
     npt.assert_equal(relaxed["broken"], [])
 
-    # a QC that failed to run has no measure and breaks no rule
+    # a QC that failed to run checks nothing, so its stage cannot go on
     error = apply_rules(
         qc=qc_result(error="boom", status="ERROR"), rules={"min_streamlines": 1}
     )
     npt.assert_equal(error["status"], "ERROR")
-    npt.assert_equal(error["broken"], [])
+    npt.assert_equal([r["rule"] for r in error["broken"]], ["qc_completed"])
+    npt.assert_equal(format_rule(result=error["broken"][0]), "qc_completed: no")
+    no_rules = apply_rules(qc=qc_result(error="boom", status="ERROR"), rules={})
+    npt.assert_equal(no_rules["broken"], [])
+
+
+def test_non_finite_measures_break_their_rule():
+    rules = {
+        "min_ndc": 0.4,
+        "max_scale": 1.3,
+        "min_scale": 0.7,
+        "max_short_fraction": 0.5,
+    }
+    qc = qc_result(
+        metrics=[
+            _metric(
+                name="NDC",
+                value=np.nan,
+                measures={
+                    "ndc": np.float64(np.nan),
+                    "scale": [1.0, np.inf, 0.9],
+                    "short_fraction": [],
+                },
+            )
+        ]
+    )
+    npt.assert_equal(qc["metrics"][0]["measures"]["ndc"], "nan")
+    results = {r["rule"]: r for r in apply_rules(qc=qc, rules=rules)["rules"]}
+
+    npt.assert_equal(results["min_ndc"]["ok"], False)
+    npt.assert_equal(
+        format_rule(result=results["min_ndc"]), "min_ndc: nan is not a finite number"
+    )
+    # the order of the values does not hide a non-finite one
+    for rule in ("max_scale", "min_scale"):
+        npt.assert_equal(results[rule]["value"], "inf")
+        npt.assert_equal(results[rule]["ok"], False)
+    reversed_scale = check_rules(
+        rules={"min_scale": 0.7}, measures={"scale": ["nan", 2.0]}
+    ) + check_rules(rules={"min_scale": 0.7}, measures={"scale": [2.0, "nan"]})
+    npt.assert_equal([r["ok"] for r in reversed_scale], [False, False])
+    # an empty sequence holds no measure
+    npt.assert_equal(results["max_short_fraction"]["ok"], None)

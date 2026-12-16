@@ -1235,7 +1235,8 @@ def _write_stage_qc(
 ):
     """Run the QC of a stage, check its hard rules and write its page.
 
-    Never raises: a QC or a page that cannot be written is logged.
+    Never raises: a QC or a page that cannot be written is logged, and a QC
+    or rule check that fails breaks the ``qc_completed`` rule.
 
     Parameters
     ----------
@@ -1261,14 +1262,12 @@ def _write_stage_qc(
 
     Returns
     -------
-    dict or None
+    dict
         QC result, with the hard rule checks under ``rules`` and ``broken``.
-        None if the QC could not be computed.
     """
     name = record["name"]
     index = stage_names.index(name) + 1
     reports_dir = os.path.join(io_config.get("out_dir", "."), "reports")
-    qc = None
     try:
         previous = report.load_stage_record(
             reports_dir=reports_dir, index=index, stage_name=name
@@ -1295,15 +1294,27 @@ def _write_stage_qc(
                 inputs=inputs,
                 io_config=io_config,
             )
-        if error is None and record.get("skipped") not in ("blocked", "optional"):
-            qc = apply_rules(
-                qc=qc,
-                rules=stage_rules(
-                    cli=record.get("cli", ""),
-                    config_rules=config_rules,
-                    stage_rules=stage_map[name].get("qc_rules"),
-                ),
+    except Exception:
+        logger.warning(f"QC of stage '{name}' failed:\n{traceback.format_exc()}")
+        qc = qc_result(error=traceback.format_exc(), status="ERROR")
+    if error is None and record.get("skipped") not in ("blocked", "optional"):
+        rules = stage_rules(
+            cli=record.get("cli", ""),
+            config_rules=config_rules,
+            stage_rules=stage_map[name].get("qc_rules"),
+        )
+        try:
+            qc = apply_rules(qc=qc, rules=rules)
+        except Exception:
+            logger.warning(
+                f"Could not check the QC rules of stage '{name}':\n"
+                f"{traceback.format_exc()}"
             )
+            qc = apply_rules(
+                qc=qc_result(error=traceback.format_exc(), status="ERROR"),
+                rules=rules,
+            )
+    try:
         page = report.write_stage_report(
             reports_dir=reports_dir,
             stage_names=stage_names,

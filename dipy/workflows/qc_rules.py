@@ -20,6 +20,7 @@ overridden by a ``qc_rules`` table inside a ``[[pipeline]]`` stage.
 """
 
 import copy
+import math
 
 _DENOISE_RULES = {
     "min_ssim": 0.80,
@@ -238,17 +239,27 @@ def stage_rules(*, cli, config_rules=None, stage_rules=None):
 
 
 def _extreme(*, value, rule):
-    """Value a ``min_`` or ``max_`` rule compares: the worst of a sequence."""
-    if isinstance(value, (list, tuple)):
-        return min(value) if rule.startswith("min_") else max(value)
-    return value
+    """Value a ``min_`` or ``max_`` rule compares: the worst of a sequence.
+
+    A non-finite value is the worst and comes back as text, such as
+    ``"nan"``; ``None`` when nothing was measured.
+    """
+    seq = value if isinstance(value, (list, tuple)) else [value]
+    values = [float(v) for v in seq if v is not None]
+    for v in values:
+        if not math.isfinite(v):
+            return str(v)
+    if not values:
+        return None
+    return min(values) if rule.startswith("min_") else max(values)
 
 
 def check_rules(*, rules, measures):
     """Check the measures of a stage against its hard rules.
 
     A rule whose measure was not computed, because the QC could not compute
-    it on this data, is reported as not checked and never fails.
+    it on this data, is reported as not checked and never fails. A NaN or
+    infinite measure breaks its ``min_`` or ``max_`` rule.
 
     Parameters
     ----------
@@ -266,15 +277,20 @@ def check_rules(*, rules, measures):
     results = []
     for rule, limit in rules.items():
         value = measures.get(rule_measure(rule=rule))
+        bound = rule.startswith(("min_", "max_"))
+        if bound and value is not None:
+            value = _extreme(value=value, rule=rule)
         if value is None:
             results.append({"rule": rule, "value": None, "limit": limit, "ok": None})
             continue
         if rule.startswith("required_"):
             missing = sorted(set(limit) - set(value))
             shown, ok = ", ".join(missing) or "none missing", not missing
-        elif rule.startswith(("min_", "max_")):
-            shown = _extreme(value=value, rule=rule)
-            ok = shown >= limit if rule.startswith("min_") else shown <= limit
+        elif bound:
+            shown = value
+            ok = not isinstance(value, str) and (
+                value >= limit if rule.startswith("min_") else value <= limit
+            )
         else:
             shown, ok = bool(value), bool(value)
         results.append({"rule": rule, "value": shown, "limit": limit, "ok": bool(ok)})
@@ -300,6 +316,8 @@ def format_rule(*, result):
     if rule.startswith("required_"):
         return f"{rule}: missing {value}"
     if rule.startswith(("min_", "max_")):
+        if isinstance(value, str):
+            return f"{rule}: {value} is not a finite number"
         if isinstance(value, float):
             value = f"{value:.4g}"
         sign = {
