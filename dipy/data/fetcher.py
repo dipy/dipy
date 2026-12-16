@@ -2081,6 +2081,51 @@ fetch_atlas_schaefer_2018 = _make_fetcher(
     data_size="~80MB",
 )
 
+fetch_qtab_dwi = _make_fetcher(
+    "fetch_qtab_dwi",
+    dipy_home / "qtab_dwi",
+    "https://s3.amazonaws.com/openneuro.org/ds004146/sub-0001/ses-01/dwi/",
+    [
+        "sub-0001_ses-01_dir-AP_run-01_dwi.nii.gz",
+        "sub-0001_ses-01_dir-AP_run-01_dwi.bval",
+        "sub-0001_ses-01_dir-AP_run-01_dwi.bvec",
+        "sub-0001_ses-01_dir-AP_run-01_dwi.json",
+        "sub-0001_ses-01_dir-PA_run-01_dwi.nii.gz",
+        "sub-0001_ses-01_dir-PA_run-01_dwi.bval",
+        "sub-0001_ses-01_dir-PA_run-01_dwi.bvec",
+        "sub-0001_ses-01_dir-PA_run-01_dwi.json",
+    ],
+    [
+        Path("sub-0001_ses-01_dir-AP_run-01_dwi.nii.gz"),
+        Path("sub-0001_ses-01_dir-AP_run-01_dwi.bval"),
+        Path("sub-0001_ses-01_dir-AP_run-01_dwi.bvec"),
+        Path("sub-0001_ses-01_dir-AP_run-01_dwi.json"),
+        Path("sub-0001_ses-01_dir-PA_run-01_dwi.nii.gz"),
+        Path("sub-0001_ses-01_dir-PA_run-01_dwi.bval"),
+        Path("sub-0001_ses-01_dir-PA_run-01_dwi.bvec"),
+        Path("sub-0001_ses-01_dir-PA_run-01_dwi.json"),
+    ],
+    md5_list=[
+        "714d9dec914e29436e18a738ab8e34d9",
+        "f2baee375baa0093048a8a981cf373a3",
+        "897964b480fc83682a7fec9a0ca5b85c",
+        "15363f00c55ac6291b3a896a3d722c1c",
+        "ff1cd6d00ec795384407b974cf37f34c",
+        "f2baee375baa0093048a8a981cf373a3",
+        "c5896042a47e7d4e8a78cc1a724bc7e3",
+        "28a71f0c14e09fa1844167b6fc944060",
+    ],
+    doc=(
+        "Download an opposite phase-encoding (AP and PA) multi-shell diffusion "
+        "MRI pair (23 volumes per polarity: 3 b0, 5 b=1000, 15 b=3000 s/mm^2; "
+        "2 mm isotropic) with BIDS JSON sidecars from subject sub-0001 "
+        "(ses-01, run-01) of the Queensland Twin Adolescent Brain (QTAB) "
+        "dataset (OpenNeuro ds004146, CC0). See Strike et al., Scientific Data "
+        "10, 195 (2023)."
+    ),
+    data_size="36 MB",
+)
+
 
 def fetch_disco_dataset(*, include_optional=False):
     """Download All DISCO datasets.
@@ -2127,6 +2172,8 @@ def get_fnames(*, name="small_64D", include_optional=False):
         - 'cb_2' two vectorized cingulum bundles
         - 'schaefer_2018_atlas' Schaefer 2018 parcellation atlas
           (400 parcels, 7 networks, 1mm resolution)
+        - 'qtab_dwi' opposite phase-encoding (AP and PA) multi-shell DWI pair
+          from OpenNeuro ds004146 (QTAB sub-0001, ses-01, run-01)
     include_optional : bool, optional
         If True, include optional datasets.
 
@@ -2429,6 +2476,15 @@ def get_fnames(*, name="small_64D", include_optional=False):
     if name == "schaefer_2018_atlas":
         fetch_atlas_schaefer_2018()
         return get_atlas_schaefer_2018()
+    if name == "qtab_dwi":
+        _, folder = fetch_qtab_dwi()
+        ap_nii = Path(folder) / "sub-0001_ses-01_dir-AP_run-01_dwi.nii.gz"
+        ap_bval = Path(folder) / "sub-0001_ses-01_dir-AP_run-01_dwi.bval"
+        ap_bvec = Path(folder) / "sub-0001_ses-01_dir-AP_run-01_dwi.bvec"
+        pa_nii = Path(folder) / "sub-0001_ses-01_dir-PA_run-01_dwi.nii.gz"
+        pa_bval = Path(folder) / "sub-0001_ses-01_dir-PA_run-01_dwi.bval"
+        pa_bvec = Path(folder) / "sub-0001_ses-01_dir-PA_run-01_dwi.bvec"
+        return ap_nii, ap_bval, ap_bvec, pa_nii, pa_bval, pa_bvec
 
 
 def read_qtdMRI_test_retest_2subjects():
