@@ -19,10 +19,15 @@ motion and the smooth intensity difference between the two acquisitions,
 and corrects the data with a mass-conserving pullback. The field is kept
 invertible for both acquisitions. See
 :ref:`sphx_glr_examples_built_preprocessing_susceptibility_correction_sucor.py`
-for the method on simulated data.
+for a Python walkthrough on real data.
 
-DIPY does not distribute an opposite-PE dataset, so the commands below use
-placeholder file names: use your own data.
+To try the commands below right away on a small opposite-PE multi-shell DWI
+pair (~36 MB, 23 volumes per polarity, with BIDS JSON sidecars from OpenNeuro
+``ds004146`` :footcite:p:`Strike2023`), fetch the ``qtab_dwi`` sample dataset::
+
+    dipy_fetch qtab_dwi
+
+The files are placed in ``~/.dipy/qtab_dwi/`` (or ``$DIPY_HOME/qtab_dwi/``).
 
 ---------------
 Diffusion MRI
@@ -30,9 +35,14 @@ Diffusion MRI
 
 Give the two DWI series, acquired with opposite PE polarity. The field is
 estimated from volume ``b0_ref`` (default 0, which should be a b0 in both
-series) and both series are corrected::
+series) and both series are corrected. Because ``qtab_dwi`` includes BIDS JSON
+sidecars next to the NIfTI files, ``dipy_correct_sucor`` reads the
+phase-encoding axis automatically::
 
-    dipy_correct_sucor dwi_AP.nii.gz dwi_PA.nii.gz --pe_axis 1 --out_dir sucor_output
+    dipy_correct_sucor \
+        ~/.dipy/qtab_dwi/sub-0001_ses-01_dir-AP_run-01_dwi.nii.gz \
+        ~/.dipy/qtab_dwi/sub-0001_ses-01_dir-PA_run-01_dwi.nii.gz \
+        --out_dir sucor_output
 
 With ``--bvalues_files_plus`` or ``--bvalues_files_minus``, the command checks
 that volume ``b0_ref`` of that series is a b0, and takes the first b0 of the
@@ -57,9 +67,14 @@ Eddy currents and motion
 With two full series, ``--eddy`` also corrects the eddy-current distortion and
 the motion of every volume. Give the b-values and b-vectors of each series::
 
-    dipy_correct_sucor dwi_AP.nii.gz dwi_PA.nii.gz --pe_axis 1 --eddy \
-        --bvalues_files_plus AP.bval --bvectors_files_plus AP.bvec \
-        --bvalues_files_minus PA.bval --bvectors_files_minus PA.bvec \
+    dipy_correct_sucor \
+        ~/.dipy/qtab_dwi/sub-0001_ses-01_dir-AP_run-01_dwi.nii.gz \
+        ~/.dipy/qtab_dwi/sub-0001_ses-01_dir-PA_run-01_dwi.nii.gz \
+        --eddy \
+        --bvalues_files_plus ~/.dipy/qtab_dwi/sub-0001_ses-01_dir-AP_run-01_dwi.bval \
+        --bvectors_files_plus ~/.dipy/qtab_dwi/sub-0001_ses-01_dir-AP_run-01_dwi.bvec \
+        --bvalues_files_minus ~/.dipy/qtab_dwi/sub-0001_ses-01_dir-PA_run-01_dwi.bval \
+        --bvectors_files_minus ~/.dipy/qtab_dwi/sub-0001_ses-01_dir-PA_run-01_dwi.bvec \
         --out_dir sucor_output
 
 The susceptibility field is estimated from the mean b0 of each series. Then
