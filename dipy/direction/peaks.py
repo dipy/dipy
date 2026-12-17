@@ -21,7 +21,7 @@ from dipy.reconst.recspeed import (
     remove_similar_vertices,
     search_descending,
 )
-from dipy.reconst.shm import sh_to_sf_matrix
+from dipy.reconst.shm import sh_basis_name, sh_to_sf_matrix
 from dipy.utils.deprecator import deprecated_params, warning_for_keywords
 
 
@@ -101,7 +101,17 @@ def peak_directions_nl(
 
 
 def _pam_from_attrs(
-    klass, sphere, peak_indices, peak_values, peak_dirs, gfa, qa, shm_coeff, B, odf
+    klass,
+    sphere,
+    peak_indices,
+    peak_values,
+    peak_dirs,
+    gfa,
+    qa,
+    shm_coeff,
+    B,
+    odf,
+    sh_basis,
 ):
     """
     Construct PeaksAndMetrics object (or subclass) from its attributes.
@@ -133,6 +143,8 @@ def _pam_from_attrs(
         coefficients.
     odf : ndarray
         The orientation distribution function on the sphere in each voxel.
+    sh_basis : str or None
+        Name of the spherical harmonic basis of ``shm_coeff``.
 
     Returns
     -------
@@ -148,6 +160,7 @@ def _pam_from_attrs(
     this_pam.shm_coeff = shm_coeff
     this_pam.B = B
     this_pam.odf = odf
+    this_pam.sh_basis = sh_basis
     return this_pam
 
 
@@ -164,6 +177,7 @@ class PeaksAndMetrics(EuDXDirectionGetter):
             self.shm_coeff,
             self.B,
             self.odf,
+            getattr(self, "sh_basis", None),
         )
 
 
@@ -289,6 +303,7 @@ def _peaks_from_model_parallel(
             )
         else:
             pam.odf = None
+        pam.sh_basis = pam_res[0].sh_basis
 
         # copy subprocesses pam to a single pam (memmaps)
         for i, (start_pos, end_pos) in enumerate(indices):
@@ -453,7 +468,8 @@ def peaks_from_model(
     -------
     pam : PeaksAndMetrics
         An object with ``gfa``, ``peak_directions``, ``peak_values``,
-        ``peak_indices``, ``odf``, ``shm_coeffs`` as attributes
+        ``peak_indices``, ``odf``, ``shm_coeffs`` and ``sh_basis`` (the name of the
+        SH basis of ``shm_coeffs``) as attributes
 
     References
     ----------
@@ -572,6 +588,7 @@ def peaks_from_model(
         shm_coeff if return_sh else None,
         B if return_sh else None,
         odf_array if return_odf else None,
+        sh_basis_name(sh_basis_type, legacy=legacy) if return_sh else None,
     )
 
 

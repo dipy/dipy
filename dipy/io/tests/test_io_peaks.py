@@ -26,6 +26,7 @@ def generate_default_pam(rng):
     pam.peak_values = np.zeros((10, 10, 10, 5))
     pam.peak_indices = np.zeros((10, 10, 10, 5))
     pam.shm_coeff = np.zeros((10, 10, 10, 45))
+    pam.sh_basis = "descoteaux07_legacy"
     pam.sphere = default_sphere
     pam.B = np.zeros((45, default_sphere.vertices.shape[0]))
     pam.total_weight = 0.5
@@ -160,6 +161,38 @@ def test_io_save_pam_error(tmp_path, rng=None):
     pam.odf = np.zeros((10, 10, 10, default_sphere.vertices.shape[0]))
 
 
+def test_io_peaks_sh_basis(tmp_path):
+    pam = niftis_to_pam(
+        affine=np.eye(4),
+        peak_dirs=np.zeros((2, 2, 2, 5, 3)),
+        peak_values=np.zeros((2, 2, 2, 5)),
+        peak_indices=np.zeros((2, 2, 2, 5)),
+        shm_coeff=np.zeros((2, 2, 2, 15)),
+        sh_basis="tournier19",
+        sphere=default_sphere,
+        B=np.zeros((15, default_sphere.vertices.shape[0])),
+        total_weight=0.5,
+        ang_thr=60,
+        gfa=np.zeros((2, 2, 2)),
+        qa=np.zeros((2, 2, 2, 5)),
+    )
+    npt.assert_equal(pam.sh_basis, "tournier19")
+    save_pam(tmp_path / "with_basis.pam5", pam)
+    npt.assert_equal(load_pam(tmp_path / "with_basis.pam5").sh_basis, "tournier19")
+
+    pam.sh_basis = None
+    save_pam(tmp_path / "default_basis.pam5", pam)
+    npt.assert_equal(
+        load_pam(tmp_path / "default_basis.pam5").sh_basis, "descoteaux07_legacy"
+    )
+
+    pam.shm_coeff = None
+    save_pam(tmp_path / "no_sh.pam5", pam)
+    loaded = load_pam(tmp_path / "no_sh.pam5")
+    npt.assert_equal(loaded.shm_coeff, None)
+    npt.assert_equal(loaded.sh_basis, None)
+
+
 def test_io_niftis_to_pam(tmp_path):
     pam = niftis_to_pam(
         affine=np.eye(4),
@@ -167,6 +200,7 @@ def test_io_niftis_to_pam(tmp_path):
         peak_values=np.zeros((10, 10, 10, 5)),
         peak_indices=np.zeros((10, 10, 10, 5)),
         shm_coeff=np.zeros((10, 10, 10, 45)),
+        sh_basis="descoteaux07_legacy",
         sphere=default_sphere,
         gfa=np.zeros((10, 10, 10)),
         B=np.zeros((45, default_sphere.vertices.shape[0])),
@@ -208,3 +242,22 @@ def test_tensor_to_pam(tmp_path):
     npt.assert_array_equal(pam.peak_dirs, pam2.peak_dirs)
     npt.assert_array_almost_equal(pam.peak_indices, pam2.peak_indices)
     del pam
+
+
+def test_tensor_to_pam_sh_basis(tmp_path):
+    pam = tensor_to_pam(
+        evals=np.ones((2, 2, 2, 3)),
+        evecs=np.tile(np.eye(3), (2, 2, 2, 1, 1)),
+        affine=np.eye(4),
+        shm_coeff=np.zeros((2, 2, 2, 15)),
+        sh_basis="tournier07",
+        sphere=default_sphere,
+        total_weight=0.5,
+        ang_thr=60,
+        gfa=np.zeros((2, 2, 2)),
+        qa=np.zeros((2, 2, 2, 3)),
+        B=np.zeros((15, default_sphere.vertices.shape[0])),
+        pam_file=tmp_path / "tt_basis.pam5",
+    )
+    npt.assert_equal(pam.sh_basis, "tournier07")
+    npt.assert_equal(load_pam(tmp_path / "tt_basis.pam5").sh_basis, "tournier07")

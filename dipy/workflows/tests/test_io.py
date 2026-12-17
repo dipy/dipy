@@ -800,6 +800,7 @@ def generate_random_pam():
     pam.peak_values = np.zeros((15, 15, 15, 5))
     pam.peak_indices = np.zeros((15, 15, 15, 5))
     pam.shm_coeff = np.zeros((15, 15, 15, 45))
+    pam.sh_basis = "descoteaux07_legacy"
     pam.sphere = default_sphere
     pam.B = np.zeros((45, default_sphere.vertices.shape[0]))
     pam.total_weight = 0.5

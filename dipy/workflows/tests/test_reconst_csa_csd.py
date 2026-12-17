@@ -245,6 +245,7 @@ def reconst_flow_core(tmp_path, flow, **kwargs):
         npt.assert_allclose(pam.peak_values, peaks_vals_data)
         npt.assert_allclose(pam.peak_indices, peaks_idx_data)
         npt.assert_allclose(pam.shm_coeff, shm_data)
+        npt.assert_equal(pam.sh_basis, "descoteaux07_legacy")
         npt.assert_allclose(pam.gfa, gfa_data)
 
         bvals, bvecs = read_bvals_bvecs(bval_path, bvec_path)
