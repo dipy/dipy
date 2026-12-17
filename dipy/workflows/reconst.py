@@ -1107,7 +1107,7 @@ class ReconstCSDFlow(Workflow):
         roi_center : variable int, optional
             Center of ROI in data. If center is None, it is assumed that it is
             the center of the volume with shape `data.shape[:3]`.
-        roi_radii : int or array-like, optional
+        roi_radii : variable int, optional
             radii of cuboid ROI in voxels.
         fa_thr : float, optional
             FA threshold for calculating the response function.

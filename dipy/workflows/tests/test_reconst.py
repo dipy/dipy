@@ -13,6 +13,7 @@ from dipy.io.peaks import load_pam
 from dipy.reconst.shm import descoteaux07_legacy_msg, sph_harm_ind_list
 from dipy.sims.voxel import multi_tensor
 from dipy.utils.optpkg import optional_package
+from dipy.workflows.base import IntrospectiveArgumentParser
 from dipy.workflows.reconst import (
     ReconstForceFlow,
     ReconstForecastFlow,
@@ -56,6 +57,38 @@ def test_reconst_rumba(tmp_path):
             category=PendingDeprecationWarning,
         )
         reconst_flow_core(tmp_path, ReconstRUMBAFlow, n_iter=2)
+
+
+def test_reconst_rumba_roi_radii(tmp_path):
+    parser = IntrospectiveArgumentParser()
+    parser.add_workflow(ReconstRUMBAFlow())
+    for cli, expected in ((["2"], [2]), (["2", "2", "1"], [2, 2, 1])):
+        args = parser.parse_args(["dwi", "bval", "bvec", "mask", "--roi_radii", *cli])
+        npt.assert_equal(args.roi_radii, expected)
+
+    data_path, bval_path, bvec_path = get_fnames(name="small_64D")
+    volume, affine = load_nifti(data_path)
+    mask_path = tmp_path / "mask.nii.gz"
+    save_nifti(mask_path, np.ones(volume.shape[:3], dtype=np.uint8), affine)
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=descoteaux07_legacy_msg,
+            category=PendingDeprecationWarning,
+        )
+        ReconstRUMBAFlow().run(
+            data_path,
+            bval_path,
+            bvec_path,
+            mask_path,
+            roi_radii=[2],
+            sh_order_max=4,
+            n_iter=2,
+            parallel=False,
+            sphere_name="repulsion100",
+            out_dir=tmp_path,
+        )
+    npt.assert_(any(tmp_path.glob("peaks.pam5")))
 
 
 @pytest.mark.skipif(not has_sklearn, reason="Requires sklearn")
