@@ -18,6 +18,7 @@ from dipy.stats.analysis import (
     estimate_length_scales,
     fit_grid_lmm,
     hierarchical_fdr,
+    lmm_group_pvalues,
 )
 from dipy.testing import assert_true
 from dipy.testing.decorators import set_random_number_generator
@@ -80,8 +81,8 @@ def test_stats(tmp_path):
 
 
 @pytest.mark.skipif(
-    not have_pandas or not have_statsmodels or not have_tables or not have_matplotlib,
-    reason="Requires Pandas, StatsModels and PyTables",
+    not have_pandas or not have_tables or not have_matplotlib,
+    reason="Requires Pandas, PyTables and matplotlib",
 )
 @set_random_number_generator()
 def test_buan_bundle_profiles(tmp_path, rng=None):
@@ -134,8 +135,8 @@ def test_buan_bundle_profiles(tmp_path, rng=None):
 
 
 @pytest.mark.skipif(
-    not have_pandas or not have_statsmodels or not have_tables or not have_matplotlib,
-    reason="Requires Pandas, StatsModels, PyTables, and matplotlib",
+    not have_pandas or not have_tables or not have_matplotlib,
+    reason="Requires Pandas, PyTables and matplotlib",
 )
 @set_random_number_generator()
 def test_bundle_analysis_tractometry_flow(tmp_path, rng=None):
@@ -207,33 +208,22 @@ def test_bundle_analysis_tractometry_flow(tmp_path, rng=None):
 
 
 @pytest.mark.skipif(
-    not have_pandas or not have_statsmodels or not have_tables or not have_matplotlib,
-    reason="Requires Pandas, StatsModels, PyTables, and matplotlib",
+    not have_pandas or not have_tables or not have_matplotlib,
+    reason="Requires Pandas, PyTables and matplotlib",
 )
 def test_linear_mixed_models_flow(tmp_path):
     out_dir = tmp_path / "output"
     os.mkdir(out_dir)
 
-    d = {
-        "disk": [1, 2, 3, 4, 5, 1, 2, 3, 4, 5] * 10,
-        "fa": [0.21, 0.234, 0.44, 0.44, 0.5, 0.23, 0.55, 0.34, 0.76, 0.34] * 10,
-        "subject": [
-            "10001",
-            "10001",
-            "10001",
-            "10001",
-            "10001",
-            "20002",
-            "20002",
-            "20002",
-            "20002",
-            "20002",
-        ]
-        * 10,
-        "group": [0, 0, 0, 0, 0, 1, 1, 1, 1, 1] * 10,
-    }
-
-    df = pd.DataFrame(data=d)
+    rng = np.random.default_rng(0)
+    subject = np.repeat(np.arange(8), 50)
+    group = (subject >= 4).astype(int)
+    disk = np.tile(np.arange(1, 6), 80)
+    fa = 0.5 + 0.1 * group + rng.normal(scale=0.03, size=8)[subject]
+    fa += rng.normal(scale=0.05, size=fa.size)
+    df = pd.DataFrame(
+        {"disk": disk, "fa": fa, "subject": subject.astype(str), "group": group}
+    )
     store = pd.HDFStore(Path(out_dir) / "temp_fa.h5")
     store.append("fa", df, data_columns=True)
     store.close()
@@ -247,7 +237,13 @@ def test_linear_mixed_models_flow(tmp_path):
 
     lmm_flow.run(input_path, no_disks=5, out_dir=out_dir2)
 
-    assert_true(Path(Path(out_dir2) / "temp_fa_pvalues.npy").exists())
+    pvalues = np.load(Path(out_dir2) / "temp_fa_pvalues.npy")
+    expected = lmm_group_pvalues(fa, group, subject, disk - 1, n_segments=5)
+    npt.assert_allclose(pvalues, expected)
+    assert np.all((pvalues > 0) & (pvalues < 0.05))
+    npt.assert_allclose(
+        np.load(Path(out_dir2) / "temp_fa_pvalues_log.npy"), -np.log10(pvalues)
+    )
     assert_true(Path(Path(out_dir2) / "temp_fa.png").exists())
 
     # test error
@@ -340,8 +336,8 @@ def test_bundle_analysis_tractometry_flow_single_subject(tmp_path, rng=None):
 
 
 @pytest.mark.skipif(
-    not have_pandas or not have_statsmodels or not have_tables or not have_matplotlib,
-    reason="Requires Pandas, StatsModels, PyTables, and matplotlib",
+    not have_pandas or not have_tables or not have_matplotlib,
+    reason="Requires Pandas, PyTables and matplotlib",
 )
 @set_random_number_generator()
 def test_bundle_shape_analysis_flow(tmp_path, rng=None):
@@ -404,6 +400,10 @@ def test_bundle_shape_analysis_flow(tmp_path, rng=None):
     sm_flow.run(sub, out_dir=out_dir)
 
     assert_true(Path(Path(out_dir) / "temp.npy").exists())
+    ba_matrix = np.load(Path(out_dir) / "temp.npy")
+    npt.assert_equal(ba_matrix.shape, (2, 2))
+    npt.assert_array_equal(ba_matrix, ba_matrix.T)
+    npt.assert_array_equal(np.diag(ba_matrix), [1.0, 1.0])
 
 
 def _save_spectra_bundle(path, reference, *, seed=0, n_lines=60):

@@ -1203,7 +1203,7 @@ class SymmetricDiffeomorphicRegistration(DiffeomorphicRegistration):
             inversion, and image warping. If None, use DIPY's default OpenMP
             thread count. This respects OMP_NUM_THREADS when set; otherwise,
             all available threads are used. Negative values follow
-            ``dipy.utils.omp.determine_num_threads`` (``-1`` uses all
+            ``dipy.accel.omp.determine_num_threads`` (``-1`` uses all
             available cores).
         """
         super().__init__(metric=metric)

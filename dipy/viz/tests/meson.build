@@ -1,9 +1,11 @@
 python_sources = [
   '__init__.py',
+  'test_actor.py',
   'test_gmem.py',
   'test_horizon.py',
   'test_plotting.py',
   'test_regtools.py',
+  'test_streamline.py',
   ]
 
 

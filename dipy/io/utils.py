@@ -3,6 +3,7 @@
 import enum
 import numbers
 from pathlib import Path
+import warnings
 
 import nibabel as nib
 from nibabel import Nifti1Image
@@ -396,7 +397,9 @@ def get_reference_info(reference):
             header = nib.streamlines.load(reference, lazy_load=True).header
             is_trk = True
         elif ext == ".trx":
-            header = trx_file_memmap.load(reference).header
+            trx_obj = trx_file_memmap.load(reference)
+            header = trx_obj.header
+            trx_obj.close()
             is_trx = True
     elif isinstance(reference, trx_file_memmap.TrxFile):
         header = reference.header
@@ -584,9 +587,20 @@ def save_buan_profiles_hdf5(fname, dt, *, key=None):
     if key is None:
         key, _ = split_filename_extension(fname)
 
-    store = pd.HDFStore(filename_hdf5, complevel=9)
-    store.append(key, df, data_columns=True, complevel=9)
-    store.close()
+    # Building PyTables indexes on every column and zlib level 9 dominated the
+    # BUAN runtime; queries on data columns still work without the indexes and
+    # zlib level 1 gives a similar file size for these integer-heavy tables.
+    # pandas stores its table metadata (column lists) as pickled PyTables
+    # attributes, which PyTables >= 3.12 flags on every write; the pickled
+    # values are pandas' own metadata, not user data.
+    with (
+        warnings.catch_warnings(),
+        pd.HDFStore(filename_hdf5, complevel=1, complib="zlib") as store,
+    ):
+        warnings.filterwarnings(
+            "ignore", message="serializing objects with pickle", category=Warning
+        )
+        store.append(key, df, data_columns=True, index=False)
 
 
 @warning_for_keywords()

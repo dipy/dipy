@@ -3,5 +3,5 @@
 General bibliography
 ====================
 
-.. bibliography:: ./../references.bib
+.. bibliography:: ./../../dipy/data/files/references.bib
    :all:

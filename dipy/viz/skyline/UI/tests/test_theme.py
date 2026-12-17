@@ -1,13 +1,16 @@
+import hashlib
+
 import pytest
 
 from dipy.utils.optpkg import optional_package
 
-_, has_fury, _ = optional_package("fury", min_version="2.0.0")
+_, has_fury, _ = optional_package("fury", min_version="2.2.0")
 if not has_fury:
-    pytest.skip("Requires fury>=2.0.0", allow_module_level=True)
+    pytest.skip("Requires fury>=2.2.0", allow_module_level=True)
 else:
     from PIL import Image
 
+    from dipy.utils.assets import ASSET_SHA256
     from dipy.viz.skyline.UI import theme
 
 
@@ -125,10 +128,10 @@ def test_fonts_are_downloaded_and_non_empty():
     assert theme.FONT_AWESOME.stat().st_size > 0
 
 
-def test_logos_are_downloaded_and_resized():
+def test_logo_is_kept_as_downloaded_and_small_logo_is_resized():
     assert theme.LOGO.is_file()
     assert theme.LOGO_SMALL.is_file()
-    with Image.open(theme.LOGO) as logo:
-        assert logo.size == (48, 48)
+    digest = hashlib.sha256(theme.LOGO.read_bytes()).hexdigest()
+    assert digest == ASSET_SHA256["dipy-skyline/images/dipy-logo.png"]
     with Image.open(theme.LOGO_SMALL) as logo_small:
         assert logo_small.size == (32, 32)

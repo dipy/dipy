@@ -2,15 +2,23 @@
 
 import os
 
+import nibabel as nib
 import numpy as np
 import pytest
 
+from dipy.desktop.environment import missing_viz_requirements
 from dipy.io.image import save_nifti
+from dipy.io.stateful_tractogram import Space, StatefulTractogram
+from dipy.io.streamline import save_tractogram
 from dipy.utils.optpkg import optional_package
 
-_, has_fury_v2, _ = optional_package("fury", min_version="2.0.0")
-if not has_fury_v2:
-    pytest.skip("Requires fury>=2.0.0", allow_module_level=True)
+_, has_fury_v2, _ = optional_package("fury", min_version="2.2.0")
+missing_viewer_packages = missing_viz_requirements()
+if not has_fury_v2 or missing_viewer_packages:
+    pytest.skip(
+        "Requires fury>=2.2.0 and the Skyline viewer packages",
+        allow_module_level=True,
+    )
 else:
     from PIL import Image
 
@@ -55,3 +63,31 @@ def test_skyline_flow_captures_offscreen(tmp_path, stealth, dipy_value):
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
+
+
+@pytest.mark.parametrize(
+    "streamlines_as_tubes, line_type", [(False, "Line"), (True, "Tube")]
+)
+def test_skyline_flow_default_renders_lines(tmp_path, streamlines_as_tubes, line_type):
+    reference = nib.Nifti1Image(np.zeros((4, 4, 4), dtype=np.float32), np.eye(4))
+    streamlines = [
+        np.array([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [2.0, 2.0, 2.0]]),
+        np.array([[0.0, 1.0, 0.0], [1.0, 2.0, 1.0], [2.0, 3.0, 2.0]]),
+    ]
+    tract_path = tmp_path / "tracts.trk"
+    save_tractogram(
+        StatefulTractogram(streamlines, reference, Space.RASMM),
+        str(tract_path),
+        bbox_valid_check=False,
+    )
+
+    viewer = SkylineFlow().run(
+        [str(tract_path)],
+        streamlines_as_tubes=streamlines_as_tubes,
+        stealth=True,
+        out_dir=str(tmp_path),
+        out_stealth_png="tracts.png",
+    )
+
+    (tractogram,) = viewer._tractogram_visualizations
+    assert tractogram._line_type == line_type

@@ -15,9 +15,7 @@ from dipy.viz.skyline.UI.theme import (
     WINDOW_THEME,
 )
 
-imgui_bundle, has_imgui, _ = optional_package(
-    "imgui_bundle", min_version="1.92.600", max_version="1.92.801"
-)
+imgui_bundle, has_imgui, _ = optional_package("imgui_bundle", min_version="1.93.0")
 if has_imgui:
     imgui = imgui_bundle.imgui
     hello_imgui = imgui_bundle.hello_imgui
@@ -236,8 +234,8 @@ def open_confirmation_dialog(
         Body text shown inside the modal.
     okay_text : str, optional
         Label for the confirm button.
-    cancel_text : str, optional
-        Label for the dismiss button.
+    cancel_text : str or None, optional
+        Label for the dismiss button; None shows only the confirm button.
 
     Returns
     -------
@@ -254,11 +252,9 @@ def open_confirmation_dialog(
     if opened:
         imgui.text(message)
         style = imgui.get_style()
-        button_width = (
-            imgui.calc_text_size(okay_text).x
-            + imgui.calc_text_size(cancel_text).x
-            + (style.frame_padding.x * 2.0)
-        )
+        button_width = imgui.calc_text_size(okay_text).x + (style.frame_padding.x * 2.0)
+        if cancel_text is not None:
+            button_width += imgui.calc_text_size(cancel_text).x
         window_width = imgui.get_window_width()
         imgui.push_style_color(imgui.Col_.button, imgui.get_color_u32(THEME["primary"]))
         imgui.push_style_color(
@@ -269,10 +265,11 @@ def open_confirmation_dialog(
         if imgui.button(okay_text):
             state = "okay"
             imgui.close_current_popup()
-        imgui.same_line(0, 8)
-        if imgui.button(cancel_text):
-            state = "cancel"
-            imgui.close_current_popup()
+        if cancel_text is not None:
+            imgui.same_line(0, 8)
+            if imgui.button(cancel_text):
+                state = "cancel"
+                imgui.close_current_popup()
         imgui.pop_style_color(2)
         imgui.end_popup()
     imgui.pop_style_color(1)
@@ -564,7 +561,7 @@ def render_section_header(
     is_close : bool
         True if the user clicked remove this frame.
     is_changed : bool
-        True if the header body area triggered an open transition.
+        True if the header body selected the visualization this frame.
     """
     imgui.push_id(label)
 
@@ -720,7 +717,6 @@ def render_section_header(
         is_open = not is_open
     elif imgui.is_item_clicked():
         is_changed = True
-        is_open = True
 
     imgui.pop_id()
     return is_open, is_visible, is_close, is_changed
@@ -1125,13 +1121,13 @@ def segmented_switch(label, options, value, *, width=0, height=28):
         is_selected = option == current_value
         if is_selected:
             if count == 1:
-                corner_flags = imgui.ImDrawFlags_.round_corners_all
+                corner_flags = imgui.ImDrawFlags_.round_all
             elif idx == 0:
-                corner_flags = imgui.ImDrawFlags_.round_corners_left
+                corner_flags = imgui.ImDrawFlags_.round_left
             elif idx == count - 1:
-                corner_flags = imgui.ImDrawFlags_.round_corners_right
+                corner_flags = imgui.ImDrawFlags_.round_right
             else:
-                corner_flags = imgui.ImDrawFlags_.round_corners_none
+                corner_flags = imgui.ImDrawFlags_.round_none
             draw_list.add_rect_filled(
                 segment_start,
                 segment_end,

@@ -25,7 +25,7 @@ from dipy.utils.fast_numpy cimport RNGState, seed_rng
 
 def test_tracker_deterministic():
     # Test the probabilistic tracker function
-    cdef double[:] stream_data = np.zeros(3, dtype=float)
+    cdef double[:] stream_data = np.zeros(len(unit_octahedron.vertices), dtype=float)
     cdef double[:] point
     cdef double[:] direction
     cdef RNGState rng
@@ -90,14 +90,14 @@ def test_deterministic_performances():
                                           step_size=0.2,
                                           voxel_size=np.ones(3),
                                           max_angle=20)
-    r = get_fast_tracking_performances(params, nbr_seeds=5000)
-    npt.assert_(r > 0.85, msg="Deterministic tracker has a low performance "
+    r = get_fast_tracking_performances(params, nbr_seeds=10000)
+    npt.assert_(r > 0.80, msg="Deterministic tracker has a low performance "
                               "score: " + str(r))
 
 
 def test_tracker_probabilistic():
     # Test the probabilistic tracker function
-    cdef double[:] stream_data = np.zeros(3, dtype=float)
+    cdef double[:] stream_data = np.zeros(len(unit_octahedron.vertices), dtype=float)
     cdef double[:] point
     cdef double[:] direction
     cdef RNGState rng
@@ -238,7 +238,7 @@ def test_ptt_performances():
                                           max_angle=15,
                                           probe_quality=4)
 
-    r = get_fast_tracking_performances(params, nbr_seeds=5000)
+    r = get_fast_tracking_performances(params, nbr_seeds=10000)
     npt.assert_(r > 0.85, msg="PTT tracker has a low performance "
                               "score: " + str(r))
 

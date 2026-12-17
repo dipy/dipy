@@ -13,12 +13,12 @@ from dipy.viz.skyline.UI.elements import render_section_header
 from dipy.viz.skyline.UI.theme import LOGO_SMALL
 
 fury_trip_msg = (
-    "Skyline requires Fury version 2.0.0 or higher."
-    " Please upgrade Fury by `pip install -U fury --pre` to use Skyline."
+    "Skyline requires Fury version 2.2.0 or higher."
+    " Please upgrade Fury by `pip install -U fury` to use Skyline."
 )
 fury, has_fury_v2, _ = optional_package(
     "fury",
-    min_version="2.0.0",
+    min_version="2.2.0",
     trip_msg=fury_trip_msg,
 )
 
@@ -31,9 +31,7 @@ else:
     Image = fury
     glfw = fury
 
-imgui_bundle, has_imgui, _ = optional_package(
-    "imgui_bundle", min_version="1.92.600", max_version="1.92.801"
-)
+imgui_bundle, has_imgui, _ = optional_package("imgui_bundle", min_version="1.93.0")
 if has_imgui:
     imgui = imgui_bundle.imgui
 
@@ -383,6 +381,35 @@ class Visualization:
         return self.name
 
 
+def _keep_drawing(show_m):
+    """Draw continuously and skip re-entrant draws (stopgap until FURY re-arms draws).
+
+    "continuous" survives frames cancelled by wgpu (``DrawCancelled``, e.g. macOS
+    occlusion); the guard stops a native file dialog's nested event loop from
+    starting a second ImGui frame inside the first.
+
+    Parameters
+    ----------
+    show_m : ShowManager
+        Manager modified in place.
+    """
+    show_m.window.set_update_mode("continuous")
+    draw_function = show_m._draw_function
+    drawing = False
+
+    def draw_once():
+        nonlocal drawing
+        if drawing:
+            return
+        drawing = True
+        try:
+            draw_function()
+        finally:
+            drawing = False
+
+    show_m._draw_function = draw_once
+
+
 def create_window(
     *,
     visualizer_type="standalone",
@@ -403,7 +430,7 @@ def create_window(
         - "standalone": a standalone window with full interactivity.
         - "gui": a Qt-based GUI window.
         - "jupyter": an inline Jupyter notebook visualizer.
-        - "stealth": an offscreen visualizer without GUI or corner axes gizmo.
+        - "stealth": an offscreen visualizer without GUI.
     size : tuple of int, optional
         Window size in pixels as ``(width, height)``.
     screen_config : list, optional
@@ -427,6 +454,9 @@ def create_window(
     Successful window creation sets ``FURY_OFFSCREEN`` to ``1`` for stealth
     or removes the key otherwise. Direct callers must restore their own
     previous environment value or absence.
+
+    Non-stealth windows use the "continuous" update mode so a frame cancelled by the GPU
+    surface (for example while occluded on macOS) cannot stop redraws.
     """
     if visualizer_type == "standalone":
         window_type = "default"
@@ -453,14 +483,14 @@ def create_window(
             imgui=True,
             imgui_draw_function=lambda: None,
         )
+        # This is until the next FURY release, which will rearm the draw automatically on cancelled frames.
+        _keep_drawing(show_m)
         if window_type == "default":
             with Image.open(LOGO_SMALL) as img:
                 img = img.convert("RGBA")
                 glfw.set_window_icon(show_m.window._window, 1, [(img)])
                 glfw.poll_events()
                 img.close()
-        if hasattr(show_m, "show_axes_gizmo"):
-            show_m.show_axes_gizmo(labels=["L", "R", "P", "A", "S", "I"])
         logger.info(
             "Created visualizer currently assumes Neurological convention for axes."
         )
@@ -478,3 +508,54 @@ def create_window(
     else:
         os.environ.pop("FURY_OFFSCREEN", None)
     return show_m
+
+
+def set_drop_callback(show_m, callback):
+    """Call a function with the paths of files dropped on a standalone window.
+
+    Parameters
+    ----------
+    show_m : ShowManager
+        Window created by ``create_window`` with ``visualizer_type="standalone"``.
+    callback : callable
+        Called as ``callback(paths)`` with the list of dropped paths, from the
+        render loop. Replaces a previous callback.
+    """
+    glfw.set_drop_callback(
+        show_m.window._window, lambda _window, paths: callback(paths)
+    )
+
+
+def focus_window(show_m):
+    """Bring a standalone Skyline window to the front.
+
+    Parameters
+    ----------
+    show_m : ShowManager
+        Window created by ``create_window`` with ``visualizer_type="standalone"``.
+
+    Notes
+    -----
+    A minimized window is restored first. The operating system may refuse to
+    give the focus to a window of a process that is not in the foreground.
+    """
+    handle = show_m.window._window
+    if glfw.get_window_attrib(handle, glfw.ICONIFIED):
+        glfw.restore_window(handle)
+    glfw.focus_window(handle)
+
+
+def is_window_focused(show_m):
+    """Tell whether a standalone Skyline window has the keyboard focus.
+
+    Parameters
+    ----------
+    show_m : ShowManager
+        Window created by ``create_window`` with ``visualizer_type="standalone"``.
+
+    Returns
+    -------
+    bool
+        True when the window is the one the user is typing in.
+    """
+    return bool(glfw.get_window_attrib(show_m.window._window, glfw.FOCUSED))

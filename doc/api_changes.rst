@@ -28,6 +28,180 @@ DIPY 1.13.0 changes
 
       from dipy.utils.deprecator import warning_for_keywords
 
+- ``dipy.utils.parallel``, ``dipy.utils.multiproc`` and ``dipy.utils.omp`` moved
+  to ``dipy.accel.parallel``, ``dipy.accel.multiproc`` and ``dipy.accel.omp``.
+  Their public functions still resolve from the old modules, but using them raises
+  a ``DeprecationWarning`` and the old modules are removed in 1.15. Cython code
+  must ``cimport`` ``set_num_threads`` and ``restore_default_num_threads`` from
+  ``dipy.accel.omp``::
+
+      from dipy.utils.parallel import paramap  # deprecated
+
+  becomes::
+
+      from dipy.accel.parallel import paramap
+
+- ``dipy.viz`` requires FURY 2.2.0 or later (it accepted FURY 0.10 to 0.12 before).
+  ``dipy.viz.actor`` re-exports FURY's ``actor`` module and ``dipy.viz.colormap``
+  re-exports the public functions of ``fury.colormap``, so use FURY's ``scalar_bar``,
+  ``create_colormap(hsv_range=)`` and ``contour_from_roi``. ``contour_from_roi`` draws
+  the blocky voxel surface unless you pass ``iterations`` (for example
+  ``iterations=20``) to smooth it.
+
+**Align**
+
+- ``dipy.align.reslice.reslice`` now takes ``new_zooms`` as an optional
+  keyword-only argument. If omitted, an isotropic voxel size that preserves the
+  original voxel volume is picked by the new
+  ``dipy.align.reslice.isotropic_voxel_size``. Passing ``new_zooms`` positionally
+  keeps working and warns until 2.0.0::
+
+      reslice(data, affine, zooms, (2, 2, 2))  # warns
+
+  becomes::
+
+      reslice(data, affine, zooms, new_zooms=(2, 2, 2))
+
+**Denoise**
+
+- ``genpca``, ``localpca`` and ``mppca`` take a new ``num_threads`` keyword. The
+  default ``'eig'`` method on real-valued data runs a multithreaded kernel.
+
+- With a ``mask``, every patch overlapping the mask is processed, so voxels inside
+  the mask get the same values as without a mask. Results near the mask border
+  differ from previous releases. Any non-zero mask value counts as inside.
+
+- ``genpca``, ``localpca`` and ``mppca`` raise a ``ValueError`` when ``mask``
+  does not match the spatial shape of ``arr``. Previous releases failed later
+  with an ``IndexError`` or silently used a mask of the wrong shape.
+
+- The multithreaded kernel computes the eigenvalues with LAPACK routines other
+  than those behind ``scipy.linalg.eigh``, so denoised values and estimated
+  noise differ from previous releases by floating-point round-off. Negative
+  eigenvalues, which are round-off, are treated as zeros when estimating the
+  noise variance.
+
+- ``threadpoolctl>=3.5.0`` is a new required dependency. It limits BLAS to one
+  thread inside the multithreaded kernel.
+
+- ``gibbs_removal`` processes stacks of slices at once, and ``num_processes``
+  now sets a number of threads instead of child processes. Results do not depend
+  on ``num_processes``; with some SciPy builds they differ from previous releases
+  by floating-point round-off. It no longer sets the global ``multiprocessing``
+  start method to ``'spawn'``.
+
+- ``gibbs_removal`` corrects unsigned integer data (e.g. ``uint16``) in floating
+  point. Previous releases computed its differences in unsigned arithmetic, which
+  wrapped around and returned corrupted values.
+
+- ``gibbs_removal`` raises ``ValueError`` when an image is smaller than
+  ``n_points + 1`` along an in-plane axis. Previous releases failed with an
+  ``IndexError`` or, for 2-pixel images, ran without error.
+
+- ``gibbs_removal`` takes a ``device`` keyword: ``'auto'`` (default), ``'cpu'``
+  or ``'webgpu'``. ``'auto'`` runs the correction on the GPU through WebGPU when
+  the ``wgpu`` package finds one and the images are real with at most 512 voxels
+  per side, in single precision. Results then differ slightly from previous
+  releases: float32 rounding can change the sub-voxel shift picked for a few
+  voxels. Pass ``device='cpu'`` for the previous results.
+
+**Workflows**
+
+- ``dipy_denoise_mppca``, ``dipy_denoise_lpca`` and ``dipy_denoise`` take
+  ``--mask_files`` and ``--num_threads``. Voxels outside the mask keep their
+  original values. The workflow exits with an error when the number of mask
+  files differs from the number of input volumes, or when a mask does not match
+  the spatial shape of its input volume.
+
+- ``dipy_gibbs_ringing`` takes ``--device`` (``auto``, ``cpu`` or ``webgpu``),
+  as ``gibbs_removal``. The default ``auto`` uses a GPU when one is available;
+  pass ``--device cpu`` for the results of previous releases.
+
+- ``dipy_reslice`` (``ResliceFlow``) changed how it picks the voxel size when
+  ``--new_vox_size`` is not given. The old rule interpolated between the two
+  largest voxel edges and halved any result above 2 mm, which could upsample
+  isotropic data (2.5 mm became 1.25 mm, 8x more voxels). The new rule keeps the
+  original voxel volume: 1x1x3 mm gives 1.5 mm, 0.1x0.1x0.2 mm gives 0.125 mm and
+  isotropic input is left untouched. Outputs of scripts relying on the automatic
+  size will differ; pass ``--new_vox_size`` to keep a fixed resolution.
+
+- The ``vox_factor`` parameter of ``ResliceFlow.run`` (``--vox_factor``) is
+  deprecated since 1.13.0, ignored, and removed in 1.15.0.
+
+- ``dipy_convert_tensors`` (``ConvertTensorsFlow``) now reorients the tensors
+  with the image affine: MRtrix3 tensors are in world space, DIPY and ANTs
+  tensors in the voxel frame, FSL tensors in the voxel frame with the first axis
+  flipped when the affine determinant is positive. Outputs differ from previous
+  releases for ``mrtrix`` with oblique or non-RAS images, and for ``fsl`` with a
+  positive affine determinant.
+
+- ``ResliceFlow.run`` options after ``input_files`` are now keyword-only. Passing
+  them positionally from Python keeps working and warns until 2.0.0. The command
+  line is unchanged.
+
+- The ``out_`` prefix is now reserved for output paths in every workflow: a
+  parameter that is not a path must not use it. Consequently, ``out_extension``
+  of ``ConcatenateTractogramFlow.run`` (``dipy_concatenate_tractograms
+  --out_extension``) is renamed to ``extension``. The old name keeps working
+  until 1.15.0: called from Python it warns with ``ArgsDeprecationWarning``, and on
+  the command line it logs a deprecation warning to the console naming the new
+  option::
+
+      dipy_concatenate_tractograms t1.trk t2.trk --out_extension trk
+
+  becomes::
+
+      dipy_concatenate_tractograms t1.trk t2.trk --extension trk
+
+  ``ConcatenateTractogramFlow.last_generated_outputs`` no longer reports an
+  ``out_extension`` entry holding a path that is never written, and its
+  overwrite check now looks at the tractogram it really writes,
+  ``<out_tractogram>.<extension>``. Previously the check guarded the
+  extension-less name, so an existing output was overwritten without
+  ``--force``.
+
+- ``IntrospectiveArgumentParser.add_workflow`` gained the keyword-only parameter
+  ``pinned=None``, the argument values a command line fixes, such as ``method`` for
+  ``dipy_fit_opdt``. The ``-h`` epilog of every ``dipy_*`` command now lists the
+  references cited by the library code the workflow uses, in place of the raw
+  ``.. footbibliography::`` directive; ``pinned`` leaves out the references of the
+  branches those values rule out. Existing calls keep working unchanged. The Methods
+  section of the ``dipy_auto`` report lists the same references for the stages run.
+
+- ``dipy_lmm`` (``LinearMixedModelsFlow``) no longer uses ``statsmodels``. The
+  model ``metric ~ group + (1 | subject)`` is now fitted by
+  ``dipy.stats.analysis.lmm_group_pvalues``, a REML solver that converges further
+  than the default ``statsmodels`` ``MixedLM.fit()``, so the saved p-values change
+  slightly (up to 0.4 in -log10 p on flat likelihoods). It raises ``ValueError``
+  when a disk has fewer than two subjects in either group, where ``statsmodels``
+  returned 0 or NaN. Points with a NaN value are still dropped. A disk where
+  the metric has no residual variance (e.g. a constant metric) gets a NaN
+  p-value, and the other disks are still fitted. When the subject variance is estimated at zero and the joint Hessian is not positive
+  definite, the standard error of the group effect comes from the fixed
+  effects alone: ``statsmodels`` could return p-values such as 1e-40 there.
+
+- ``dipy_BS`` (``BundleShapeAnalysis``) clusters each bundle once. Its matrices
+  are exactly symmetric, with a diagonal of 1 for non-empty bundles and rows and
+  columns of 0 for empty bundles, and they are no longer recomputed with a new
+  random clustering for every pair.
+
+- HDF5 files written by ``dipy_ba`` (``save_buan_profiles_hdf5``) have no
+  PyTables column indexes and use zlib level 1 compression. ``where=`` queries
+  still work.
+
+**Stats**
+
+- ``dipy.stats.analysis.buan_profile`` takes a new keyword-only ``assignment``
+  argument: the ``(dist, indx)`` output of ``assignment_map``, to reuse the same
+  assignment for several metrics. Without it, the assignment is computed as
+  before.
+
+- New ``dipy.stats.analysis.lmm_group_pvalues`` and
+  ``dipy.segment.bundles.bundle_shape_similarity_matrix``.
+
+- ``dipy.segment.bundles.check_range`` takes ``gt`` and ``lt`` as keyword-only
+  arguments. Passing them positionally keeps working and warns until 2.0.0.
+
 **Reconstruction**
 
 - Models whose options moved after ``*args`` in 1.12.0 now report the old positional
@@ -41,6 +215,16 @@ DIPY 1.13.0 changes
   This covers ``TensorModel``, ``FreeWaterTensorModel``, ``DiffusionKurtosisModel``,
   ``KurtosisMicrostructureModel``, ``CorrelationTensorModel``,
   ``MeanDiffusionKurtosisModel`` and the fit methods wrapped by ``iter_fit_tensor``.
+
+- ``dipy.reconst.dki.ls_fit_dki`` and ``dipy.reconst.dki.params_to_dki_params`` now
+  accept stacked voxels with shape ``(..., g)`` and ``(..., 22)``. Stacked WLS and
+  OLS fits solve all voxels at once and agree with the per-voxel pseudo-inverse to
+  about 1e-9 relative; single-voxel calls are unchanged.
+  ``generate_force_simulations`` uses this for ``compute_dki=True``, so its AK, RK,
+  MK and KFA values can differ from earlier libraries by about 1e-7 relative.
+- ``FORCEModel.fit`` no longer searches the library for voxels whose signal is zero
+  in every volume; all their parameters are zero. They used to get the parameters
+  of an arbitrary library entry, because a zero signal matches every entry equally.
 
 **Core**
 
@@ -68,6 +252,22 @@ DIPY 1.13.0 changes
 
       from dipy.utils.histeq import histeq
 
+**Data**
+
+- ``dipy.data.load_sdp_constraints`` now returns a list of
+  ``scipy.sparse.csr_array`` instead of ``scipy.sparse.csr_matrix``, since SciPy
+  2.0 deprecates the sparse matrix classes. The same objects are exposed as
+  ``sdp_constraints`` on ``DiffusionKurtosisModel`` and ``MapmriModel`` when
+  positivity constraints are used. Code that uses these matrices directly is
+  affected: ``*`` is now elementwise and ``.todense()`` returns an ``ndarray``.
+  Use ``@`` for matrix products::
+
+      A * x  # matrix product with csr_matrix, elementwise with csr_array
+
+  becomes::
+
+      A @ x
+
 **Testing**
 
 - ``dipy.testing.memory.get_type_refcount`` is deprecated and is removed in 2.0.0
@@ -83,6 +283,10 @@ DIPY 1.13.0 changes
 - ``dipy.io.utils.decfa`` and ``dipy.io.image.save_nifti`` now ignore
   ``scale=True`` for integer color data. Floating-point scaling is unchanged.
 
+- ``dipy.io.stateful_tractogram.StatefulTractogram.__iadd__`` (``a += b``) now
+  mutates ``a`` in place and returns ``self`` instead of returning a new
+  ``StatefulTractogram`` object.
+
 **Workflows / CLI**
 
 - Color FA outputs from ``dipy_fit_dti``, ``dipy_fit_dki``, and ``dipy_fit_fwdti``
@@ -92,6 +296,74 @@ DIPY 1.13.0 changes
 - Skyline ``load_files()["images"]`` now returns ``(img, affine, filename)``
   tuples with nibabel images, preserving metadata and RGB detection. Direct
   viewer inputs still accept ndarrays.
+
+- ``dipy_brain_mask`` (``BrainMaskFlow``) gains the ``mindgrab`` method, which
+  is now the default instead of ``synthseg``. MindGrab runs on the CPU without
+  PyTorch; pass ``--method synthseg`` to keep the previous behavior. Its new
+  ``--device`` option runs it on any GPU through WebGPU when the optional
+  ``wgpu`` package is installed.
+
+- ``dipy_correct_biasfield --method n4`` (``BiasFieldCorrectionFlow``) no
+  longer needs PyTorch or TensorFlow. Its new ``--device`` and
+  ``--num_threads`` options choose where DeepN4 runs. With the default
+  ``--device auto``, DeepN4 runs on CUDA when PyTorch finds an NVIDIA GPU,
+  where it previously ran on the CPU unless ``--use_cuda`` was given.
+  ``--use_cuda`` is deprecated in favor of ``--device cuda``.
+
+- ``dipy_evac_plus`` (``EVACPlusFlow``) and ``dipy_brain_mask --method evac``
+  (``BrainMaskFlow``) no longer need PyTorch or TensorFlow. ``dipy_evac_plus``
+  gains the ``--device`` and ``--num_threads`` options, and
+  ``dipy_brain_mask`` now passes its ``--device`` and ``--num_threads``
+  options to EVAC+. With the default ``--device auto``, EVAC+ runs on CUDA
+  when PyTorch finds an NVIDIA GPU. It previously always ran on the CPU with
+  ``dipy_evac_plus``, and on the CPU unless ``--use_cuda`` was given with
+  ``dipy_brain_mask``.
+
+**Neural Networks**
+
+- ``dipy.nn.synb0`` no longer depends on a deep learning framework: ``Synb0``
+  runs on the CPU with a compiled kernel and reads the PyTorch weights without
+  PyTorch, which is only used to run it on CUDA (``device="cuda"``). The
+  ``DIPY_NN_BACKEND`` environment variable no longer switches it to the
+  TensorFlow version, which stays available in ``dipy.nn.tf.synb0``.
+- ``dipy.nn.utils.load_state_dict`` also reads the files saved in the legacy
+  format of PyTorch < 1.6.
+- ``dipy.nn.deepn4`` no longer depends on a deep learning framework:
+  ``DeepN4`` runs on the CPU with a compiled kernel and reads the PyTorch
+  weights without PyTorch, which is only used to run it on a GPU
+  (``device="cuda"``). The module moves from ``dipy.nn.torch.deepn4`` to
+  ``dipy.nn.deepn4``; the old location is deprecated and will be removed in
+  DIPY 1.15. The ``DIPY_NN_BACKEND`` environment variable no longer
+  switches it to the TensorFlow version, which stays available in
+  ``dipy.nn.tf.deepn4``. ``DeepN4.load_resample`` returns a NumPy array
+  instead of a PyTorch tensor.
+- ``DeepN4`` gains the ``device`` and ``num_threads`` parameters. The default
+  ``device="auto"`` runs it on CUDA when PyTorch finds an NVIDIA GPU, where
+  it previously ran on the CPU unless ``use_cuda=True`` was given.
+  ``use_cuda`` is deprecated in favor of ``device="cuda"`` and will be
+  removed in DIPY 1.15. It now also falls back on the Apple MPS GPU, and
+  raises an error with ``device="cpu"``.
+- ``DeepN4`` loads its default weights when it is created, which downloads
+  them on first use. Calling ``fetch_default_weights`` afterwards is no longer
+  needed.
+- ``dipy.nn.evac`` no longer depends on a deep learning framework:
+  ``EVACPlus`` runs on the CPU with a compiled kernel and reads the PyTorch
+  weights without PyTorch, which is only used to run it on a GPU
+  (``device="cuda"``). The module moves from ``dipy.nn.torch.evac`` to
+  ``dipy.nn.evac`` and the PyTorch network to ``dipy.nn.torch.vnet3d``; the
+  old location is deprecated and will be removed in DIPY 1.15. The
+  ``DIPY_NN_BACKEND`` environment variable no longer switches it to the
+  TensorFlow version, which stays available in ``dipy.nn.tf.evac``.
+- ``EVACPlus`` gains the ``device`` and ``num_threads`` parameters, with the
+  same meaning as for ``DeepN4``. ``use_cuda`` is deprecated in favor of
+  ``device="cuda"`` and will be removed in DIPY 1.15. ``EVACPlus.init_model``
+  is removed and the network is stored in ``EVACPlus.network`` instead of
+  ``EVACPlus.model``. ``prepare_img`` returns NumPy arrays instead of PyTorch
+  tensors.
+- ``EVACPlus.predict`` with several images now processes every
+  ``batch_size`` pass correctly. Previously, the result of the last pass
+  overwrote those of the earlier ones, or raised an error when ``batch_size``
+  was larger than 1.
 
 DIPY 1.12.0 changes
 -------------------

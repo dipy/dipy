@@ -9,11 +9,11 @@ from numpy.testing import (
 )
 import pytest
 
+from dipy.accel.omp import cpu_count, have_openmp
 from dipy.denoise.denspeed import add_padding_reflection, remove_padding
 from dipy.denoise.nlmeans import nlmeans
 from dipy.testing import assert_greater
 from dipy.testing.decorators import set_random_number_generator
-from dipy.utils.omp import cpu_count, have_openmp
 
 
 @set_random_number_generator()

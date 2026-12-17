@@ -1,64 +1,97 @@
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
-import multiprocessing as mp
 
 import numpy as np
 import scipy.fft
 
+from dipy.accel.multiproc import determine_num_processes
+from dipy.accel.webgpu import default_device
+from dipy.accel.webgpu_fft import MAX_LENGTH
+from dipy.denoise.gibbs_webgpu import gibbs_removal_webgpu
 from dipy.utils.deprecator import warning_for_keywords
-from dipy.utils.multiproc import determine_num_processes
 
 _fft = scipy.fft
+
+# Bytes of float data per stack of slices processed together: large enough
+# for the operations to outweigh thread overhead, small enough to bound the
+# memory of a chunk (about 20 arrays of its size) and to give several chunks
+# per volume. float64 stacks hold half the voxels of float32 ones.
+_CHUNK_BYTES = 2**20
+
+_SHIFTS = np.linspace(0.02, 0.9, num=45)
+
+
+def _tv_last_axis(x, ptv, ntv, *, pad, diff):
+    """Compute the TV of ``x`` along its last axis, from right and left
+    neighbours, with circular boundaries.
+
+    Parameters
+    ----------
+    x : ndarray (..., N)
+        Images whose TV is computed along the last axis.
+    ptv : ndarray (..., N)
+        Output: TV from the right neighbours of each point.
+    ntv : ndarray (..., N)
+        Output: TV from the left neighbours of each point.
+    pad : ndarray (..., N + 2 * (n_points + 1))
+        Work buffer holding ``x`` padded circularly on both sides. Its length
+        sets ``n_points``, the number of neighbours in the TV.
+    diff : ndarray (..., N + 2 * n_points + 1)
+        Work buffer for the absolute differences of neighbours in ``pad``.
+
+    Notes
+    -----
+    ``ptv`` and ``ntv`` are overwritten; the buffers let the 90 calls in
+    :func:`_gibbs_removal_1d` reuse memory.
+    """
+    n = x.shape[-1]
+    p = (pad.shape[-1] - n) // 2
+    pad[..., :p] = x[..., n - p :]
+    pad[..., p : p + n] = x
+    pad[..., p + n :] = x[..., :p]
+    np.subtract(pad[..., 1:], pad[..., :-1], out=diff)
+    np.absolute(diff, out=diff)
+    np.copyto(ptv, diff[..., p : p + n])
+    np.copyto(ntv, diff[..., p - 1 : p - 1 + n])
+    for k in range(1, p - 1):
+        ptv += diff[..., p + k : p + k + n]
+        ntv += diff[..., p - 1 - k : p - 1 - k + n]
 
 
 @warning_for_keywords()
 def _image_tv(x, *, axis=0, n_points=3):
-    """Computes total variation (TV) of matrix x across a given axis and
+    """Computes total variation (TV) of images across a given axis and
     along two directions.
 
     Parameters
     ----------
-    x : 2D ndarray
-        matrix x
+    x : ndarray (..., M, N)
+        Image, or stack of images along the leading axes.
     axis : int (0 or 1)
-        Axis which TV will be calculated. Default a is set to 0.
+        Image axis along which TV is calculated.
     n_points : int
         Number of points to be included in TV calculation.
 
     Returns
     -------
-    ptv : 2D ndarray
+    ptv : ndarray (..., M, N)
         Total variation calculated from the right neighbours of each point.
-    ntv : 2D ndarray
+    ntv : ndarray (..., M, N)
         Total variation calculated from the left neighbours of each point.
 
     """
-    xs = x.copy() if axis else x.T.copy()
-
-    # Add copies of the data so that data extreme points are also analysed
-    xs = np.concatenate(
-        (xs[:, (-n_points - 1) :], xs, xs[:, 0 : (n_points + 1)]), axis=1
-    )
-
-    ptv = np.absolute(
-        xs[:, (n_points + 1) : (-n_points - 1)] - xs[:, (n_points + 2) : (-n_points)]
-    )
-    ntv = np.absolute(
-        xs[:, (n_points + 1) : (-n_points - 1)] - xs[:, n_points : (-n_points - 2)]
-    )
-    for n in range(1, n_points):
-        ptv = ptv + np.absolute(
-            xs[:, (n_points + 1 + n) : (-n_points - 1 + n)]
-            - xs[:, (n_points + 2 + n) : (-n_points + n)]
-        )
-        ntv = ntv + np.absolute(
-            xs[:, (n_points + 1 - n) : (-n_points - 1 - n)]
-            - xs[:, (n_points - n) : (-n_points - 2 - n)]
-        )
+    xs = x if axis else np.swapaxes(x, -1, -2)
+    n = xs.shape[-1]
+    p = n_points + 1
+    ptv = np.empty(xs.shape, dtype=xs.dtype)
+    ntv = np.empty_like(ptv)
+    pad = np.empty(xs.shape[:-1] + (n + 2 * p,), dtype=xs.dtype)
+    _tv_last_axis(xs, ptv, ntv, pad=pad, diff=np.empty_like(pad[..., 1:]))
 
     if axis:
         return ptv, ntv
     else:
-        return ptv.T, ntv.T
+        return np.swapaxes(ptv, -1, -2), np.swapaxes(ntv, -1, -2)
 
 
 @warning_for_keywords()
@@ -67,19 +100,17 @@ def _gibbs_removal_1d(x, *, axis=0, n_points=3):
 
     Parameters
     ----------
-    x : 2D ndarray
-        Matrix x.
+    x : ndarray (..., M, N)
+        Image, or stack of images along the leading axes.
     axis : int (0 or 1)
-        Axis in which Gibbs oscillations will be suppressed.
-        Default is set to 0.
+        Image axis along which Gibbs oscillations are suppressed.
     n_points : int, optional
         Number of neighbours to access local TV (see note).
-        Default is set to 3.
 
     Returns
     -------
-    xc : 2D ndarray
-        Matrix with suppressed Gibbs oscillations along the given axis.
+    xc : ndarray (..., M, N)
+        Images with suppressed Gibbs oscillations along the given axis.
 
     Notes
     -----
@@ -92,9 +123,12 @@ def _gibbs_removal_1d(x, *, axis=0, n_points=3):
     """
     dtype_float = np.promote_types(x.real.dtype, np.float32)
 
-    ssamp = np.linspace(0.02, 0.9, num=45, dtype=dtype_float)
+    ssamp = _SHIFTS.astype(dtype_float)
 
-    xs = x.copy() if axis else x.T.copy()
+    xs = x.copy() if axis else np.swapaxes(x, -1, -2).copy()
+    if xs.dtype.kind == "u":
+        # differences of unsigned values wrap around
+        xs = xs.astype(dtype_float)
 
     # TV for shift zero (baseline)
     tvr, tvl = _image_tv(xs, axis=1, n_points=n_points)
@@ -106,32 +140,30 @@ def _gibbs_removal_1d(x, *, axis=0, n_points=3):
     isn = xs.copy()
     sp = np.zeros(xs.shape, dtype=dtype_float)
     sn = np.zeros(xs.shape, dtype=dtype_float)
-    N = xs.shape[1]
-    c = _fft.fft(xs, axis=1)
-    k = _fft.fftfreq(N, 1 / (2.0j * np.pi))
+    n = xs.shape[-1]
+    c = _fft.fft(xs, axis=-1)
+    k = _fft.fftfreq(n, 1 / (2.0j * np.pi))
     k = k.astype(c.dtype, copy=False)
+    shifted = np.empty_like(c)
+    img = np.empty(xs.shape, dtype=c.real.dtype)
+    ptv = np.empty_like(img)
+    ntv = np.empty_like(img)
+    tvs = np.empty_like(img)
+    pad = np.empty(xs.shape[:-1] + (n + 2 * (n_points + 1),), dtype=img.dtype)
+    diff = np.empty_like(pad[..., 1:])
+    better = np.empty(xs.shape, dtype=bool)
     for s in ssamp:
         ks = k * s
-        # Access positive shift for given s
-        img_p = abs(_fft.ifft(c * np.exp(ks), axis=1))
-
-        tvsr, tvsl = _image_tv(img_p, axis=1, n_points=n_points)
-        tvs_p = np.minimum(tvsr, tvsl)
-
-        # Access negative shift for given s
-        img_n = abs(_fft.ifft(c * np.exp(-ks), axis=1))
-        tvsr, tvsl = _image_tv(img_n, axis=1, n_points=n_points)
-        tvs_n = np.minimum(tvsr, tvsl)
-
-        # Update positive shift params
-        isp[tvp > tvs_p] = img_p[tvp > tvs_p]
-        sp[tvp > tvs_p] = s
-        tvp[tvp > tvs_p] = tvs_p[tvp > tvs_p]
-
-        # Update negative shift params
-        isn[tvn > tvs_n] = img_n[tvn > tvs_n]
-        sn[tvn > tvs_n] = s
-        tvn[tvn > tvs_n] = tvs_n[tvn > tvs_n]
+        for sign, img_s, shift, tv in ((1, isp, sp, tvp), (-1, isn, sn, tvn)):
+            np.multiply(c, np.exp(sign * ks), out=shifted)
+            np.absolute(_fft.ifft(shifted, axis=-1, overwrite_x=True), out=img)
+            _tv_last_axis(img, ptv, ntv, pad=pad, diff=diff)
+            np.minimum(ptv, ntv, out=tvs)
+            np.greater(tv, tvs, out=better)
+            # unsafe: integer input keeps the truncating assignment it always had
+            np.copyto(img_s, img, where=better, casting="unsafe")
+            np.copyto(shift, s, where=better)
+            np.copyto(tv, tvs, where=better, casting="unsafe")
 
     # check non-zero sub-voxel shifts
     idx = np.nonzero(sp + sn)
@@ -140,7 +172,7 @@ def _gibbs_removal_1d(x, *, axis=0, n_points=3):
     # original grid points
     xs[idx] = (isp[idx] - isn[idx]) / (sp[idx] + sn[idx]) * sn[idx] + isn[idx]
 
-    return xs if axis else xs.T
+    return xs if axis else np.swapaxes(xs, -1, -2)
 
 
 def _weights(shape):
@@ -194,8 +226,8 @@ def _gibbs_removal_2d(image, *, n_points=3, G0=None, G1=None):
 
     Parameters
     ----------
-    image : 2D ndarray
-        Matrix containing the 2D image.
+    image : ndarray (..., M, N)
+        2D image, or stack of 2D images along the leading axes.
     n_points : int, optional
         Number of neighbours to access local TV (see note). Default is
         set to 3.
@@ -208,8 +240,8 @@ def _gibbs_removal_2d(image, *, n_points=3, G0=None, G1=None):
 
     Returns
     -------
-    imagec : 2D ndarray
-        Matrix with Gibbs oscillations reduced along axis a.
+    imagec : ndarray (..., M, N)
+        Images with reduced Gibbs oscillations.
 
     Notes
     -----
@@ -225,20 +257,28 @@ def _gibbs_removal_2d(image, *, n_points=3, G0=None, G1=None):
 
     """
     if G0 is None or G1 is None:
-        G0, G1 = _weights(image.shape)
+        G0, G1 = _weights(image.shape[-2:])
 
     img_c1 = _gibbs_removal_1d(image, axis=1, n_points=n_points)
     img_c0 = _gibbs_removal_1d(image, axis=0, n_points=n_points)
 
-    C1 = _fft.fft2(img_c1)
-    C0 = _fft.fft2(img_c0)
-    imagec = abs(_fft.ifft2(_fft.fftshift(C1) * G1 + _fft.fftshift(C0) * G0))
+    axes = (-2, -1)
+    C1 = _fft.fftshift(_fft.fft2(img_c1), axes=axes)
+    C0 = _fft.fftshift(_fft.fft2(img_c0), axes=axes)
+    imagec = abs(_fft.ifft2(C1 * G1 + C0 * G0))
 
     return imagec
 
 
+def _gibbs_removal_chunk(sl, *, vol, n_points, G0, G1):
+    """Suppress Gibbs ringing of the slices ``vol[sl]`` in place."""
+    vol[sl] = _gibbs_removal_2d(vol[sl], n_points=n_points, G0=G0, G1=G1)
+
+
 @warning_for_keywords()
-def gibbs_removal(vol, *, slice_axis=2, n_points=3, inplace=True, num_processes=1):
+def gibbs_removal(
+    vol, *, slice_axis=2, n_points=3, inplace=True, num_processes=1, device="auto"
+):
     """Suppresses Gibbs ringing artefacts of images volumes.
 
     See :footcite:p:`Kellner2016` and :footcite:p:`NetoHenriques2018` for
@@ -256,10 +296,13 @@ def gibbs_removal(vol, *, slice_axis=2, n_points=3, inplace=True, num_processes=
         If True, the input data is replaced with results. Otherwise, returns
         a new array.
     num_processes : int or None, optional
-        Split the calculation to a pool of children processes. This only
-        applies to 3D or 4D `data` arrays. Default is 1. If < 0 the maximal
-        number of cores minus ``num_processes + 1`` is used (enter -1 to use
-        as many cores as possible). 0 raises an error.
+        Number of threads that process stacks of slices. This only applies to
+        3D or 4D `data` arrays. If < 0 the maximal number of cores minus
+        ``num_processes + 1`` is used (enter -1 to use as many cores as
+        possible). 0 raises an error.
+    device : {'auto', 'cpu', 'webgpu'}, optional
+        'webgpu': GPU, float32, real images up to 512 voxels per side;
+        'auto': 'webgpu' when a GPU is available and it applies, else 'cpu'.
 
     Returns
     -------
@@ -288,6 +331,12 @@ def gibbs_removal(vol, *, slice_axis=2, n_points=3, inplace=True, num_processes=
     if not isinstance(inplace, bool):
         raise TypeError("inplace must be a boolean.")
 
+    if device not in ("auto", "cpu", "webgpu"):
+        raise ValueError(f"device must be 'auto', 'cpu' or 'webgpu', got {device!r}.")
+
+    if n_points < 1:
+        raise ValueError(f"n_points must be at least 1, got {n_points}.")
+
     num_processes = determine_num_processes(num_processes)
 
     # check the axis corresponding to different slices
@@ -308,8 +357,14 @@ def gibbs_removal(vol, *, slice_axis=2, n_points=3, inplace=True, num_processes=
         inishap = vol.shape
         vol = vol.reshape((inishap[0] * inishap[1], inishap[2], inishap[3]))
 
+    if min(vol.shape[-2:]) < n_points + 1:
+        raise ValueError("Image dimensions must be at least n_points + 1.")
+
     # Produce weighting functions for 2D Gibbs removal
     shap = vol.shape
+    if device == "auto":
+        fits = max(shap[-2:]) <= MAX_LENGTH and not np.iscomplexobj(vol)
+        device = "webgpu" if fits and default_device(required=False) else "cpu"
     G0, G1 = _weights(shap[-2:])
 
     # Copy data if not inplace
@@ -317,22 +372,22 @@ def gibbs_removal(vol, *, slice_axis=2, n_points=3, inplace=True, num_processes=
         vol = vol.copy()
 
     # Run Gibbs removal of 2D images
-    if nd == 2:
+    if device == "webgpu":
+        stack = vol[None] if nd == 2 else vol
+        stack[...] = gibbs_removal_webgpu(
+            stack, G0=G0, G1=G1, shifts=_SHIFTS, n_points=n_points
+        )
+    elif nd == 2:
         vol[:, :] = _gibbs_removal_2d(vol, n_points=n_points, G0=G0, G1=G1)
     else:
-        if num_processes == 1:
-            for i in range(shap[0]):
-                vol[i, :, :] = _gibbs_removal_2d(
-                    vol[i, :, :], n_points=n_points, G0=G0, G1=G1
-                )
-        else:
-            mp.set_start_method("spawn", force=True)
-            pool = mp.Pool(num_processes)
+        n_slices = shap[0]
+        itemsize = np.promote_types(vol.real.dtype, np.float32).itemsize
+        size = max(1, _CHUNK_BYTES // (vol[0].size * itemsize))
+        chunks = [slice(i, i + size) for i in range(0, n_slices, size)]
 
-            partial_func = partial(_gibbs_removal_2d, n_points=n_points, G0=G0, G1=G1)
-            vol[:, :, :] = pool.map(partial_func, vol)
-            pool.close()
-            pool.join()
+        run = partial(_gibbs_removal_chunk, vol=vol, n_points=n_points, G0=G0, G1=G1)
+        with ThreadPoolExecutor(max_workers=num_processes) as pool:
+            list(pool.map(run, chunks))
 
     # Reshape data to original format
     if nd == 3:

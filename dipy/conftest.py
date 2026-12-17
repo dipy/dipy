@@ -35,23 +35,25 @@ def pytest_addoption(parser):
     )
 
 
+def _have_werrors(config):
+    """Return True if warnings should be treated as errors."""
+    if config.getoption("--warnings-as-errors", False):
+        return True
+    return os.environ.get("DIPY_WERRORS", "").lower() in ("1", "true")
+
+
 @pytest.hookimpl(trylast=True)
 def pytest_sessionfinish(session, exitstatus):
-    have_werrors = os.getenv("DIPY_WERRORS", False)
-    have_werrors = (
-        session.config.getoption("--warnings-as-errors", False) or have_werrors
-    )
-    if have_werrors:
+    if _have_werrors(session.config):
         # Check if there were any warnings during the test session
         reporter = session.config.pluginmanager.get_plugin("terminalreporter")
-        if reporter.stats.get("warnings", None):
+        if reporter and reporter.stats.get("warnings", None):
             session.exitstatus = 2
 
 
 @pytest.hookimpl
 def pytest_terminal_summary(terminalreporter, exitstatus, config):
-    have_werrors = os.getenv("DIPY_WERRORS", False)
-    have_werrors = config.getoption("--warnings-as-errors", False) or have_werrors
+    have_werrors = _have_werrors(config)
     have_warnings = terminalreporter.stats.get("warnings", None)
     if have_warnings and have_werrors:
         terminalreporter.ensure_newline()

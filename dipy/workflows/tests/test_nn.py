@@ -5,15 +5,9 @@ import pytest
 from dipy.data import get_fnames
 from dipy.io.image import load_nifti, load_nifti_data, save_nifti
 from dipy.nn.evac import EVACPlus
-from dipy.utils.optpkg import optional_package
-from dipy.workflows.nn import BiasFieldCorrectionFlow, EVACPlusFlow
-
-tf, have_tf, _ = optional_package("tensorflow", min_version="2.18.0")
-torch, have_torch, _ = optional_package("torch", min_version="2.2.0")
-have_nn = have_tf or have_torch
+from dipy.workflows.nn import BiasFieldCorrectionFlow, EVACPlusFlow, Synb0SynFlow
 
 
-@pytest.mark.skipif(not have_nn, reason="Requires TensorFlow or Torch")
 def test_evac_plus_flow(tmp_path):
     file_path = get_fnames(name="evac_test_data")
 
@@ -24,12 +18,12 @@ def test_evac_plus_flow(tmp_path):
     save_masked = True
 
     evac_flow = EVACPlusFlow()
-    evac_flow.run(temp_path, out_dir=tmp_path, save_masked=save_masked)
+    evac_flow.run(temp_path, out_dir=tmp_path, save_masked=save_masked, device="cpu")
 
     mask_name = evac_flow.last_generated_outputs["out_mask"]
     masked_name = evac_flow.last_generated_outputs["out_masked"]
 
-    evac = EVACPlus()
+    evac = EVACPlus(device="cpu")
     mask = evac.predict(volume, temp_affine)
     masked = volume * mask
 
@@ -43,18 +37,17 @@ def test_evac_plus_flow(tmp_path):
 
 def test_correct_biasfield_flow(tmp_path):
     # Test with T1 data
-    if have_nn:
-        t1_path = get_fnames(name="stanford_t1")
+    t1_path = get_fnames(name="stanford_t1")
 
-        volume, affine = load_nifti(t1_path)
+    volume, affine = load_nifti(t1_path)
 
-        bias_flow = BiasFieldCorrectionFlow()
-        bias_flow.run(t1_path, out_dir=tmp_path, method="n4")
+    bias_flow = BiasFieldCorrectionFlow()
+    bias_flow.run(t1_path, out_dir=tmp_path, method="n4", device="cpu")
 
-        corrected_name = bias_flow.last_generated_outputs["out_corrected"]
+    corrected_name = bias_flow.last_generated_outputs["out_corrected"]
 
-        corrected_data = load_nifti_data(tmp_path / corrected_name)
-        assert corrected_data.shape == volume.shape
+    corrected_data = load_nifti_data(tmp_path / corrected_name)
+    assert corrected_data.shape == volume.shape
 
     # Test with DWI data
     fdata, fbval, fbvec = get_fnames(name="small_25")
@@ -75,6 +68,21 @@ def test_correct_biasfield_flow(tmp_path):
         "out_dir": tmp_path,
     }
     npt.assert_raises(SystemExit, bias_flow.run, **args)
+
+
+def test_correct_biasfield_flow_use_cuda_deprecated(tmp_path):
+    t1_path = get_fnames(name="stanford_t1")
+    bias_flow = BiasFieldCorrectionFlow()
+    with pytest.warns(DeprecationWarning, match="use_cuda"):
+        npt.assert_raises(
+            ValueError,
+            bias_flow.run,
+            t1_path,
+            out_dir=tmp_path,
+            method="n4",
+            use_cuda=True,
+            device="cpu",
+        )
 
 
 def test_correct_biasfield_flow_with_mask(tmp_path):
@@ -118,3 +126,21 @@ def test_correct_biasfield_flow_with_bias_output(tmp_path):
     corrected_name = bias_flow.last_generated_outputs["out_corrected"]
     assert (tmp_path / corrected_name).exists()
     assert (tmp_path / bias_field_name).exists()
+
+
+def test_synb0_syn_flow(tmp_path):
+    fraw, _, _ = get_fnames(name="stanford_hardi")
+    dwi, dwi_affine = load_nifti(fraw)
+    dwi_path = tmp_path / "dwi.nii.gz"
+    save_nifti(dwi_path, dwi[..., :2].astype(np.float32), dwi_affine)
+
+    flow = Synb0SynFlow()
+    flow.run(dwi_path, get_fnames(name="stanford_t1"), out_dir=tmp_path)
+
+    corrected, affine = load_nifti(flow.last_generated_outputs["out_corrected"])
+    field = load_nifti_data(flow.last_generated_outputs["out_field"])
+    npt.assert_equal(corrected.shape, (*dwi.shape[:3], 2))
+    npt.assert_array_equal(affine, dwi_affine)
+    npt.assert_equal(field.shape, dwi.shape[:3])
+    npt.assert_(np.all(np.isfinite(field)))
+    npt.assert_(np.any(field != 0))

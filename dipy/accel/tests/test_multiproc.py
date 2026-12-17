@@ -5,7 +5,7 @@ import sys
 
 from numpy.testing import assert_equal, assert_raises
 
-from dipy.utils.multiproc import determine_num_processes, get_usable_cpu_affinity
+from dipy.accel.multiproc import determine_num_processes, get_usable_cpu_affinity
 
 
 def test_determine_num_processes():
@@ -59,14 +59,14 @@ def test_get_usable_cpu_affinity_fallbacks(monkeypatch):
     monkeypatch.delattr(os, "process_cpu_count", raising=False)
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr(
-        "dipy.utils.multiproc.subprocess.check_output", lambda *a, **kw: b" 5\n"
+        "dipy.accel.multiproc.subprocess.check_output", lambda *a, **kw: b" 5\n"
     )
     assert_equal(get_usable_cpu_affinity(), {0, 1, 2, 3, 4})
 
     # Generic fallback when sysctl is unusable.
     monkeypatch.setattr(
-        "dipy.utils.multiproc.subprocess.check_output",
+        "dipy.accel.multiproc.subprocess.check_output",
         lambda *a, **kw: (_ for _ in ()).throw(OSError("nope")),
     )
-    monkeypatch.setattr("dipy.utils.multiproc.cpu_count", lambda: 2)
+    monkeypatch.setattr("dipy.accel.multiproc.cpu_count", lambda: 2)
     assert_equal(get_usable_cpu_affinity(), {0, 1})

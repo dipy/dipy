@@ -3,12 +3,14 @@ import sys
 
 import numpy as np
 
+from dipy.align.disco import synb0_syn
 from dipy.core.gradients import gradient_table
 from dipy.denoise.bias_correction import bias_field_correction
 from dipy.io.gradients import read_bvals_bvecs
 from dipy.io.image import load_nifti, load_nifti_data, save_nifti
 from dipy.nn.deepn4 import DeepN4
 from dipy.nn.evac import EVACPlus
+from dipy.utils.deprecator import deprecated_params
 from dipy.utils.logging import logger
 from dipy.workflows.workflow import Workflow
 
@@ -22,6 +24,8 @@ class EVACPlusFlow(Workflow):
         self,
         input_files,
         save_masked=False,
+        device="auto",
+        num_threads=None,
         out_dir="",
         out_mask="brain_mask.nii.gz",
         out_masked="brain_masked.nii.gz",
@@ -37,6 +41,16 @@ class EVACPlusFlow(Workflow):
             process multiple inputs at once.
         save_masked : bool, optional
             Save mask.
+        device : string, optional
+            Where to run EVAC+: 'auto', 'cpu' or 'cuda'. 'auto' uses CUDA if
+            PyTorch finds an NVIDIA GPU, otherwise the CPU, which needs no deep
+            learning framework.
+        num_threads : int, optional
+            Number of threads to use on the CPU. If None, the value of the
+            ``OMP_NUM_THREADS`` environment variable is used if set, otherwise
+            all available cores. If < 0, the maximal number of threads minus
+            $|num_threads + 1|$ is used (enter -1 to use as many threads as
+            possible). 0 raises an error.
         out_dir : string or Path, optional
             Output directory.
         out_mask : string, optional
@@ -50,6 +64,7 @@ class EVACPlusFlow(Workflow):
         """
         io_it = self.get_io_iterator()
         empty_flag = True
+        evac = EVACPlus(device=device, num_threads=num_threads)
 
         for fpath, mask_out_path, masked_out_path in io_it:
             logger.info(f"Applying evac+ brain extraction on {fpath}")
@@ -57,7 +72,6 @@ class EVACPlusFlow(Workflow):
             data, affine, img, voxsize = load_nifti(
                 fpath, return_img=True, return_voxsize=True
             )
-            evac = EVACPlus()
             mask_volume = evac.predict(data, affine)
             masked_volume = mask_volume * data
 
@@ -85,6 +99,7 @@ class BiasFieldCorrectionFlow(Workflow):
     def get_short_name(cls):
         return "bias_field_correction"
 
+    @deprecated_params("use_cuda", since="1.13", until="1.15")
     def run(
         self,
         input_files,
@@ -93,7 +108,9 @@ class BiasFieldCorrectionFlow(Workflow):
         mask=None,
         method="bspline",
         threshold=0.5,
-        use_cuda=False,
+        use_cuda=None,
+        device="auto",
+        num_threads=None,
         verbose=False,
         order=3,
         n_control_points=8,
@@ -141,7 +158,22 @@ class BiasFieldCorrectionFlow(Workflow):
         threshold : float, optional
             Threshold for cleaning the final correction field in DeepN4 method.
         use_cuda : bool, optional
-            Use CUDA for DeepN4 bias field correction.
+            .. deprecated:: 1.13.0
+               Use ``device='cuda'`` instead. This parameter will be removed
+               in 1.15.0.
+
+            Use CUDA for DeepN4 bias field correction. Same as
+            ``device='cuda'``, and cannot be combined with ``device='cpu'``.
+        device : string, optional
+            Where to run DeepN4: 'auto', 'cpu' or 'cuda'. 'auto' uses CUDA if
+            PyTorch finds an NVIDIA GPU, otherwise the CPU, which needs no deep
+            learning framework. Used only for 'n4' method.
+        num_threads : int, optional
+            Number of threads to use on the CPU. If None, the value of the
+            ``OMP_NUM_THREADS`` environment variable is used if set, otherwise
+            all available cores. If < 0, the maximal number of threads minus
+            $|num_threads + 1|$ is used (enter -1 to use as many threads as
+            possible). 0 raises an error. Used only for 'n4' method.
         verbose : bool, optional
             Print verbose output.
         order : int, optional
@@ -227,8 +259,13 @@ class BiasFieldCorrectionFlow(Workflow):
 
             corrected_data = None
             if method.lower() == "n4":
-                deepn4_model = DeepN4(verbose=verbose, use_cuda=use_cuda)
-                deepn4_model.fetch_default_weights()
+                if use_cuda and device == "cpu":
+                    raise ValueError("use_cuda=True conflicts with device='cpu'")
+                deepn4_model = DeepN4(
+                    verbose=verbose,
+                    device="cuda" if use_cuda else device,
+                    num_threads=num_threads,
+                )
                 corrected_data = deepn4_model.predict(data, affine, threshold=threshold)
             elif method.lower() in ["poly", "bspline", "auto"]:
                 bvals, bvecs = read_bvals_bvecs(bval, bvec)
@@ -263,3 +300,121 @@ class BiasFieldCorrectionFlow(Workflow):
             logger.info(f"Corrected volume saved as {corrected_out_path}")
 
         return io_it
+
+
+class Synb0SynFlow(Workflow):
+    """Workflow for Synb0-SyN susceptibility distortion correction."""
+
+    @classmethod
+    def get_short_name(cls):
+        return "synb0_syn"
+
+    def run(
+        self,
+        dwi_files,
+        t1_files,
+        b0_index=0,
+        pe_axis=1,
+        dwi_mask_file="",
+        t1_mask_file="",
+        apply_skull_strip=False,
+        apply_deepn4=False,
+        b0_to_t1_method="bbr",
+        num_threads=None,
+        out_dir="",
+        out_corrected="corrected.nii.gz",
+        out_field="field.nii.gz",
+    ):
+        """Synb0-SyN distortion correction for diffusion MRI data.
+
+        This workflow uses Synb0-SyN to correct
+        susceptibility-induced distortions in diffusion MRI data
+        :footcite:p:`Chigurupati2024`, :footcite:p:`Schilling2019`,
+        :footcite:p:`Schilling2020`.
+
+        Parameters
+        ----------
+        dwi_files : string or Path
+            Path to the input diffusion MRI volumes. This path may contain
+            wildcards to process multiple inputs at once.
+        t1_files : string or Path
+            Path to the T1-weighted structural image files. This path may
+            contain wildcards to use multiple T1 files at once.
+        b0_index : int, optional
+            The index of the b0 volume used for field estimation when
+            the DWI data is 4D.
+        pe_axis : int, optional
+            The phase-encoding axis, as a voxel axis of the DWI (0, 1 or 2),
+            not a world axis. The returned field is the displacement in mm
+            along this axis.
+        dwi_mask_file : string or Path, optional
+            Path to the DWI brain mask file. If empty, no masking is applied.
+        t1_mask_file : string or Path, optional
+            Path to the T1 brain mask file. If empty, no masking is applied.
+        apply_skull_strip : bool, optional
+            If True, apply MindGrab skull stripping to both the T1 and
+            DWI b0 images before registration.
+        apply_deepn4 : bool, optional
+            If True, apply DeepN4 bias field correction to the T1 image
+            before the first affine registration.
+        b0_to_t1_method : string, optional
+            How the b0 is aligned to the T1: 'mi' for a rigid registration
+            maximizing mutual information, 'bbr' to refine it with a rigid
+            boundary-based registration :footcite:p:`Greve2009`, or
+            'bbr_scaling' to also estimate a scaling along each axis, for a
+            T1 and a DWI that do not share the same geometry.
+        num_threads : int, optional
+            Number of threads used by the registrations, MindGrab, Synb0 and
+            the final warping. If None, the default of each step is used; a
+            negative value uses all the threads minus $|num_threads + 1|$.
+        out_dir : string or Path, optional
+            Directory to save the corrected image and field map.
+        out_corrected : string, optional
+            Name for the saved distortion-corrected DWI image.
+        out_field : string, optional
+            Name for the saved estimated deformation field.
+
+        References
+        ----------
+        .. footbibliography::
+        """
+        io_it = self.get_io_iterator()
+
+        for dwi_path, t1_path, ocorrected, ofield in io_it:
+            logger.info(f"Loading DWI file {dwi_path}")
+            dwi_data, dwi_affine = load_nifti(dwi_path)
+
+            logger.info(f"Loading T1 file {t1_path}")
+            t1_data, t1_affine = load_nifti(t1_path)
+
+            dwi_mask = None
+            if dwi_mask_file:
+                logger.info(f"Loading DWI mask file {dwi_mask_file}")
+                dwi_mask, _ = load_nifti(dwi_mask_file)
+
+            t1_mask = None
+            if t1_mask_file:
+                logger.info(f"Loading T1 mask file {t1_mask_file}")
+                t1_mask, _ = load_nifti(t1_mask_file)
+
+            corrected_dwi, field = synb0_syn(
+                dwi=dwi_data,
+                T1=t1_data,
+                dwi_affine=dwi_affine,
+                T1_affine=t1_affine,
+                b0_index=b0_index,
+                dwi_mask=dwi_mask,
+                T1_mask=t1_mask,
+                pe_axis=pe_axis,
+                return_field=True,
+                apply_skull_strip=apply_skull_strip,
+                apply_deepn4=apply_deepn4,
+                b0_to_t1_method=b0_to_t1_method,
+                num_threads=num_threads,
+            )
+
+            logger.info(f"Saving corrected DWI to {ocorrected}")
+            save_nifti(ocorrected, corrected_dwi, dwi_affine)
+
+            logger.info(f"Saving deformation field to {ofield}")
+            save_nifti(ofield, field, dwi_affine)

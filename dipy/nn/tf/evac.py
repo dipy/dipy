@@ -14,8 +14,11 @@ from dipy.nn.utils import (
 from dipy.segment.utils import remove_holes_and_islands
 from dipy.testing.decorators import doctest_skip_parser
 from dipy.utils.deprecator import warning_for_keywords
-from dipy.utils.logging import logger
+from dipy.utils.logging import get_logger
 from dipy.utils.optpkg import optional_package
+
+# A child of the DIPY logger: ``verbose`` only quiets the model messages.
+logger = get_logger(name="dipy.nn")
 
 tf, have_tf, _ = optional_package("tensorflow", min_version="2.18.0")
 if have_tf:
@@ -64,19 +67,19 @@ def prepare_img(image):
     input1 = np.moveaxis(image, -1, 0)
     input1 = np.expand_dims(input1, -1)
 
-    input2, _ = reslice(image, np.eye(4), (1, 1, 1), (2, 2, 2))
+    input2, _ = reslice(image, np.eye(4), (1, 1, 1), new_zooms=(2, 2, 2))
     input2 = np.moveaxis(input2, -1, 0)
     input2 = np.expand_dims(input2, -1)
 
-    input3, _ = reslice(image, np.eye(4), (1, 1, 1), (4, 4, 4))
+    input3, _ = reslice(image, np.eye(4), (1, 1, 1), new_zooms=(4, 4, 4))
     input3 = np.moveaxis(input3, -1, 0)
     input3 = np.expand_dims(input3, -1)
 
-    input4, _ = reslice(image, np.eye(4), (1, 1, 1), (8, 8, 8))
+    input4, _ = reslice(image, np.eye(4), (1, 1, 1), new_zooms=(8, 8, 8))
     input4 = np.moveaxis(input4, -1, 0)
     input4 = np.expand_dims(input4, -1)
 
-    input5, _ = reslice(image, np.eye(4), (1, 1, 1), (16, 16, 16))
+    input5, _ = reslice(image, np.eye(4), (1, 1, 1), new_zooms=(16, 16, 16))
     input5 = np.moveaxis(input5, -1, 0)
     input5 = np.expand_dims(input5, -1)
 
@@ -464,9 +467,8 @@ class EVACPlus:
             dim = 3
             if batch_size is not None:
                 logger.warning(
-                    "Batch size specified, but not used",
-                    "due to the input not having \
-                                a batch dimension",
+                    "Batch size specified, but not used due to the input not having "
+                    "a batch dimension"
                 )
 
             T1 = np.expand_dims(T1, 0)

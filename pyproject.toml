@@ -26,6 +26,7 @@ classifiers = [
     'Programming Language :: Python :: 3.12',
     'Programming Language :: Python :: 3.13',
     'Programming Language :: Python :: 3.14',
+    'Programming Language :: Python :: 3.15',
     'Programming Language :: Python :: 3 :: Only',
     "Topic :: Software Development :: Libraries",
     'Topic :: Scientific/Engineering',
@@ -42,6 +43,7 @@ dependencies = [
     "nibabel>=3.0.0",
     "h5py>=3.11.0",
     "packaging>=21",
+    "threadpoolctl>=3.5.0",
     "tqdm>=4.30.0",
     "trx-python>=0.4.0",
 ]
@@ -60,6 +62,7 @@ dipy_classify_tissue = "dipy.workflows.cli:run"
 dipy_cluster_streamlines = "dipy.workflows.cli:run"
 dipy_correct_biasfield = "dipy.workflows.cli:run"
 dipy_correct_motion = "dipy.workflows.cli:run"
+dipy_correct_synb0_syn = "dipy.workflows.cli:run"
 dipy_denoise = "dipy.workflows.cli:run"
 dipy_denoise_nlmeans = "dipy.workflows.cli:run"
 dipy_denoise_lpca = "dipy.workflows.cli:run"
@@ -167,8 +170,22 @@ benchmark = [
 ]
 
 [project.optional-dependencies]
-viz = ["fury>=2.0.0", "imgui_bundle>=1.92.600,<=1.92.801", "matplotlib"]
-ml = ["scikit_learn", "pandas", "statsmodels>=0.14.0", "tables", "torch"]
+viz = ["fury>=2.2.0", "imgui_bundle>=1.93.0", "wgpu>=0.33.0", "matplotlib"]
+ml = ["scikit_learn", "pandas", "statsmodels>=0.14.0", "tables", "torch", "wgpu>=0.31.0"]
+cu13 = [
+    "nvidia-cuda-runtime",
+    "cuda-python<14",
+    "cuda-core[cu13]",
+    "cuda-cccl[cu13]",
+]
+cu12 = [
+    "nvidia-cuda-runtime-cu12",
+    "cuda-python<13",
+    "cuda-core[cu12]",
+    "cuda-cccl[cu12]",
+]
+metal = ["pyobjc-framework-Metal; sys_platform == 'darwin'"]
+webgpu = ["wgpu>=0.31.0"]
 optional = [
     "dipy[viz, ml]",
     "cvxpy",
@@ -247,6 +264,8 @@ filterwarnings = [
     "ignore:.*You do not have FURY installed.*:UserWarning",
     "ignore:.*'where' used without 'out'.*:UserWarning:fury.colormap",
     "ignore:.*Python 3.14 will, by default, filter extracted tar archives.*:DeprecationWarning",
+    # glfw.set_window_icon uses Pillow's deprecated Image.getdata
+    "ignore:Image.Image.getdata is deprecated.*:DeprecationWarning:glfw",
     # pkg_resources (via Ray)
     "ignore:Implementing implicit namespace packages.*:DeprecationWarning",
     "ignore:Deprecated call to `pkg_resources.*:DeprecationWarning",
@@ -258,7 +277,11 @@ filterwarnings = [
     "ignore:.*is multi-threaded, use of fork.{2} may lead to deadlocks in the child.*:DeprecationWarning",
     # scipy/h5py using deprecated numpy functions (np.find_common_type, np.product)
     "ignore:.*np.find_common_type is deprecated.*:DeprecationWarning:scipy",
-    "ignore:.*`product` is deprecated.*:DeprecationWarning:h5py"
+    "ignore:.*`product` is deprecated.*:DeprecationWarning:h5py",
+    # DIPY's own TensorFlow backend, imported when collecting its doctests
+    "ignore:`dipy.nn.tf` module uses TensorFlow.*:DeprecationWarning",
+    # trx-python appends a Python int to an unsigned offsets array (NumPy 2.7)
+    "ignore:np.append converted Python numeric scalars.*:FutureWarning:trx.trx_file_memmap"
 ]
 
 [tool.cython-lint]

@@ -9,32 +9,46 @@ import time
 
 import numpy as np
 
+from dipy.desktop.constants import MAX_FILES
+from dipy.desktop.dialogs import window_title
+from dipy.desktop.ipc import WindowServer
+from dipy.desktop.links import checked_file
 from dipy.io.utils import split_filename_extension
 from dipy.utils.logging import logger
 from dipy.utils.optpkg import optional_package
+from dipy.viz import actor as viz_actor
 from dipy.viz.skyline.UI.manager import UIWindow
 from dipy.viz.skyline.UI.theme import LOGO_SMALL
 from dipy.viz.skyline.compute import process_async_callbacks, run_async
-from dipy.viz.skyline.io import SH_BASES, load_files
+from dipy.viz.skyline.io import _valid_shm_coeffs, _validate_sh_basis, load_files
 
 fury_trip_msg = (
-    "Skyline requires Fury version 2.0.0 or higher."
-    " Please upgrade Fury by `pip install -U fury --pre` to use Skyline."
+    "Skyline requires Fury version 2.2.0 or higher."
+    " Please upgrade Fury by `pip install -U fury` to use Skyline."
 )
 fury, has_fury_v2, _ = optional_package(
     "fury",
-    min_version="2.0.0",
+    min_version="2.2.0",
     trip_msg=fury_trip_msg,
 )
 if has_fury_v2:
     from fury.actor import Actor, show_slices
     from fury.colormap import distinguishable_colormap
     from fury.io import load_image_as_wgpu_texture_view
+    from fury.lib import loop
     from fury.window import update_camera
 
     from dipy.viz.skyline.render.image import Image3D, create_image_visualization
     from dipy.viz.skyline.render.peak import Peak3D, create_peak_visualization
-    from dipy.viz.skyline.render.renderer import create_window
+    from dipy.viz.skyline.render.renderer import (
+        create_window,
+        focus_window,
+        is_window_focused,
+        set_drop_callback,
+        slice_slider_bounds,
+        slice_slider_values_from_state,
+        slice_state_from_slider_values,
+    )
     from dipy.viz.skyline.render.roi import ROI3D, create_roi_visualization
     from dipy.viz.skyline.render.sh_slicer import SHGlyph3D, create_shm_visualization
     from dipy.viz.skyline.render.streamline import (
@@ -44,8 +58,8 @@ if has_fury_v2:
         create_streamline_visualization,
     )
     from dipy.viz.skyline.render.surface import Surface, create_surface_visualization
-else:
-    actor = fury
+
+_WINDOW_POLL_SECONDS = 0.25
 
 
 class Skyline:
@@ -87,15 +101,20 @@ class Skyline:
         Already-loaded spherical harmonic coefficient data to show at
         startup, as ``(coeffs, affine)``, ``(coeffs, affine, filename)`` or
         ``(coeffs, affine, filename, basis_type)`` tuples. ``coeffs`` must
-        be a 4D ndarray, otherwise the entry is skipped with a warning.
+        be a 4D ndarray with a symmetric SH count, or a full SH count when the
+        fourth tuple element is ``"standard"``. Invalid entries are logged
+        and skipped.
     sh_basis : str, optional
-        SH basis of NIfTI ODFs: ``"descoteaux07"`` (DIPY legacy) or
-        ``"tournier07"`` (MRtrix3).
+        Input convention for ODF files and unlabelled arrays: ``"descoteaux07"``
+        (latest), ``"descoteaux07_legacy"`` (old DIPY), ``"tournier07"``
+        (MRtrix 0.2), or ``"tournier19"`` (MRtrix3). A fourth tuple element
+        overrides this selection.
+        Unsupported values are logged and use latest Descoteaux07.
     is_cluster : bool, optional
         Whether to cluster the tractograms.
-    is_light_version : bool, optional
-        Whether to render tractograms as ``"Line"`` instead of ``"Tube"``,
-        which improves performance for large tractograms.
+    streamlines_as_tubes : bool, optional
+        Whether to render tractograms as ``"Tube"`` instead of ``"Line"``.
+        Lines are the default because tubes can be slow for large tractograms.
     glass_brain : bool, optional
         Whether to render surfaces black with the ``"basic"`` material at
         25% opacity and default the background to white.
@@ -165,7 +184,7 @@ class Skyline:
         sh_coeffs=None,
         sh_basis="descoteaux07",
         is_cluster=False,
-        is_light_version=False,
+        streamlines_as_tubes=False,
         glass_brain=False,
         bg_color=None,
         tract_colors=None,
@@ -221,15 +240,20 @@ class Skyline:
             Already-loaded spherical harmonic coefficient data to show at
             startup, as ``(coeffs, affine)``, ``(coeffs, affine, filename)`` or
             ``(coeffs, affine, filename, basis_type)`` tuples. ``coeffs`` must
-            be a 4D ndarray, otherwise the entry is skipped with a warning.
+            be a 4D ndarray with a symmetric SH count, or a full SH count when the
+            fourth tuple element is ``"standard"``. Invalid entries are logged
+            and skipped.
         sh_basis : str, optional
-            SH basis of NIfTI ODFs: ``"descoteaux07"`` (DIPY legacy) or
-            ``"tournier07"`` (MRtrix3).
+            Input convention for ODF files and unlabelled arrays: ``"descoteaux07"``
+            (latest), ``"descoteaux07_legacy"`` (old DIPY), ``"tournier07"``
+            (MRtrix 0.2), or ``"tournier19"`` (MRtrix3). A fourth tuple element
+            overrides this selection.
+            Unsupported values are logged and use latest Descoteaux07.
         is_cluster : bool, optional
             Whether to cluster the tractograms.
-        is_light_version : bool, optional
-            Whether to render tractograms as ``"Line"`` instead of ``"Tube"``,
-            which improves performance for large tractograms.
+        streamlines_as_tubes : bool, optional
+            Whether to render tractograms as ``"Tube"`` instead of ``"Line"``.
+            Lines are the default because tubes can be slow for large tractograms.
         glass_brain : bool, optional
             Whether to render surfaces black with the ``"basic"`` material at
             25% opacity and default the background to white.
@@ -286,8 +310,7 @@ class Skyline:
         the key otherwise. Skyline restores its previous value or absence after
         setup/start returns or raises.
         """
-        if sh_basis not in SH_BASES:
-            raise ValueError(f"sh_basis must be one of {SH_BASES}, got {sh_basis!r}.")
+        sh_basis = _validate_sh_basis(sh_basis)
         self.size = (1200, 1000)
         self.ui_size = (400, self.size[1])
         dipy_offscreen_requested = os.environ.get("DIPY_OFFSCREEN", "").lower() in (
@@ -304,9 +327,14 @@ class Skyline:
         self._cluster_length_thr = cluster_length_thr
         self._buan_pvals = buan_pvals
         self._sh_basis = sh_basis
+        self._window_server = None
+        self._pending_open_paths = []
+        self._shown_files = []
         previous_fury_offscreen = os.environ.get("FURY_OFFSCREEN")
         try:
             if self._visualizer_type != "stealth":
+                if self._visualizer_type == "standalone":
+                    self._window_server = WindowServer.start()
                 self.window = create_window(
                     visualizer_type=self._visualizer_type,
                     size=self.size,
@@ -319,6 +347,7 @@ class Skyline:
                         ),
                     ],
                 )
+                viz_actor.gizmo(self.window)
             else:
                 title = "DIPY SKYLINE"
                 if out_stealth_png is not None:
@@ -356,7 +385,7 @@ class Skyline:
             self._pending_sync_requests = []
             self._pending_scene_ops = []
             self._is_cluster = is_cluster
-            self._is_light_version = is_light_version
+            self._streamlines_as_tubes = streamlines_as_tubes
             self._glass_brain = glass_brain
             self._tractogram_help = False
             self.window.renderer.add_event_handler(self.handle_key_events, "key_down")
@@ -378,8 +407,15 @@ class Skyline:
                     file_dialog_callback=self._append_visualization,
                     bg_color_callback=self._update_background_color,
                     snapshot_callback=self._save_snapshot,
+                    sh_basis=sh_basis,
+                    slice_controls_callback=self._get_global_slice_controls,
+                    slice_position_callback=self._set_global_slice_position,
+                    slice_visibility_callback=self._set_global_slice_visibility,
                 )
                 self.window._imgui.set_gui(self.draw_ui)
+                if self._visualizer_type == "standalone":
+                    set_drop_callback(self.window, self.handle_drop)
+                    loop.call_later(_WINDOW_POLL_SECONDS, self._poll_window_server)
             else:
                 self.UI_window = None
 
@@ -416,6 +452,14 @@ class Skyline:
             self._direct_load = False
             self.window.start()
         finally:
+            if self._window_server is not None:
+                self._window_server.close()
+                self._pending_open_paths.extend(self._window_server.receive())
+            if self._pending_open_paths:
+                logger.warning(
+                    "Skyline closed before opening: "
+                    f"{', '.join(self._pending_open_paths)}"
+                )
             if previous_fury_offscreen is None:
                 os.environ.pop("FURY_OFFSCREEN", None)
             else:
@@ -521,6 +565,83 @@ class Skyline:
             self.window.screens[0].scene.remove(self._tractogram_help)
             self._tractogram_help = False
 
+    def _poll_window_server(self):
+        """Keep a standalone window up to date and receive files from launches.
+
+        Runs on the render loop every ``_WINDOW_POLL_SECONDS`` and reschedules
+        itself. When the displayed files change, the window title follows.
+        While the window has the focus it counts as the one used last, which
+        is where launches open their files. Files that arrive are queued and
+        the window comes to the front. Once the window is closed it stops the
+        server, so that later requests fail and the launcher opens a new
+        window instead. Without a server, only the title is kept up to date.
+        """
+        server = self._window_server
+        if self.window.window.get_closed():
+            if server is not None:
+                server.close()
+            return
+        if server is not None:
+            if is_window_focused(self.window):
+                server.touch()
+            paths = server.receive()
+            if paths:
+                self._pending_open_paths.extend(
+                    path for path in paths if path not in self._pending_open_paths
+                )
+                focus_window(self.window)
+        names = [visualization.name for visualization in self.visualizations]
+        if names != self._shown_files:
+            self._shown_files = names
+            self.window.window.set_title(window_title(names))
+        loop.call_later(_WINDOW_POLL_SECONDS, self._poll_window_server)
+
+    def handle_drop(self, paths):
+        """Queue the files dropped on the window for loading.
+
+        Files that Skyline cannot open are skipped, logged and, when the UI
+        exists, listed in a dialog. The others load once loading is idle, like
+        the files received from other launches. At most ``MAX_FILES`` files
+        wait in the queue; the rest are ignored.
+
+        Parameters
+        ----------
+        paths : list of str
+            Paths of the dropped files and folders.
+        """
+        errors = []
+        ignored = 0
+        for text in paths:
+            try:
+                path = str(checked_file(text))
+            except ValueError as err:
+                errors.append(str(err))
+                continue
+            if path in self._pending_open_paths:
+                continue
+            if len(self._pending_open_paths) >= MAX_FILES:
+                ignored += 1
+            else:
+                self._pending_open_paths.append(path)
+        if ignored:
+            errors.append(
+                f"Skyline opens at most {MAX_FILES} files at a time; {ignored} ignored."
+            )
+        for error in errors:
+            logger.warning(error)
+        if errors and self.UI_window is not None:
+            self.UI_window.show_error(errors)
+
+    def _open_pending_files(self):
+        """Load the files received from other launches once loading is idle.
+
+        A batch in progress owns the loading counters, so the received files
+        wait until it finishes.
+        """
+        if self._pending_open_paths and self._loading_total == 0:
+            paths, self._pending_open_paths = self._pending_open_paths, []
+            self._append_visualization(filenames=paths)
+
     def draw_ui(self):
         """Draw the ImGui overlay for a single frame.
 
@@ -530,12 +651,14 @@ class Skyline:
         pending background color change and refreshing if required.
         """
         process_async_callbacks()
+        self._open_pending_files()
         self._is_drawing_ui = True
         try:
-            if len(self.visualizations) == 0 and self._loading_total == 0:
-                self.UI_window.request_file_dialog = True
-            else:
-                self.UI_window.request_file_dialog = False
+            self.UI_window.request_file_dialog = (
+                len(self.visualizations) == 0
+                and self._loading_total == 0
+                and not self._pending_open_paths
+            )
             self.UI_window.render()
         finally:
             self._is_drawing_ui = False
@@ -700,6 +823,89 @@ class Skyline:
                 )
         self._refresh_requested = True
 
+    def _get_global_slice_reference(self):
+        """Return the registered synchronized slice reference."""
+        eligible = [
+            viz
+            for viz in self.visualizations
+            if isinstance(viz, (Image3D, Peak3D, SHGlyph3D)) and viz._synchronize
+        ]
+        if self.active_image in eligible:
+            return self.active_image
+        if self._slice_focus_viz in eligible:
+            return self._slice_focus_viz
+        return eligible[-1] if eligible else None
+
+    def _get_global_slice_controls(self):
+        """Return the reference, slider values, bounds, and visibility."""
+        datasets = (
+            self._image_visualizations
+            + self._peak_visualizations
+            + self._sh_glyph_visualizations
+        )
+        if not datasets:
+            return None
+        visibility = [
+            any(viz._slice_visibility[axis] for viz in datasets) for axis in range(3)
+        ]
+        reference = self._get_global_slice_reference()
+        if reference is None:
+            return None, None, None, visibility
+        if isinstance(reference, Image3D):
+            shape = reference.dwi.shape[:3]
+        elif isinstance(reference, Peak3D):
+            shape = reference.peaks.shape[:3]
+        else:
+            shape = reference.shape
+        values = slice_slider_values_from_state(
+            reference.state, affine=reference.affine
+        )
+        bounds = slice_slider_bounds(shape, affine=reference.affine)
+        return reference.name, values, bounds, visibility
+
+    def _set_global_slice_position(self, axis, value):
+        """Move synchronized slices in the reference's slider coordinates.
+
+        Parameters
+        ----------
+        axis : int
+            X/Y/Z axis index.
+        value : float
+            Slice slider coordinate.
+        """
+        reference = self._get_global_slice_reference()
+        if reference is None:
+            return
+        values = slice_slider_values_from_state(
+            reference.state, affine=reference.affine
+        ).copy()
+        values[axis] = round(value)
+        new_state = slice_state_from_slider_values(values, affine=reference.affine)
+        reference.update_state(new_state)
+        self._synchronize_visualizations(reference, new_state)
+        self.request_refresh()
+
+    def _set_global_slice_visibility(self, axis, visible):
+        """Set one slice axis across all datasets, regardless of synchronization.
+
+        Parameters
+        ----------
+        axis : int
+            X/Y/Z axis index.
+        visible : bool
+            Whether to show this axis.
+        """
+        for viz in (
+            self._image_visualizations
+            + self._peak_visualizations
+            + self._sh_glyph_visualizations
+        ):
+            visibility = viz._slice_visibility.copy()
+            visibility[axis] = visible
+            if visibility != viz._slice_visibility:
+                viz.set_slice_visibility(visibility)
+        self.request_refresh()
+
     def _get_reference_slice_state(self):
         """Return a snapshot of the current slice pose for load-time alignment.
 
@@ -781,6 +987,7 @@ class Skyline:
             n_peak_before = len(self._peak_visualizations)
             n_sh_before = len(self._sh_glyph_visualizations)
             reference_slice_state = self._get_reference_slice_state()
+            global_slice_controls = self._get_global_slice_controls()
             self._load_visualiations(
                 loaded_files["images"],
                 loaded_files["peaks"],
@@ -797,6 +1004,14 @@ class Skyline:
                 n_peak_before,
                 n_sh_before,
             )
+            if global_slice_controls is not None:
+                visibility = global_slice_controls[3]
+                for viz in (
+                    self._image_visualizations[n_img_before:]
+                    + self._peak_visualizations[n_peak_before:]
+                    + self._sh_glyph_visualizations[n_sh_before:]
+                ):
+                    viz.set_slice_visibility(visibility)
 
             if self._visualizer_type != "stealth":
                 self._update_tractogram_helper()
@@ -808,8 +1023,7 @@ class Skyline:
             ):
                 update_camera(
                     self.window.screens[0].camera,
-                    None,
-                    self.window.screens[0].scene,
+                    target=self.window.screens[0].scene,
                 )
 
         if (
@@ -946,7 +1160,9 @@ class Skyline:
             Loaded spherical harmonic coefficient data, as
             ``(coeffs, affine)``, ``(coeffs, affine, filename)`` or
             ``(coeffs, affine, filename, basis_type)`` tuples. Entries whose
-            ``coeffs`` is not a 4D ndarray are skipped with a warning.
+            ``coeffs`` is not a 4D ndarray with a valid SH count are logged and
+            skipped. Explicit ``"standard"`` tuples use a full SH count;
+            other inputs use a symmetric count.
         is_cluster : bool, optional
             Overrides ``self._is_cluster`` for the tractograms in this batch.
         async_clustering : bool, optional
@@ -1008,7 +1224,7 @@ class Skyline:
                 idx,
                 is_cluster=is_cluster if is_cluster is not None else self._is_cluster,
                 thr=self._cluster_thr,
-                line_type="Line" if self._is_light_version else "Tube",
+                line_type="Tube" if self._streamlines_as_tubes else "Line",
                 render_callback=self.request_refresh,
                 colormap=self._color_gen,
                 tract_colors=self._tract_colors,
@@ -1030,11 +1246,8 @@ class Skyline:
                 filename = f"ODFs {idx}"
                 if len(input) >= 3:
                     filename = input[2]
-                if not isinstance(coeffs, np.ndarray) or len(coeffs.shape) != 4:
-                    logger.warning(
-                        f"The provide file: {filename} does not "
-                        "contain any SH coefficients or is not a 4D array."
-                    )
+                full_basis = len(input) == 4 and input[3] == "standard"
+                if not _valid_shm_coeffs(coeffs, filename, full_basis=full_basis):
                     continue
             sh3d = create_shm_visualization(
                 input,
@@ -1042,6 +1255,7 @@ class Skyline:
                 render_callback=self.request_refresh,
                 scale=1.0,
                 l_max=8,
+                basis_type=self._sh_basis,
                 sync_callback=self._synchronize_visualizations,
             )
             self._add_visualization(sh3d)
@@ -1055,7 +1269,7 @@ class Skyline:
             self.UI_window.request_file_dialog = True
 
     def _append_visualization(
-        self, *, filenames=None, rois=None, peaks=None, shm_coeffs=None
+        self, *, filenames=None, rois=None, peaks=None, shm_coeffs=None, sh_basis=None
     ):
         """Load files from disk asynchronously and queue them for display.
 
@@ -1074,7 +1288,12 @@ class Skyline:
             List of ``.pam5`` or NIfTI (.nii, .nii.gz) peak file paths.
         shm_coeffs : list of str, optional
             Paths to spherical harmonic coefficient files to load.
+        sh_basis : str or None, optional
+            Source convention for this batch, or the viewer's input default.
+            Unsupported values are logged and use latest Descoteaux07.
         """
+        batch_sh_basis = self._sh_basis if sh_basis is None else sh_basis
+        batch_sh_basis = _validate_sh_basis(batch_sh_basis)
         total_files = (
             len(filenames or [])
             + len(rois or [])
@@ -1093,7 +1312,7 @@ class Skyline:
                 rois=rois,
                 peaks=peaks,
                 shm_coeffs=shm_coeffs,
-                sh_basis=self._sh_basis,
+                sh_basis=batch_sh_basis,
             )
 
         def on_files_loaded(loaded_files, exception):
@@ -1180,6 +1399,12 @@ class Skyline:
 
         if viz is self._slice_focus_viz:
             self._slice_focus_viz = None
+        if viz is self.active_image:
+            self.active_image = (
+                self._image_visualizations[-1] if self._image_visualizations else None
+            )
+            for image in self._image_visualizations:
+                image.active = image is self.active_image
 
         if len(self.visualizations) == 0 and self.UI_window is not None:
             self.UI_window.request_file_dialog = True
@@ -1393,7 +1618,7 @@ def skyline_from_files(
     shm_coeffs=None,
     sh_basis="descoteaux07",
     is_cluster=False,
-    is_light_version=False,
+    streamlines_as_tubes=False,
     glass_brain=False,
     bg_color=None,
     tract_colors=None,
@@ -1434,17 +1659,18 @@ def skyline_from_files(
         Tuple of path for each peaks file (.pam5, or NIfTI with shape
         (X, Y, Z, 3*N) or (X, Y, Z, N, 3)) to be added to the Skyline viewer.
     shm_coeffs : list of str, optional
-        File paths for spherical harmonics coefficients to be loaded into
-        the Skyline viewer. Only ``.pam5`` files are supported; other
-        extensions are silently skipped.
+        File paths for spherical harmonics coefficients (``.pam5``, ``.nii``,
+        or ``.nii.gz``). Unsupported extensions are logged and skipped.
     sh_basis : str, optional
-        SH basis of NIfTI ODFs: 'descoteaux07' (DIPY legacy) or 'tournier07'
-        (MRtrix3).
+        Input convention for PAM and NIfTI ODFs: ``"descoteaux07"`` (latest),
+        ``"descoteaux07_legacy"`` (old DIPY), ``"tournier07"`` (MRtrix 0.2),
+        or ``"tournier19"`` (MRtrix3).
+        Unsupported values are logged and use latest Descoteaux07.
     is_cluster : bool, optional
         Whether to cluster the tractograms.
-    is_light_version : bool, optional
-        Whether to render tractograms as ``"Line"`` instead of ``"Tube"``,
-        which improves performance for large tractograms.
+    streamlines_as_tubes : bool, optional
+        Whether to render tractograms as ``"Tube"`` instead of ``"Line"``.
+        Lines are the default because tubes can be slow for large tractograms.
     glass_brain : bool, optional
         Whether to render surfaces black with the ``"basic"`` material at
         25% opacity and default the background to white.
@@ -1508,7 +1734,7 @@ def skyline_from_files(
         initial_shm_coeffs=shm_coeffs,
         sh_basis=sh_basis,
         is_cluster=is_cluster,
-        is_light_version=is_light_version,
+        streamlines_as_tubes=streamlines_as_tubes,
         glass_brain=glass_brain,
         bg_color=bg_color,
         tract_colors=tract_colors,
@@ -1533,7 +1759,7 @@ def skyline(
     sh_coeffs=None,
     sh_basis="descoteaux07",
     is_cluster=False,
-    is_light_version=False,
+    streamlines_as_tubes=False,
     glass_brain=False,
     bg_color=None,
     tract_colors=None,
@@ -1589,15 +1815,20 @@ def skyline(
         Already-loaded spherical harmonic coefficient data to show at
         startup, as ``(coeffs, affine)``, ``(coeffs, affine, filename)`` or
         ``(coeffs, affine, filename, basis_type)`` tuples. ``coeffs`` must
-        be a 4D ndarray, otherwise the entry is skipped with a warning.
+        be a 4D ndarray with a symmetric SH count, or a full SH count when the
+        fourth tuple element is ``"standard"``. Invalid entries are logged
+        and skipped.
     sh_basis : str, optional
-        SH basis of NIfTI ODFs: 'descoteaux07' (DIPY legacy) or 'tournier07'
-        (MRtrix3).
+        Input convention for ODF files and unlabelled arrays: ``"descoteaux07"``
+        (latest), ``"descoteaux07_legacy"`` (old DIPY), ``"tournier07"``
+        (MRtrix 0.2), or ``"tournier19"`` (MRtrix3). A fourth tuple element
+        overrides this selection.
+        Unsupported values are logged and use latest Descoteaux07.
     is_cluster : bool, optional
         Whether to cluster the tractograms.
-    is_light_version : bool, optional
-        Whether to render tractograms as ``"Line"`` instead of ``"Tube"``,
-        which improves performance for large tractograms.
+    streamlines_as_tubes : bool, optional
+        Whether to render tractograms as ``"Tube"`` instead of ``"Line"``.
+        Lines are the default because tubes can be slow for large tractograms.
     glass_brain : bool, optional
         Whether to render surfaces black with the ``"basic"`` material at
         25% opacity and default the background to white.
@@ -1659,6 +1890,10 @@ def skyline(
     Window creation sets ``FURY_OFFSCREEN`` to ``1`` for stealth or removes
     the key otherwise. Skyline restores its previous value or absence after
     setup/start returns or raises.
+
+    Global visibility affects all slice datasets; positions affect synchronized
+    datasets only. Individual visibility changes remain local.
+    Titles select layers; trailing arrows toggle expansion.
     """
     return Skyline(
         visualizer_type=visualizer_type,
@@ -1669,7 +1904,7 @@ def skyline(
         tractograms=tractograms,
         sh_coeffs=sh_coeffs,
         is_cluster=is_cluster,
-        is_light_version=is_light_version,
+        streamlines_as_tubes=streamlines_as_tubes,
         glass_brain=glass_brain,
         bg_color=bg_color,
         tract_colors=tract_colors,

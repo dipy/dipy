@@ -1,4 +1,5 @@
 cython_sources = [
+  '_localpca',
   'denspeed',
   'enhancement_kernel',
   'pca_noise_estimate',
@@ -22,6 +23,7 @@ python_sources = ['__init__.py',
   'adaptive_soft_matching.py',
   'bias_correction.py',
   'gibbs.py',
+  'gibbs_webgpu.py',
   'localpca.py',
   'nlmeans.py',
   'noise_estimate.py',

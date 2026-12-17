@@ -10,9 +10,9 @@ import pytest
 
 from dipy.utils.optpkg import optional_package
 
-_, has_fury, _ = optional_package("fury", min_version="2.0.0")
+_, has_fury, _ = optional_package("fury", min_version="2.2.0")
 if not has_fury:
-    pytest.skip("Requires fury>=2.0.0", allow_module_level=True)
+    pytest.skip("Requires fury>=2.2.0", allow_module_level=True)
 else:
     from dipy.viz.skyline.UI import elements
     from dipy.viz.skyline.UI.elements import (
@@ -20,9 +20,7 @@ else:
         normalize_picker_color,
     )
 
-_, has_imgui, _ = optional_package(
-    "imgui_bundle", min_version="1.92.600", max_version="1.92.801"
-)
+_, has_imgui, _ = optional_package("imgui_bundle", min_version="1.93.0")
 
 if has_imgui:
     from dipy.viz.skyline.UI.elements import (
@@ -43,7 +41,7 @@ if has_imgui:
     )
 
 requires_imgui = pytest.mark.skipif(
-    not has_imgui, reason="Requires imgui_bundle>=1.92.600,<=1.92.801"
+    not has_imgui, reason="Requires imgui_bundle>=1.93.0"
 )
 
 # Hit points measured from a real frame drawn at the harness origin (50, 50).
@@ -256,15 +254,23 @@ def test_section_header_is_inert_without_input(ui):
 
 
 @requires_imgui
-def test_section_header_body_click_opens_the_section(ui):
+@pytest.mark.parametrize("is_open", [False, True])
+@pytest.mark.parametrize("is_visible", [False, True])
+def test_section_header_body_click_preserves_expansion_and_selects(
+    ui, is_open, is_visible
+):
     result = ui.click(
         lambda: render_section_header(
-            "Images", is_open=False, type="image", width=HEADER_WIDTH
+            "Images",
+            is_open=is_open,
+            is_visible=is_visible,
+            type="image",
+            width=HEADER_WIDTH,
         ),
         at=HEADER_BODY,
     )
 
-    assert result == (True, True, False, True)
+    assert result == (is_open, is_visible, False, True)
 
 
 @requires_imgui
@@ -810,3 +816,32 @@ def test_confirmation_dialog_accepts_custom_button_labels(ui):
     )
 
     assert state == "already_open"
+
+
+@requires_imgui
+def test_confirmation_dialog_without_cancel_centers_the_okay_button(ui):
+    from imgui_bundle import imgui
+
+    title = "Confirm##single"
+
+    def dialog():
+        return open_confirmation_dialog(title, "Sure?", cancel_text=None)
+
+    def probe():
+        dialog()
+        popup = imgui.internal.find_window_by_name(title)
+        padding = imgui.get_style().window_padding.y
+        return (
+            popup.pos.x + popup.size.x / 2,
+            popup.pos.y + popup.size.y - padding - imgui.get_frame_height() / 2,
+        )
+
+    ui.draw(lambda: imgui.open_popup(title))
+    for _ in range(3):
+        ui.draw(dialog)
+    position = ui.draw(probe)
+    for _ in range(3):
+        ui.draw(dialog, mouse=position)
+    ui.draw(dialog, mouse=position, press=True)
+
+    assert ui.draw(dialog, mouse=position) == "okay"

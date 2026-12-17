@@ -1041,6 +1041,19 @@ def test_extract_b0():
     npt.assert_almost_equal(result_grouped[..., 0], result_first)
     npt.assert_almost_equal(result_grouped[..., 1], dwi[..., 2:4].mean(axis=-1))
 
+    # Contiguous grouping when the first volume is not a b0
+    late_b0_mask = np.array([False, True, True, False, True])
+    result_grouped = extract_b0(
+        dwi, late_b0_mask, group_contiguous_b0=True, strategy="mean"
+    )
+    npt.assert_almost_equal(result_grouped[..., 0], dwi[..., 1:3].mean(axis=-1))
+    npt.assert_almost_equal(result_grouped[..., 1], dwi[..., 4])
+    result_grouped = extract_b0(
+        dwi, late_b0_mask, group_contiguous_b0=True, strategy="first"
+    )
+    npt.assert_array_equal(result_grouped[..., 0], dwi[..., 1])
+    npt.assert_array_equal(result_grouped[..., 1], dwi[..., 4])
+
     npt.assert_raises(ValueError, extract_b0, dwi, b0_mask, strategy="max")
     npt.assert_raises(ValueError, extract_b0, dwi[..., 0], b0_mask)
     npt.assert_raises(ValueError, extract_b0, dwi, b0_mask[:, None])
@@ -1095,6 +1108,13 @@ def test_ensure_orientation():
     )
     ras_affine = get_affine_with_new_orientation(affine)
     npt.assert_equal(get_orientation_from_affine(ras_affine), "RAS")
+
+    # Already in the new orientation
+    npt.assert_array_equal(get_affine_with_new_orientation(ras_affine), ras_affine)
+    lps_affine = get_affine_with_new_orientation(affine, new_orientation="LPS")
+    npt.assert_array_equal(
+        get_affine_with_new_orientation(lps_affine, new_orientation="lps"), lps_affine
+    )
 
     with pytest.raises(ValueError, match="affine must be a \\(4, 4\\) numpy array"):
         get_affine_with_new_orientation(np.eye(3))

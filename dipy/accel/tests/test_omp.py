@@ -5,7 +5,7 @@ import os
 from numpy.testing import assert_equal, assert_raises
 import pytest
 
-from dipy.utils.omp import (
+from dipy.accel.omp import (
     _restore_omp_threads,
     _set_omp_threads,
     cpu_count,
@@ -14,7 +14,7 @@ from dipy.utils.omp import (
     have_openmp,
     thread_count,
 )
-from dipy.utils.parallel import has_joblib, has_ray
+from dipy.accel.parallel import has_joblib, has_ray
 
 
 def test_set_omp_threads():

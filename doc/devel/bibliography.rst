@@ -4,7 +4,7 @@
 
 DIPY uses the sphinxcontrib-bibtex_ Sphinx extension to manage the references
 across the code base. This bibliography uses the bibtex_ format and is
-gathered in a file named ``references.bib``.
+gathered in ``dipy/data/files/references.bib``.
 
 The following conventions are used in that file.
 

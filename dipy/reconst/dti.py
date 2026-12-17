@@ -9,6 +9,7 @@ import warnings
 import numpy as np
 import scipy.optimize as opt
 
+from dipy.accel.parallel import paramap
 from dipy.core.geometry import vector_norm
 from dipy.core.gradients import gradient_table
 from dipy.core.onetime import auto_attr
@@ -20,11 +21,92 @@ from dipy.reconst.weights_method import (
     weights_method_wls_m_est,
 )
 from dipy.utils.deprecator import warning_for_keywords
-from dipy.utils.parallel import paramap
+
+
+def lower_triangular_to_cholesky(tensor_elements):
+    """Convert diffusion-tensor elements to Cholesky elements.
+
+    Parameters
+    ----------
+    tensor_elements : array (6,)
+        Six independent elements of the diffusion tensor in lower-triangular
+        order.
+
+    Returns
+    -------
+    cholesky_elements : array (6,)
+        Six elements of the Cholesky decomposition, ordered as
+        ``(R0, R1, R2, R3, R4, R5)`` :footcite:p:`Koay2006b`.
+
+    References
+    ----------
+    .. footbibliography::
+    """
+    R0 = np.sqrt(tensor_elements[0])
+    R3 = tensor_elements[1] / R0
+    R1 = np.sqrt(tensor_elements[2] - R3**2)
+    R5 = tensor_elements[3] / R0
+    R4 = (tensor_elements[4] - R3 * R5) / R1
+    R2 = np.sqrt(tensor_elements[5] - R4**2 - R5**2)
+
+    return np.array([R0, R1, R2, R3, R4, R5])
+
+
+def cholesky_to_lower_triangular(R):
+    """Convert Cholesky elements to diffusion-tensor elements.
+
+    Parameters
+    ----------
+    R : array (6,)
+        Six elements of the Cholesky decomposition, ordered as
+        ``(R0, R1, R2, R3, R4, R5)`` :footcite:p:`Koay2006b`.
+
+    Returns
+    -------
+    tensor_elements : array (6,)
+        Six independent elements of the diffusion tensor in lower-triangular
+        order.
+
+    References
+    ----------
+    .. footbibliography::
+    """
+    Dxx = R[0] ** 2
+    Dxy = R[0] * R[3]
+    Dyy = R[1] ** 2 + R[3] ** 2
+    Dxz = R[0] * R[5]
+    Dyz = R[1] * R[4] + R[3] * R[5]
+    Dzz = R[2] ** 2 + R[4] ** 2 + R[5] ** 2
+    return np.array([Dxx, Dxy, Dyy, Dxz, Dyz, Dzz])
+
 
 MIN_POSITIVE_SIGNAL = 0.0001
 
 ols_resort_msg = "Resorted to OLS solution in some voxels"
+
+
+def _cholesky_to_lower_triangular_jacobian(R):
+    """Jacobian of the Cholesky-to-tensor transformation."""
+    R0, R1, R2, R3, R4, R5 = R
+
+    jacobian = np.zeros((6, 6), dtype=np.result_type(R, float))
+
+    jacobian[0, 0] = 2 * R0
+    jacobian[1, 0] = R3
+    jacobian[1, 3] = R0
+    jacobian[2, 1] = 2 * R1
+    jacobian[2, 3] = 2 * R3
+    jacobian[3, 0] = R5
+    jacobian[3, 5] = R0
+    jacobian[4, 1] = R4
+    jacobian[4, 3] = R5
+    jacobian[4, 4] = R1
+    jacobian[4, 5] = R3
+    jacobian[5, 2] = 2 * R2
+    jacobian[5, 4] = 2 * R4
+    jacobian[5, 5] = 2 * R5
+
+    return jacobian
 
 
 @warning_for_keywords()
@@ -37,23 +119,27 @@ def _roll_evals(evals, *, axis=-1):
     Parameters
     ----------
     evals : array-like
-        Eigenvalues of a diffusion tensor. shape should be (...,3).
+        Eigenvalues of a diffusion tensor. The axis given by `axis` should
+        have length 3.
 
     axis : int, optional
-        The axis of the array which contains the 3 eigenvals. Default: -1
+        The axis of the array which contains the 3 eigenvals.
 
     Returns
     -------
-    evals : array-like
+    evals : ndarray
         Eigenvalues of a diffusion tensor, rolled so that the 3 eigenvals are
-        the last axis.
+        the first axis.
 
     """
-    if evals.shape[-1] != 3:
-        msg = f"Expecting 3 eigenvalues, got {evals.shape[-1]}"
-        raise ValueError(msg)
+    evals = np.asanyarray(evals)
+    if evals.ndim == 0:
+        raise ValueError("evals must have at least one dimension")
 
-    evals = np.rollaxis(evals, axis)
+    evals = np.moveaxis(evals, axis, 0)
+    if evals.shape[0] != 3:
+        msg = f"Expecting 3 eigenvalues, got {evals.shape[0]}"
+        raise ValueError(msg)
 
     return evals
 
@@ -108,7 +194,7 @@ def geodesic_anisotropy(evals, *, axis=-1):
     evals : array-like
         Eigenvalues of a diffusion tensor.
     axis : int, optional
-        Axis of `evals` which contains 3 eigenvalues.
+        Axis of evals which contains 3 eigenvalues.
 
     Returns
     -------
@@ -154,7 +240,7 @@ def geodesic_anisotropy(evals, *, axis=-1):
     log1 = np.zeros(ev1.shape)
     log2 = np.zeros(ev1.shape)
     log3 = np.zeros(ev1.shape)
-    idx = np.nonzero(ev1)
+    idx = np.asarray(np.ma.filled(ev1 != 0, False), dtype=bool)
 
     # this is the definition in :footcite:p:`Batchelor2005`
     detD = np.power(ev1 * ev2 * ev3, 1 / 3.0)
@@ -465,6 +551,9 @@ def mode(q_form):
 
     See :footcite:p:`Ennis2006` for further details about the method.
 
+    Mode is the third orthogonal moment of the eigenvalue distribution
+    :footcite:p:`Chad2021`.
+
     Parameters
     ----------
     q_form : ndarray
@@ -509,6 +598,51 @@ def mode(q_form):
     mode[nonzero] = mode_nonzero
 
     return mode
+
+
+def norm_anisotropy(q_form):
+    r"""
+    Norm of anisotropy (NA) of a diffusion tensor.
+
+    NA is the second orthogonal moment of the eigenvalue distribution. See
+    :footcite:p:`Ennis2006` and :footcite:p:`Chad2021` for further details.
+
+    Parameters
+    ----------
+    q_form : ndarray
+        The quadratic form of a tensor, or an array with quadratic forms of
+        tensors. Should be of shape (x, y, z, 3, 3) or (n, 3, 3) or (3, 3).
+
+    Returns
+    -------
+    na : array
+        Calculated norm of anisotropy in each spatial coordinate.
+
+    Notes
+    -----
+    Quote from :footcite:t:`Chad2021`:
+    "... NA is a shape measure directly based on the variance of the
+    eigenvalues and thus irrespective of alteration in MD. Degeneration of
+    primarily single-tract regions would manifest as decreased NA, whereas
+    selective degeneration of secondary crossing tracts would manifest as
+    increased NA."
+
+    NA is computed as (equation 6 in :footcite:p:`Chad2021`):
+
+    .. math::
+
+        NA = \lVert \widetilde{D} \rVert
+            = \sqrt{(\lambda_1-MD)^2 + (\lambda_2-MD)^2 + (\lambda_3-MD)^2}
+
+    Where :math:`\widetilde{D}` is the deviatoric part of the tensor quadratic form.
+
+    References
+    ----------
+    .. footbibliography::
+    """
+
+    A_squiggle = deviatoric(q_form)
+    return norm(A_squiggle)
 
 
 @warning_for_keywords()
@@ -960,6 +1094,13 @@ class TensorFit:
         return mode(self.quadratic_form)
 
     @auto_attr
+    def na(self):
+        """
+        Norm of anisotropy (NA) calculated from the tensor quadratic form.
+        """
+        return norm_anisotropy(self.quadratic_form)
+
+    @auto_attr
     def md(self):
         r"""
         Mean diffusivity (MD) calculated from cached eigenvalues.
@@ -1158,7 +1299,7 @@ class TensorFit:
             evals = self.evals
             evecs = self.evecs
         lower = 4 * np.pi * np.sqrt(np.prod(evals, -1))
-        projection = np.dot(sphere.vertices, evecs)
+        projection = np.tensordot(sphere.vertices, evecs, axes=(-1, -2))
         projection /= np.sqrt(evals)
         result = ((vector_norm(projection) ** -3) / lower).T
         if len(self.evals.shape) > 1:
@@ -1635,8 +1776,10 @@ def _ols_fit_matrix(design_matrix):
 class _NllsHelper:
     r"""Class with member functions to return nlls error and derivative."""
 
-    # scipy.optimize.leastsq calls this with args=(design_matrix, data, weights)
-    def err_func(self, tensor, design_matrix, data, weights=None):  # pep3102: ignore
+    # scipy.optimize.leastsq passes these arguments positionally.
+    def err_func(
+        self, tensor, design_matrix, data, weights=None, cholesky=False
+    ):  # pep3102: ignore
         r"""
         Error function for the non-linear least-squares fit of the tensor.
 
@@ -1656,6 +1799,13 @@ class _NllsHelper:
             squared residuals such that $S = \sum_i w_i r_i^2$.
 
         """
+
+        if cholesky:
+            r_params = tensor[:6]
+            neg_log_s0 = tensor[6:]
+            d_params = cholesky_to_lower_triangular(r_params)
+            tensor = np.concatenate((d_params, neg_log_s0))
+
         # This is the predicted signal given the params:
         y = np.exp(np.dot(design_matrix, tensor))
         self.y = y  # cache the results
@@ -1681,7 +1831,7 @@ class _NllsHelper:
 
     # scipy.optimize.leastsq calls this with args=(design_matrix, data, weights)
     def jacobian_func(
-        self, tensor, design_matrix, data, weights=None
+        self, tensor, design_matrix, data, weights=None, cholesky=False
     ):  # pep3102: ignore
         r"""The Jacobian is the first derivative of the error function.
 
@@ -1712,11 +1862,20 @@ class _NllsHelper:
         """
         # minus sign, because derivative of residuals = data - y
         # sqrt(w) because w corresponds to the squared residuals
+        if cholesky:
+            r_params = tensor[:6]
+            chol_jacobian = _cholesky_to_lower_triangular_jacobian(r_params)
+
+            effective_design_matrix = design_matrix.copy()
+            effective_design_matrix[:, :6] = design_matrix[:, :6] @ chol_jacobian
+
+        else:
+            effective_design_matrix = design_matrix
 
         if weights is None:
-            return -self.y[:, None] * design_matrix
+            return -self.y[:, None] * effective_design_matrix
         else:
-            return -self.y[:, None] * design_matrix * self.sqrt_w
+            return -self.y[:, None] * effective_design_matrix * self.sqrt_w
 
 
 @warning_for_keywords()
@@ -1777,6 +1936,7 @@ def nlls_fit_tensor(
     return_lower_triangular=False,
     return_leverages=False,
     init_params=None,
+    cholesky=False,
 ):
     r"""
     Fit the cumulant expansion params (e.g. DTI, DKI) using non-linear
@@ -1816,6 +1976,10 @@ def nlls_fit_tensor(
     init_params : array ([X, Y, Z, ...], Npar), optional
         Parameters in lower triangular form as initial optimization guess.
 
+    cholesky : bool, optional
+        If True, use a Cholesky parameterization for fitting the tensor.
+        Default: False.
+
     Returns
     -------
     nlls_params: the eigen-values and eigen-vectors of the tensor in each
@@ -1837,14 +2001,16 @@ def nlls_fit_tensor(
     # Detect if number of parameters corresponds to dti
     dti = npa == 12
 
-    # Flatten for the iteration over voxels:
+    # Flatten data for the iteration over voxels:
     flat_data = data.reshape((-1, data.shape[-1]))
+
+    # Flatten weights for the iteration over voxels:
     weights = weights.reshape((-1, weights.shape[-1])) if weights is not None else None
     if weights is not None:
         assert weights.shape == flat_data.shape, "Weights shape mismatch"
 
+    # Use the OLS method parameters as the starting point for nlls
     if init_params is None:
-        # Use the OLS method parameters as the starting point for nlls
         D, extra = ols_fit_tensor(
             design_matrix,
             flat_data,
@@ -1876,22 +2042,47 @@ def nlls_fit_tensor(
 
     if return_S0_hat:
         model_S0 = np.empty((flat_data.shape[0], 1))
+
+    # Start processing voxels
     for vox in range(flat_data.shape[0]):
+        # Check if voxel only contains zeros
         if np.all(flat_data[vox] == 0):
             raise ValueError("The data in this voxel contains only zeros")
 
         start_params = ols_params[vox]
 
+        if cholesky:
+            tensor_ols = start_params[:6]
+            neg_log_s0 = start_params[6:]
+
+            # remove possible zero eigen-value in starting pars for cholesky
+            evals, evecs = decompose_tensor(from_lower_triangular(tensor_ols))
+            evals = np.maximum(evals, 2e-7)
+
+            dt_clean = lower_triangular(vec_val_vect(evecs, evals))
+
+            r_params = lower_triangular_to_cholesky(dt_clean)
+            start_params = np.concatenate((r_params, neg_log_s0))
+
         weights_vox = weights[vox] if weights is not None else None
 
         try:
             # Do the optimization in this voxel:
+            fit_args = (design_matrix, flat_data[vox], weights_vox)
+            if cholesky:
+                fit_args += (True,)
+
             this_param, status = opt.leastsq(
                 err_func,
                 start_params,
-                args=(design_matrix, flat_data[vox], weights_vox),
+                args=fit_args,
                 Dfun=jac_func,
             )
+
+            if cholesky:
+                r_result = this_param[:6]
+                d_result = cholesky_to_lower_triangular(r_result)
+                this_param = np.concatenate((d_result, this_param[6:]))
 
             flat_params[vox] = this_param
 
@@ -1900,6 +2091,7 @@ def nlls_fit_tensor(
                 from_lower_triangular(this_param[:6]),
                 min_diffusivity=tol / -design_matrix.min(),
             )
+
             params[vox, :3] = evals
             params[vox, 3:12] = evecs.ravel()
 
@@ -1909,10 +2101,13 @@ def nlls_fit_tensor(
             resort_to_OLS = True
             this_param = start_params
 
-            flat_params[vox] = this_param  # NOTE: ignores fail_is_nan
+            if cholesky:
+                this_param = this_param.copy()
+                this_param[:6] = cholesky_to_lower_triangular(this_param[:6])
+
+            flat_params[vox] = this_param
 
             if not fail_is_nan:
-                # Convert diffusion tensor parameters to evals and evecs
                 evals, evecs = decompose_tensor(
                     from_lower_triangular(this_param[:6]),
                     min_diffusivity=tol / -design_matrix.min(),

@@ -22,6 +22,7 @@ from dipy.io.utils import (
     is_reference_info_valid,
     is_rgb_compatible_data,
     read_img_arr_or_path,
+    save_buan_profiles_hdf5,
     split_filename_extension,
     unpack_rgb_array,
 )
@@ -29,6 +30,8 @@ from dipy.testing.decorators import set_random_number_generator
 from dipy.utils.optpkg import optional_package
 
 _, have_polyxios, _ = optional_package("polyxios", min_version="0.2.0")
+pd, have_pandas, _ = optional_package("pandas")
+_, have_tables, _ = optional_package("tables")
 
 FILEPATH_DIX = None
 
@@ -383,3 +386,28 @@ def test_unpack_rgb_array():
     # Plain float → same object
     plain = np.zeros((3, 3, 3), dtype=np.float32)
     assert unpack_rgb_array(plain) is plain
+
+
+@pytest.mark.skipif(
+    not (have_pandas and have_tables), reason="Requires pandas and tables"
+)
+def test_save_buan_profiles_hdf5(tmp_path):
+    fname = tmp_path / "AF_L_fa"
+    for subject, group in (("s1", 0), ("s2", 1)):
+        dt = {
+            "streamline": np.repeat(np.arange(3), 4),
+            "disk": np.tile(np.arange(1, 5), 3),
+            "subject": [subject] * 12,
+            "fa": np.linspace(0, 1, 12),
+            "group": [group] * 12,
+        }
+        save_buan_profiles_hdf5(fname, dt)
+
+    df = pd.read_hdf(fname.with_suffix(".h5"))
+    assert_array_equal(df.columns, ["streamline", "disk", "subject", "fa", "group"])
+    assert len(df) == 24
+    assert_array_equal(df["subject"].unique(), ["s1", "s2"])
+
+    disk = pd.read_hdf(fname.with_suffix(".h5"), where="disk=2")
+    assert_array_equal(disk["disk"], [2] * 6)
+    assert_array_equal(disk["group"], [0, 0, 0, 1, 1, 1])

@@ -2,18 +2,28 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import json
+import pickle
 import types
+import warnings
 
 import numpy as np
 import numpy.testing as npt
 from numpy.testing import assert_almost_equal, assert_array_less
+import pytest
 
 from dipy.core.gradients import gradient_table
 from dipy.data import default_sphere
+from dipy.reconst._force_search import (
+    inner_product_single,
+    prepare_pruned_search,
+    search_inner_product,
+    search_inner_product_pruned,
+)
 from dipy.reconst.force import (
     DEFAULT_FORCE_SEED,
     DEFAULT_NUM_ODI_VALUES,
     DEFAULT_ODI_RANGE,
+    FORCEFit,
     FORCEModel,
     SignalIndex,
     _fwhm_kde_batch,
@@ -23,9 +33,16 @@ from dipy.reconst.force import (
     compute_microstructure_uncertainty_ambiguity,
     compute_uncertainty_ambiguity,
     create_signal_index,
+    force_peaks,
     normalize_signals,
     softmax_stable,
 )
+from dipy.reconst.multi_voxel import MultiVoxelFit
+from dipy.reconst.shm import descoteaux07_legacy_msg, sf_to_sh
+from dipy.testing.decorators import set_random_number_generator
+
+PRUNE_N = 16384
+PRUNE_DIM = 48
 
 
 def _make_gtab(shells):
@@ -42,6 +59,103 @@ def _make_gtab(shells):
         bvals.extend([b] * 6)
         bvecs.extend(dirs.tolist())
     return gradient_table(np.array(bvals, dtype=float), bvecs=np.array(bvecs))
+
+
+@pytest.mark.parametrize("with_odf", [False, True])
+@pytest.mark.parametrize("use_mask", [False, True])
+def test_force_peaks_volume(with_odf, use_mask):
+    """Preserve peak placement and SH across sparse, non-contiguous volumes."""
+    shape = (3, 67, 101)
+    fits = np.full((67, 101, 3), None, dtype=object).transpose(2, 0, 1)
+    fit_mask = np.zeros(shape, dtype=bool)
+    peak_mask = np.zeros(shape, dtype=bool)
+    expected_dirs = np.zeros((*shape, 5, 3), dtype=np.float32)
+    expected_inds = np.full((*shape, 5), -1, dtype=np.int32)
+    expected_vals = np.zeros((*shape, 5), dtype=np.float32)
+    expected_sh = np.zeros((*shape, 28)) if with_odf else None
+    normalized_odfs = []
+    original_odfs = []
+
+    # Leave the beginning empty and include separated voxels near the end.
+    for i, flat_index in enumerate((10_000, 10_001, 19_999, 20_000, 20_300)):
+        voxel = np.unravel_index(flat_index, shape)
+        indices = np.array([i + 2, i + 23])
+        labels = np.zeros(len(default_sphere.vertices), dtype=np.int8)
+        labels[indices] = 1
+        fracs = np.array([0.6, 0.3, 0.0], dtype=np.float32)
+        odf = None
+        if with_odf:
+            odf = np.linspace(i, i + 2, labels.size, dtype=np.float32)
+            if i == 0:
+                odf *= 0.4
+            elif i == 2:
+                odf.fill(2)
+            original_odfs.append((odf, odf.copy()))
+            normalized_odfs.append(
+                (odf - odf.min()) / (odf.max() - odf.min() + 1e-12)
+                if odf.max() > 1
+                else odf
+            )
+        fits[voxel] = FORCEFit(None, {"labels": labels, "fracs": fracs, "odf": odf})
+        fit_mask[voxel] = True
+        peak_mask[voxel] = i != 1
+        if not use_mask or peak_mask[voxel]:
+            expected_dirs[voxel][:2] = default_sphere.vertices[indices]
+            expected_inds[voxel][:2] = indices
+            expected_vals[voxel][:3] = fracs
+
+    fit = MultiVoxelFit(None, fits, fit_mask)
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=descoteaux07_legacy_msg,
+            category=PendingDeprecationWarning,
+        )
+        if with_odf:
+            expected_sh[fit_mask] = sf_to_sh(
+                np.asarray(normalized_odfs), default_sphere, sh_order_max=6
+            )
+        pam = force_peaks(fit, mask=peak_mask if use_mask else None, sh_order=6)
+
+    npt.assert_array_equal(pam.peak_dirs, expected_dirs)
+    npt.assert_array_equal(pam.peak_indices, expected_inds)
+    npt.assert_array_equal(pam.peak_values, expected_vals)
+    if with_odf:
+        npt.assert_allclose(pam.shm_coeff, expected_sh, rtol=1e-12, atol=1e-12)
+        for odf, original in original_odfs:
+            npt.assert_array_equal(odf, original)
+    else:
+        assert pam.shm_coeff is None
+
+
+def test_force_peaks_single_voxel():
+    """Single-voxel conversion retains its original ODF scaling."""
+    indices = np.array([6, 42])
+    labels = np.zeros(len(default_sphere.vertices), dtype=np.int8)
+    labels[indices] = 1
+    fracs = np.array([0.6, 0.3, 0.0], dtype=np.float32)
+    odf = np.linspace(1, 3, labels.size, dtype=np.float32)
+    fit = FORCEFit(None, {"labels": labels, "fracs": fracs, "odf": odf})
+    expected_dirs = np.zeros((5, 3), dtype=np.float32)
+    expected_dirs[:2] = default_sphere.vertices[indices]
+    expected_inds = np.full(5, -1, dtype=np.int32)
+    expected_inds[:2] = indices
+    expected_vals = np.zeros(5, dtype=np.float32)
+    expected_vals[:3] = fracs
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=descoteaux07_legacy_msg,
+            category=PendingDeprecationWarning,
+        )
+        expected_sh = sf_to_sh(odf, default_sphere, sh_order_max=6)
+        pam = force_peaks(fit, sh_order=6)
+
+    npt.assert_array_equal(pam.peak_dirs, expected_dirs)
+    npt.assert_array_equal(pam.peak_indices, expected_inds)
+    npt.assert_array_equal(pam.peak_values, expected_vals)
+    npt.assert_allclose(pam.shm_coeff, expected_sh, rtol=1e-12, atol=1e-12)
 
 
 def test_normalize_signals():
@@ -506,3 +620,231 @@ def test_cache_registry_separates_min_crossing_angles(tmp_path, monkeypatch):
     )
     assert len(list(cache_dir.glob("force_sim_*.npz"))) == 2
     npt.assert_array_equal(again.simulations["signals"], relaxed.simulations["signals"])
+
+
+def _low_rank_library(rng, case):
+    """Rank-6 positive signals (a FORCE-like library) with a degenerate twist."""
+    n = PRUNE_N + 7 if case == "ragged_size" else PRUNE_N
+    coef = rng.random((n, 6))
+    basis = rng.random((6, PRUNE_DIM))
+    library = coef @ basis + 5e-3 * rng.standard_normal((n, PRUNE_DIM))
+    if case == "duplicated_rows":
+        library[1::2] = library[::2]
+    elif case == "zero_rows":
+        library[::100] = 0
+    elif case == "scaled_rows":
+        library *= rng.uniform(0.2, 5, (n, 1))
+    if case != "scaled_rows":
+        norms = np.linalg.norm(library, axis=1, keepdims=True)
+        library /= np.where(norms == 0, 1, norms)
+    return np.ascontiguousarray(library, dtype=np.float32)
+
+
+def _noisy_queries(rng, library, n):
+    """Library rows plus Gaussian noise."""
+    queries = library[rng.integers(0, len(library), n)]
+    queries = queries + 0.03 * rng.standard_normal(queries.shape)
+    return np.ascontiguousarray(queries, dtype=np.float32)
+
+
+def _assert_same_neighbors(queries, library, found, expected, *, tol=1e-6):
+    """Same scores, and same neighbours up to entries tied with the k-th score."""
+    npt.assert_allclose(found[0], expected[0], rtol=tol, atol=tol)
+    exact = queries.astype(np.float64) @ library.astype(np.float64).T
+    for i, (idx, ref_idx) in enumerate(zip(found[1], expected[1])):
+        swapped = np.setxor1d(idx, ref_idx)
+        npt.assert_allclose(exact[i, swapped], expected[0][i, -1], rtol=tol, atol=tol)
+
+
+@pytest.mark.parametrize("k", [1, 50])
+@pytest.mark.parametrize(
+    "case", ["low_rank", "ragged_size", "duplicated_rows", "zero_rows", "scaled_rows"]
+)
+@set_random_number_generator()
+def test_signal_index_pruned_matches_exhaustive(case, k, rng):
+    """Pruned search matches the exhaustive one on degenerate libraries."""
+    library = _low_rank_library(rng, case)
+    queries = _noisy_queries(rng, library, 64)
+    index = SignalIndex(PRUNE_DIM)
+    index.add(library)
+
+    found = index.search(queries, k)
+    expected = search_inner_product(queries, library, k)
+
+    assert found[0].shape == (64, k)
+    assert found[1].dtype == np.int64
+    _assert_same_neighbors(queries, library, found, expected)
+
+
+@set_random_number_generator()
+def test_signal_index_pruned_rescoring_uses_fvec_dot(rng):
+    """Returned scores are the SIMD dot products of the returned rows."""
+    library = _low_rank_library(rng, "low_rank")
+    queries = _noisy_queries(rng, library, 32)
+    index = SignalIndex(PRUNE_DIM)
+    index.add(library)
+
+    distances, indices = index.search(queries, 10)
+
+    expected = [
+        [inner_product_single(q, library[j]) for j in idx]
+        for q, idx in zip(queries, indices)
+    ]
+    npt.assert_array_equal(distances, np.asarray(expected, dtype=np.float32))
+
+
+@set_random_number_generator()
+def test_signal_index_pruned_degenerate_queries(rng):
+    """Zero, NaN and empty queries are handled like the exhaustive search."""
+    library = _low_rank_library(rng, "low_rank")
+    queries = _noisy_queries(rng, library, 4)
+    queries[0] = 0
+    queries[1] = np.nan
+    index = SignalIndex(PRUNE_DIM)
+    index.add(library)
+
+    found = index.search(queries, 10)
+    expected = search_inner_product(queries, library, 10)
+
+    npt.assert_array_equal(found[0][:2], expected[0][:2])
+    npt.assert_array_equal(found[1][:2], expected[1][:2])
+    _assert_same_neighbors(
+        queries[2:],
+        library,
+        (found[0][2:], found[1][2:]),
+        (expected[0][2:], expected[1][2:]),
+    )
+    empty = index.search(np.zeros((0, PRUNE_DIM), dtype=np.float32), 10)
+    assert empty[0].shape == (0, 10)
+    assert empty[1].shape == (0, 10)
+
+
+@set_random_number_generator()
+def test_signal_index_pickle_keeps_pruning(rng):
+    """A pickled index (Ray workers) gives the same results."""
+    library = _low_rank_library(rng, "low_rank")
+    queries = _noisy_queries(rng, library, 8)
+    index = SignalIndex(PRUNE_DIM)
+    index.add(library)
+
+    clone = pickle.loads(pickle.dumps(index))
+
+    for found, expected in zip(clone.search(queries, 10), index.search(queries, 10)):
+        npt.assert_array_equal(found, expected)
+
+
+@set_random_number_generator()
+def test_prepare_pruned_search_skips_unprunable_libraries(rng):
+    """Small, high-rank, low-dimensional and non-finite libraries are not pruned."""
+    low_rank = _low_rank_library(rng, "low_rank")
+    assert prepare_pruned_search(low_rank) is not None
+    assert prepare_pruned_search(low_rank[:500]) is None
+    full_rank = rng.standard_normal((PRUNE_N, PRUNE_DIM)).astype(np.float32)
+    assert prepare_pruned_search(full_rank) is None
+    assert prepare_pruned_search(low_rank[:, :6].copy()) is None
+    with_nan = low_rank.copy()
+    with_nan[5, 3] = np.nan
+    assert prepare_pruned_search(with_nan) is None
+
+
+@set_random_number_generator()
+def test_search_inner_product_pruned_fallback_count(rng):
+    """Zero and infinite queries use the exhaustive search and are counted."""
+    library = _low_rank_library(rng, "low_rank")
+    queries = _noisy_queries(rng, library, 6)
+    queries[1] = 0
+    queries[4] = np.inf
+    prune = prepare_pruned_search(library)
+
+    distances, indices, n_exhaustive = search_inner_product_pruned(
+        queries, library, prune, 10
+    )
+    expected = search_inner_product(queries, library, 10)
+
+    assert n_exhaustive == 2
+    _assert_same_neighbors(queries, library, (distances, indices), expected)
+
+
+@set_random_number_generator()
+def test_search_inner_product_pruned_large_k_is_exhaustive(rng):
+    """k close to the library size falls back to the exhaustive search."""
+    library = _low_rank_library(rng, "low_rank")
+    queries = _noisy_queries(rng, library, 3)
+    prune = prepare_pruned_search(library)
+    k = PRUNE_N - 3
+
+    distances, indices, n_exhaustive = search_inner_product_pruned(
+        queries, library, prune, k
+    )
+
+    assert n_exhaustive == 3
+    expected = search_inner_product(queries, library, k)
+    npt.assert_array_equal(distances, expected[0])
+    npt.assert_array_equal(indices, expected[1])
+
+
+@set_random_number_generator()
+def test_force_fit_pruned_best_match(rng):
+    """FORCEModel.fit returns the maps of the brute-force best match."""
+    n_vox = 24
+    signals = _low_rank_library(rng, "scaled_rows") * 100
+    sims = {
+        "signals": signals,
+        "labels": np.zeros((PRUNE_N, 4), dtype=np.uint8),
+        "fraction_array": rng.random((PRUNE_N, 3)).astype(np.float32),
+        "num_fibers": rng.integers(0, 4, PRUNE_N).astype(np.float32),
+    }
+    for name in (
+        "fa",
+        "md",
+        "rd",
+        "wm_fraction",
+        "gm_fraction",
+        "csf_fraction",
+        "dispersion",
+        "nd",
+    ):
+        sims[name] = rng.random(PRUNE_N).astype(np.float32)
+    data = _noisy_queries(rng, signals, n_vox)
+    model = FORCEModel(None, simulations=sims)
+
+    fit = model.fit(data)
+
+    library = normalize_signals(signals).astype(np.float64)
+    query = normalize_signals(data).astype(np.float64)
+    scores = query @ library.T
+    top = np.argsort(-scores, axis=1)[:, : model.n_neighbors]
+    penalised = np.take_along_axis(scores, top, 1) - (
+        model.penalty * sims["num_fibers"][top]
+    )
+    best = top[np.arange(n_vox), np.argmax(penalised, axis=1)]
+    for name in ("fa", "md", "wm_fraction", "nd"):
+        npt.assert_allclose(getattr(fit, name), sims[name][best], rtol=0, atol=1e-6)
+
+
+@set_random_number_generator()
+def test_force_fit_zero_voxels(rng):
+    """A voxel with a zero signal gets zero parameters; other voxels are unchanged."""
+    n_lib, dim = 500, 20
+    sims = {
+        "signals": rng.random((n_lib, dim)).astype(np.float32),
+        "labels": np.zeros((n_lib, 4), dtype=np.uint8),
+        "fraction_array": rng.random((n_lib, 3)).astype(np.float32),
+        "num_fibers": rng.integers(0, 4, n_lib).astype(np.float32),
+    }
+    for name in ("fa", "md", "rd", "wm_fraction", "gm_fraction", "csf_fraction"):
+        sims[name] = rng.random(n_lib).astype(np.float32) + 0.1
+    sims["dispersion"] = rng.random(n_lib).astype(np.float32)
+    sims["nd"] = rng.random(n_lib).astype(np.float32)
+    model = FORCEModel(None, simulations=sims)
+    data = rng.random((2, 3, dim)).astype(np.float32) + 0.1
+    data[0, 1] = 0
+    signal = data.any(axis=-1)
+
+    fit = model.fit(data)
+
+    assert fit.fa[0, 1] == 0
+    assert fit.wm_fraction[0, 1] == 0
+    npt.assert_array_equal(fit.fa, model.fit(data, mask=signal).fa)
+    npt.assert_array_equal(model.fit(np.zeros_like(data)).fa, 0)
+    assert model.fit(data[0, 1]).fa == 0

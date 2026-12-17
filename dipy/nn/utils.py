@@ -1,9 +1,20 @@
+from collections import OrderedDict
 import math
+import pickle
+import zipfile
 
 import numpy as np
 from scipy.ndimage import affine_transform, map_coordinates
 
+from dipy.nn.unet3d import pack_unet3d_weights, unet3d_forward_cpu
 from dipy.utils.deprecator import warning_for_keywords
+from dipy.utils.optpkg import lazy_import
+
+# Lazy, so that running on the CPU never imports PyTorch.
+torch_unet3d = lazy_import("dipy.nn.torch.unet3d")
+torch_utils = lazy_import("dipy.nn.torch.utils")
+
+UNET3D_DEVICES = ("auto", "cpu", "cuda")
 
 
 @warning_for_keywords()
@@ -389,3 +400,274 @@ def inv_pad_crop(image, crop_vs, pad_vs):
     ]
 
     return image
+
+
+def _rebuild_tensor(storage, offset, size, stride, *args):
+    """Rebuild a pickled PyTorch tensor as a NumPy array.
+
+    Parameters
+    ----------
+    storage : np.ndarray
+        Flat storage of the tensor.
+    offset : int
+        Offset of the tensor in the storage, in elements.
+    size : tuple of int
+        Shape of the tensor.
+    stride : tuple of int
+        Strides of the tensor, in elements.
+    *args
+        Gradient and hook metadata, ignored.
+
+    Returns
+    -------
+    np.ndarray
+        Copy of the tensor data.
+    """
+    return np.lib.stride_tricks.as_strided(
+        storage[offset:],
+        shape=tuple(size),
+        strides=tuple(s * storage.itemsize for s in stride),
+    ).copy()
+
+
+_STATE_DICT_GLOBALS = {
+    ("collections", "OrderedDict"): OrderedDict,
+    ("torch._utils", "_rebuild_tensor_v2"): _rebuild_tensor,
+    ("torch", "FloatStorage"): np.float32,
+    ("torch", "DoubleStorage"): np.float64,
+    ("torch", "HalfStorage"): np.float16,
+    ("torch", "IntStorage"): np.int32,
+    ("torch", "LongStorage"): np.int64,
+}
+
+
+class _StateDictUnpickler(pickle.Unpickler):
+    """Unpickler rebuilding the tensors of a PyTorch state dict as arrays.
+
+    Only the globals listed in ``_STATE_DICT_GLOBALS`` can be loaded, so
+    reading a file cannot execute arbitrary code.
+
+    Parameters
+    ----------
+    file : file object
+        Opened pickle of the state dict.
+    load_storage : callable
+        Called as ``load_storage(dtype, key, numel)`` for each tensor storage
+        of the pickle, it returns the storage as a flat array.
+    """
+
+    def __init__(self, file, *, load_storage):
+        super().__init__(file)
+        self.load_storage = load_storage
+
+    def find_class(self, module, name):
+        try:
+            return _STATE_DICT_GLOBALS[(module, name)]
+        except KeyError:
+            raise pickle.UnpicklingError(
+                f"Unsupported object {module}.{name} in a PyTorch state dict"
+            ) from None
+
+    def persistent_load(self, pid):
+        # The legacy format appends a view metadata field to the zip one.
+        _, dtype, key, _, numel = pid[:5]
+        return self.load_storage(np.dtype(dtype).newbyteorder("<"), key, numel)
+
+
+# First pickle of the files written by torch.save before PyTorch 1.6.
+_LEGACY_MAGIC_NUMBER = 0x1950A86A20F9469CFC6C
+_LEGACY_PROTOCOL_VERSION = 1001
+
+
+def _load_zip_state_dict(fname):
+    """Read a state dict in the zip format used by PyTorch since 1.6.
+
+    Parameters
+    ----------
+    fname : str or Path
+        Path to the file.
+
+    Returns
+    -------
+    object
+        Unpickled state dict.
+    """
+    with zipfile.ZipFile(fname) as archive:
+        pickles = [n for n in archive.namelist() if n.endswith("/data.pkl")]
+        if len(pickles) != 1:
+            raise ValueError(f"{fname} is not a PyTorch state dict")
+        prefix = pickles[0][: -len("/data.pkl")]
+
+        def load_storage(dtype, key, numel):
+            data = archive.read(f"{prefix}/data/{key}")
+            return np.frombuffer(data, dtype=dtype, count=numel)
+
+        with archive.open(pickles[0]) as f:
+            return _StateDictUnpickler(f, load_storage=load_storage).load()
+
+
+def _load_legacy_state_dict(fname):
+    """Read a state dict in the format used by PyTorch before 1.6.
+
+    The file holds a magic number, a protocol version, system information,
+    the state dict and the list of its storage keys, each as a pickle,
+    followed by every storage as its number of elements (int64) and its raw
+    data, in the order of the keys. The storages come after the state dict,
+    so it is unpickled twice: once to find the type of every storage, then
+    once with the storages read.
+
+    Parameters
+    ----------
+    fname : str or Path
+        Path to the file.
+
+    Returns
+    -------
+    object
+        Unpickled state dict.
+    """
+    with open(fname, "rb") as f:
+        header = [_StateDictUnpickler(f, load_storage=None).load() for _ in range(3)]
+        magic, protocol, sys_info = header
+        if (
+            magic != _LEGACY_MAGIC_NUMBER
+            or protocol != _LEGACY_PROTOCOL_VERSION
+            or not isinstance(sys_info, dict)
+            or not sys_info.get("little_endian", False)
+        ):
+            raise ValueError(f"{fname} is not a PyTorch state dict")
+        start = f.tell()
+
+        dtypes = {}
+
+        def record_dtype(dtype, key, numel):
+            dtypes[key] = dtype
+            return np.zeros(numel, dtype=dtype)
+
+        _StateDictUnpickler(f, load_storage=record_dtype).load()
+        keys = _StateDictUnpickler(f, load_storage=None).load()
+        if not isinstance(keys, list) or set(keys) != set(dtypes):
+            raise ValueError(f"{fname} is not a PyTorch state dict")
+        storages = {}
+        for key in keys:
+            numel = int.from_bytes(f.read(8), "little")
+            data = f.read(numel * dtypes[key].itemsize)
+            storages[key] = np.frombuffer(data, dtype=dtypes[key], count=numel)
+
+        f.seek(start)
+        return _StateDictUnpickler(
+            f, load_storage=lambda dtype, key, numel: storages[key][:numel]
+        ).load()
+
+
+def load_state_dict(fname):
+    """Read a PyTorch state dict saved by ``torch.save``, without PyTorch.
+
+    Parameters
+    ----------
+    fname : str or Path
+        Path to the file, either in the zip format used by PyTorch since 1.6
+        or in the legacy format used before.
+
+    Returns
+    -------
+    dict
+        Parameter names mapped to NumPy arrays.
+    """
+    try:
+        if zipfile.is_zipfile(fname):
+            state = _load_zip_state_dict(fname)
+        else:
+            state = _load_legacy_state_dict(fname)
+    except (
+        zipfile.BadZipFile,
+        pickle.UnpicklingError,
+        EOFError,
+        KeyError,
+        TypeError,
+        ValueError,
+    ) as e:
+        raise ValueError(f"Could not read the PyTorch state dict {fname}") from e
+    if not isinstance(state, dict):
+        raise ValueError(f"{fname} is not a PyTorch state dict")
+    return dict(state)
+
+
+def torch_gpu_device(device):
+    """Find the PyTorch GPU to run a network on.
+
+    Parameters
+    ----------
+    device : str
+        Requested device. Only 'auto' and 'cuda' look for a GPU: 'auto'
+        looks for CUDA, 'cuda' for CUDA then the Apple MPS GPU.
+
+    Returns
+    -------
+    torch.device or None
+        The GPU, or None if PyTorch is missing or finds none.
+    """
+    if device not in ("auto", "cuda"):
+        return None
+    return torch_utils.gpu_device(mps=device == "cuda")
+
+
+def load_unet3d(state, *, torch_device=None):
+    """Prepare the weights of the DeepN4 and Synb0 UNet for ``run_unet3d``.
+
+    Parameters
+    ----------
+    state : dict
+        PyTorch state dict of the network, as NumPy arrays.
+    torch_device : torch.device, optional
+        Device to run the network on with PyTorch. If None, the network runs
+        on the CPU without PyTorch.
+
+    Returns
+    -------
+    dict or dipy.nn.torch.unet3d.UNet3D
+        Weights packed for ``unet3d_forward_cpu``, or the PyTorch network on
+        ``torch_device``.
+    """
+    try:
+        weights = pack_unet3d_weights(state)
+    except ValueError as e:
+        raise ValueError(
+            "Expected input for the provided model weights "
+            "do not match the declared model"
+        ) from e
+    if torch_device is None:
+        return weights
+    n_in = state["ec0.0.weight"].shape[1]
+    n_out = state["dl.bias"].shape[0]
+    return torch_utils.load_torch_model(
+        torch_unet3d.UNet3D(n_in, n_out), state, torch_device
+    )
+
+
+def run_unet3d(network, x, *, num_threads=None):
+    """Run the DeepN4 and Synb0 UNet prepared by ``load_unet3d``.
+
+    Parameters
+    ----------
+    network : dict or dipy.nn.torch.unet3d.UNet3D
+        Output of ``load_unet3d``.
+    x : np.ndarray (batch, n_in, D, H, W)
+        Input volumes. D, H and W should be multiples of 8.
+    num_threads : int, optional
+        Number of threads to use on the CPU. If None, the value of the
+        ``OMP_NUM_THREADS`` environment variable is used if set, otherwise
+        all available cores. If < 0, the maximal number of threads minus
+        $|num_threads + 1|$ is used (enter -1 to use as many threads as
+        possible). 0 raises an error. Ignored with PyTorch.
+
+    Returns
+    -------
+    np.ndarray (batch, n_out, D, H, W)
+        Network output, as float32.
+    """
+    if isinstance(network, dict):
+        return np.stack(
+            [unet3d_forward_cpu(v, network, num_threads=num_threads) for v in x]
+        )
+    return torch_utils.run_torch_model(network, x)

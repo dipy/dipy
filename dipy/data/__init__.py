@@ -34,8 +34,10 @@ from dipy.data.fetcher import (
     fetch_hcp,
     fetch_isbi2013_2shell,
     fetch_ivim,
+    fetch_mindgrab_weights,
     fetch_mni_template,
     fetch_ptt_minimal_dataset,
+    fetch_qtab_dwi,
     fetch_resdnn_tf_weights,
     fetch_resdnn_torch_weights,
     fetch_scil_b0,
@@ -47,6 +49,7 @@ from dipy.data.fetcher import (
     fetch_stanford_tracks,
     fetch_syn_data,
     fetch_synb0_test,
+    fetch_synb0_torch_weights,
     fetch_synb0_weights,
     fetch_synthseg_test,
     fetch_synthseg_torch_weights,
@@ -108,8 +111,10 @@ __all__ = [
     "fetch_hcp",
     "fetch_isbi2013_2shell",
     "fetch_ivim",
+    "fetch_mindgrab_weights",
     "fetch_mni_template",
     "fetch_ptt_minimal_dataset",
+    "fetch_qtab_dwi",
     "fetch_resdnn_tf_weights",
     "fetch_resdnn_torch_weights",
     "fetch_scil_b0",
@@ -121,6 +126,7 @@ __all__ = [
     "fetch_stanford_tracks",
     "fetch_syn_data",
     "fetch_synb0_test",
+    "fetch_synb0_torch_weights",
     "fetch_synb0_weights",
     "fetch_synthseg_test",
     "fetch_synthseg_torch_weights",
@@ -439,8 +445,8 @@ def load_sdp_constraints(model_name, *, order=None):
 
     Returns
     -------
-    sdp_constraints : array
-        Constraint matrices
+    sdp_constraints : list of scipy.sparse.csr_array
+        Constraint matrices.
 
     Notes
     -----

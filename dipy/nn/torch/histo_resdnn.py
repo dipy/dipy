@@ -6,11 +6,15 @@ import numpy as np
 from dipy.core.gradients import get_bval_indices, unique_bvals_magnitude
 from dipy.core.sphere import HemiSphere
 from dipy.data import get_fnames, get_sphere
+from dipy.nn.torch.utils import run_torch_model
 from dipy.nn.utils import set_logger_level
 from dipy.reconst.shm import sf_to_sh, sh_to_sf, sph_harm_ind_list
 from dipy.testing.decorators import doctest_skip_parser
-from dipy.utils.logging import logger
+from dipy.utils.logging import get_logger
 from dipy.utils.optpkg import optional_package
+
+# A child of the DIPY logger: ``verbose`` only quiets the model messages.
+logger = get_logger(name="dipy.nn")
 
 torch, have_torch, _ = optional_package("torch", min_version="2.2.0")
 if have_torch:
@@ -19,12 +23,6 @@ else:
 
     class Module:
         pass
-
-    logger.warning(
-        "This model requires Pytorch.\
-                    Please install these packages using \
-                    pip."
-    )
 
 
 class DenseModel(Module):
@@ -210,10 +208,7 @@ class HistoResDNN:
                 f"declared model ({self.sh_size})"
             )
 
-        # Move to correct device (no-op when device=cpu)
-        return (
-            self.model(torch.from_numpy(x_test).to(self.device)).detach().cpu().numpy()
-        )
+        return run_torch_model(self.model, x_test)
 
     def predict(self, data, gtab, *, mask=None, chunk_size=1000):
         """Wrapper function to facilitate prediction of larger dataset.

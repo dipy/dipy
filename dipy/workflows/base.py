@@ -1,11 +1,16 @@
 import argparse
+import contextlib
 import inspect
 import re
 import shutil
+import sys
 import textwrap
 
+from dipy.utils.bibliography import format_references
+from dipy.utils.deprecator import check_deprecated_param
 from dipy.utils.logging import logger
 from dipy.workflows.docstring_parser import NumpyDocString
+from dipy.workflows.references import workflow_citation_keys
 
 _LATEX_SYMBOLS = {
     r"\pm": "±",
@@ -215,8 +220,9 @@ class IntrospectiveArgumentParser(argparse.ArgumentParser):
         )
 
         self.doc = None
+        self._deprecated_options = {}
 
-    def add_workflow(self, workflow):
+    def add_workflow(self, workflow, *, pinned=None):
         """Take a workflow object and use introspection to extract the
         parameters, types and docstrings of its run method. Then add these
         parameters to the current arparser's own params to parse. If the
@@ -227,6 +233,9 @@ class IntrospectiveArgumentParser(argparse.ArgumentParser):
         ----------
         workflow : dipy.workflows.workflow.Workflow
             Workflow from which to infer parameters.
+        pinned : dict, optional
+            Argument values fixed by the command line; references of the
+            branches they rule out are left out of the epilog.
 
         Returns
         -------
@@ -241,11 +250,18 @@ class IntrospectiveArgumentParser(argparse.ArgumentParser):
         extended = "\n".join(npds["Extended Summary"])
         self.description = f"{summary}\n\n{extended}"
 
-        if npds["References"]:
-            ref_text = [text or "\n" for text in npds["References"]]
+        hand_written = "\n".join(
+            line for line in npds["References"] if ".. footbibliography::" not in line
+        ).strip()
+        references = [hand_written] if hand_written else []
+        references += format_references(
+            workflow_citation_keys(type(workflow), pinned=pinned)
+        )
+        if references:
+            ref_text = "\n\n".join(references)
             ref_idx = self.epilog.find("References: \n") + len("References: \n")
             self.epilog = (
-                f"{self.epilog[:ref_idx]}{''.join(ref_text)}\n\n{self.epilog[ref_idx:]}"
+                f"{self.epilog[:ref_idx]}{ref_text}\n\n{self.epilog[ref_idx:]}"
             )
 
         self._output_params = [
@@ -288,6 +304,11 @@ class IntrospectiveArgumentParser(argparse.ArgumentParser):
                 f"same order.\n{mismatches}"
             )
 
+        renamed_params = {}
+        for param in getattr(workflow.run, "__deprecated_params__", ()):
+            if param.new_name is not None:
+                renamed_params.setdefault(param.new_name, []).append(param)
+
         for i, arg in enumerate(args):
             prefix = ""
             is_optional = i >= len_args - len_defaults
@@ -300,6 +321,9 @@ class IntrospectiveArgumentParser(argparse.ArgumentParser):
 
             _args = [f"{prefix}{arg}"]
             _kwargs = {"help": help_msg, "type": dtype, "action": "store"}
+
+            renamed = renamed_params.get(arg, []) if is_optional else []
+            _args += [f"--{param.old_name}" for param in renamed]
 
             if is_optional:
                 default_idx = i - (len_args - len_defaults)
@@ -323,21 +347,31 @@ class IntrospectiveArgumentParser(argparse.ArgumentParser):
                 _kwargs["type"] = str
 
             if isnarg:
-                if is_optional:
+                if is_optional or getattr(workflow, "inputs_are_optional", False):
                     _kwargs["nargs"] = "*"
                 else:
                     _kwargs["nargs"] = "+"
+                if not is_optional:
                     nb_positional_variable += 1
 
             if "out_" in arg:
-                output_args.add_argument(*_args, **_kwargs)
+                action = output_args.add_argument(*_args, **_kwargs)
             else:
                 if _kwargs["action"] not in (
                     "store_true",
                     argparse.BooleanOptionalAction,
                 ):
                     _kwargs["type"] = none_or_dtype(_kwargs["type"])
-                self.add_argument(*_args, **_kwargs)
+                action = self.add_argument(*_args, **_kwargs)
+
+            for param in renamed:
+                for dashes in ("--", "--no-"):
+                    old_option = f"{dashes}{param.old_name}"
+                    if old_option in action.option_strings:
+                        self._deprecated_options[old_option] = (
+                            param,
+                            f"{dashes}{param.new_name}",
+                        )
 
         if nb_positional_variable > 1:
             raise ValueError(
@@ -469,13 +503,55 @@ class IntrospectiveArgumentParser(argparse.ArgumentParser):
         """
 
         ns_args = self.parse_args(args, namespace)
+        self._log_deprecated_options(sys.argv[1:] if args is None else args)
         dct = vars(ns_args)
         res = {k: v for k, v in dct.items() if v is not None}
         res.update({k: None for k, v in res.items() if v == "None"})
         return res
 
+    def _log_deprecated_options(self, args):
+        """Log the deprecation of each old option name used in ``args``.
+
+        Raises the deprecation error instead once the option has expired.
+        """
+        for token in args:
+            if token == "--":
+                break
+            if not token.startswith("--"):
+                continue
+            option = token.split("=", 1)[0]
+            if option in self._deprecated_options:
+                param, new_option = self._deprecated_options[option]
+                logger.warning(
+                    check_deprecated_param(
+                        param, old_label=option, new_label=new_option
+                    )
+                )
+
+    @contextlib.contextmanager
+    def _hide_deprecated_options(self):
+        """Leave the old names of renamed parameters out of usage and help."""
+        saved = [(action, action.option_strings) for action in self._actions]
+        for action in self._actions:
+            action.option_strings = [
+                o for o in action.option_strings if o not in self._deprecated_options
+            ]
+        try:
+            yield
+        finally:
+            for action, option_strings in saved:
+                action.option_strings = option_strings
+
+    def format_usage(self):
+        with self._hide_deprecated_options():
+            return super().format_usage()
+
     def format_help(self):
         """Generate help message with table-formatted argument sections."""
+        with self._hide_deprecated_options():
+            return self._format_help()
+
+    def _format_help(self):
         parts = [self.format_usage()]
 
         if self.description:

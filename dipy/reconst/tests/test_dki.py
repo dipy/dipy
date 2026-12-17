@@ -5,11 +5,13 @@ import warnings
 
 import numpy as np
 from numpy.testing import (
+    assert_allclose,
     assert_almost_equal,
     assert_array_almost_equal,
     assert_array_equal,
     assert_raises,
 )
+import pytest
 
 from dipy.core.geometry import sphere2cart
 from dipy.core.gradients import gradient_table
@@ -40,6 +42,7 @@ from dipy.reconst.weights_method import (
 )
 from dipy.sims.voxel import multi_tensor_dki
 from dipy.testing import check_for_warnings
+from dipy.testing.decorators import set_random_number_generator
 from dipy.utils.optpkg import optional_package
 from dipy.utils.tripwire import TripWireError
 
@@ -429,6 +432,39 @@ def test_dki_fits():
         )
 
         assert_raises(ValueError, dki_M.fit, YN)
+
+
+@pytest.mark.parametrize("n_meas", [None, 14])
+@pytest.mark.parametrize("weights", ["wls", "ols", "array"])
+@set_random_number_generator(2024)
+def test_ls_fit_dki_stacked_matches_per_voxel(weights, n_meas, rng=None):
+    """Stacked voxels give the per-voxel pseudo-inverse solution.
+
+    ``n_meas=14`` leaves fewer measurements than the 22 DKI parameters.
+    """
+    A = dki_design_matrix(gtab_2s)[:n_meas]
+    A_inv = np.linalg.pinv(A)
+    signal = signal_cross[:n_meas]
+    data = signal + rng.normal(scale=2.0, size=(2, 3) + signal.shape)
+    data = np.maximum(data, MIN_POSITIVE_SIGNAL)
+    w = {"wls": True, "ols": False, "array": rng.uniform(0.5, 2, data.shape)}[weights]
+    kwargs = {"return_S0_hat": True, "return_leverages": True, "min_diffusivity": 1e-6}
+
+    (params, s0), lev = ls_fit_dki(A, data, A_inv, weights=w, **kwargs)
+    assert params.shape == (2, 3, 27)
+    for idx in np.ndindex(2, 3):
+        w_voxel = w[idx] if type(w) is np.ndarray else w
+        (p_ref, s0_ref), lev_ref = ls_fit_dki(
+            A, data[idx], A_inv, weights=w_voxel, **kwargs
+        )
+        # Eigenvectors are defined up to sign; compare sign-invariant parts.
+        assert_allclose(params[idx][:3], p_ref[:3], rtol=1e-9)
+        assert_allclose(np.abs(params[idx][3:12]), np.abs(p_ref[3:12]), atol=1e-8)
+        assert_allclose(params[idx][12:], p_ref[12:], rtol=1e-8, atol=1e-12)
+        assert_allclose(s0[idx], s0_ref, rtol=1e-9)
+        assert_allclose(
+            lev["leverages"][idx], lev_ref["leverages"], rtol=1e-8, atol=1e-12
+        )
 
 
 def test_apparent_kurtosis_coef():
@@ -882,6 +918,40 @@ def test_MK_singularities():
         MK_nm = dki.mean_kurtosis(dki_params, analytical=False)
 
         assert_almost_equal(MK_an, MK_nm, decimal=3)
+
+
+@set_random_number_generator()
+def test_dki_nls_cholesky_with_noise(rng):
+    """Test Cholesky NLS on a noisy DKI signal."""
+    if not have_cvxpy:
+        return
+
+    mevals = mevals_cross
+
+    signal_clean, dt_gt, kt_gt = multi_tensor_dki(
+        gtab_2s,
+        mevals,
+        S0=S0,
+        angles=angles_cross,
+        fractions=frac_cross,
+        snr=None,
+    )
+
+    noisy_signal = np.maximum(
+        signal_clean + rng.normal(0.0, S0 / 50.0, signal_clean.shape),
+        MIN_POSITIVE_SIGNAL,
+    )
+
+    model = dki.DiffusionKurtosisModel(
+        gtab_2s, fit_method="NLS", cholesky=True, jac=False
+    )
+    fit = model.fit(noisy_signal)
+
+    evals_gt, _ = decompose_tensor(from_lower_triangular(dt_gt))
+
+    assert np.all(np.isfinite(fit.model_params))
+    assert np.all(fit.evals > 0)
+    assert np.linalg.norm(fit.evals - evals_gt) < 5e-4
 
 
 def test_dki_errors():

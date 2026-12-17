@@ -33,6 +33,7 @@ from dipy.io.utils import has_rgb_dtype, split_filename_extension, unpack_rgb_ar
 from dipy.reconst.shm import convert_sh_descoteaux_tournier, order_from_ncoef
 from dipy.reconst.utils import convert_tensors
 from dipy.tracking.streamlinespeed import length
+from dipy.utils.deprecator import deprecated_params
 from dipy.utils.logging import logger
 from dipy.utils.optpkg import optional_package
 from dipy.utils.tractogram import concatenate_tractogram
@@ -1269,6 +1270,9 @@ class ConcatenateTractogramFlow(Workflow):
     def get_short_name(cls):
         return "concatracks"
 
+    @deprecated_params(
+        "out_extension", new_name="extension", since="1.13", until="1.15"
+    )
     def run(
         self,
         tractogram_files,
@@ -1278,8 +1282,8 @@ class ConcatenateTractogramFlow(Workflow):
         delete_groups=False,
         check_space_attributes=True,
         preallocation=False,
+        extension="trx",
         out_dir="",
-        out_extension="trx",
         out_tractogram="concatenated_tractogram",
     ):
         """Concatenate multiple tractograms into one.
@@ -1304,29 +1308,44 @@ class ConcatenateTractogramFlow(Workflow):
             Preallocated TrxFile has already been generated and is the first
             element in trx_list (Note: delete_groups must be set to True as
             well)
+        extension : string, optional
+            Extension of the resulting tractogram. Formerly named
+            ``out_extension``, deprecated since 1.13.0 and removed in 1.15.0.
         out_dir : string or Path, optional
             Output directory.
-        out_extension : string, optional
-            Extension of the resulting tractogram
         out_tractogram : string, optional
-            Name of the resulting tractogram
+            Name of the resulting tractogram, without extension.
 
         """
+        valid_extensions = ["trk", "trx", "tck", "fib", "dpy", "vtk"]
+        extension = extension.lower()
+        if extension not in valid_extensions:
+            raise ValueError(
+                f"Invalid extension. Valid extensions are: {valid_extensions}"
+            )
+
         io_it = self.get_io_iterator()
+        if not io_it:
+            return
+
+        out_fpath = Path(f"{self.flat_outputs[0]}.{extension}")
+        if not self.update_flat_outputs([out_fpath] * len(self.flat_outputs), io_it):
+            return
 
         trx_list = []
         has_group = False
-        for fpath, _, _ in io_it:
-            _, extension = split_filename_extension(fpath)
-            if extension.lower() in [".trx", ".trk"]:
-                reference = "same"
+        for fpath, _ in io_it:
+            _, in_extension = split_filename_extension(fpath)
+            ref = reference
+            if in_extension.lower() in [".trx", ".trk"]:
+                ref = "same"
 
-            if not reference:
+            if not ref:
                 raise ValueError(
                     "No reference provided. It is needed for tck,fib, dpy or vtk files"
                 )
 
-            tractogram_obj = load_tractogram(fpath, reference, bbox_valid_check=False)
+            tractogram_obj = load_tractogram(fpath, ref, bbox_valid_check=False)
 
             if not isinstance(tractogram_obj, tmm.TrxFile):
                 tractogram_obj = tmm.TrxFile.from_sft(tractogram_obj)
@@ -1343,13 +1362,6 @@ class ConcatenateTractogramFlow(Workflow):
             preallocation=preallocation,
         )
 
-        valid_extensions = ["trk", "trx", "tck", "fib", "dpy", "vtk"]
-        if out_extension.lower() not in valid_extensions:
-            raise ValueError(
-                f"Invalid extension. Valid extensions are: {valid_extensions}"
-            )
-
-        out_fpath = Path(out_dir) / f"{out_tractogram}.{out_extension}"
         save_tractogram(trx.to_sft(), out_fpath, bbox_valid_check=False)
 
 
@@ -1361,18 +1373,42 @@ class ConvertSHFlow(Workflow):
     def run(
         self,
         input_files,
+        to_mrtrix=False,
+        from_mrtrix=False,
+        legacy=None,
+        full_basis=False,
         out_dir="",
         out_file="sh_convert_dipy_mrtrix_out.nii.gz",
     ):
         """Converts SH basis representation between DIPY and MRtrix3 formats.
-        Because this conversion is equal to its own inverse, it can be used to
-        convert in either direction: DIPY to MRtrix3 or vice versa.
+        Without a direction, this conversion is equal to its own inverse, so
+        it can be used to convert in either direction: DIPY to MRtrix3 or vice
+        versa. However, MRtrix3 expresses directions in world space and DIPY
+        in the voxel frame, so unless the image axes are aligned with the
+        world (RAS) axes, set the direction to also reorient the SH with the
+        image affine.
 
         Parameters
         ----------
         input_files : string or Path
             Path to the input files. This path may contain wildcards to
             process multiple inputs at once.
+
+        to_mrtrix : bool, optional
+            Convert from DIPY to MRtrix3, also reorienting the SH using the
+            image affine.
+
+        from_mrtrix : bool, optional
+            Convert from MRtrix3 to DIPY, also reorienting the SH using the
+            image affine.
+
+        legacy : bool, optional
+            Use ``--no-legacy`` if the DIPY SH use the non-legacy
+            ``descoteaux07`` basis, which requires ``--to_mrtrix`` or
+            ``--from_mrtrix``. Legacy basis if not set.
+
+        full_basis : bool, optional
+            True if the SH include odd orders.
 
         out_dir : string or Path, optional
             Where the resulting file will be saved. (default '')
@@ -1382,11 +1418,22 @@ class ConvertSHFlow(Workflow):
             (default 'sh_convert_dipy_mrtrix_out.nii.gz')
         """
 
+        if to_mrtrix and from_mrtrix:
+            raise ValueError("Use only one of to_mrtrix and from_mrtrix.")
+        if legacy is False and not (to_mrtrix or from_mrtrix):
+            raise ValueError("--no-legacy requires --to_mrtrix or --from_mrtrix.")
+        direction = to_mrtrix if (to_mrtrix or from_mrtrix) else None
         io_it = self.get_io_iterator()
 
         for in_file, out_file in io_it:
             data, affine, image = load_nifti(in_file, return_img=True)
-            data = convert_sh_descoteaux_tournier(data)
+            data = convert_sh_descoteaux_tournier(
+                data,
+                affine=None if direction is None else affine,
+                to_mrtrix=direction,
+                legacy=legacy is not False,
+                full_basis=full_basis,
+            )
             save_nifti(out_file, data, affine, hdr=image.header)
 
 
@@ -1404,6 +1451,11 @@ class ConvertTensorsFlow(Workflow):
         out_tensor="converted_tensor",
     ):
         """Converts tensor representation between different formats.
+
+        Tensors are also reoriented between the frames of the formats using
+        the image affine: world space for MRtrix3, the voxel frame for DIPY
+        and ANTs, and for FSL the voxel frame with its first axis flipped for
+        images stored in neurological order (positive determinant).
 
         Parameters
         ----------
@@ -1425,7 +1477,7 @@ class ConvertTensorsFlow(Workflow):
         for fpath, otensor in io_it:
             logger.info(f"Converting {fpath}")
             data, affine, image = load_nifti(fpath, return_img=True)
-            data = convert_tensors(data, from_format, to_format)
+            data = convert_tensors(data, from_format, to_format, affine=affine)
             save_nifti(otensor, data, affine, hdr=image.header)
 
 
