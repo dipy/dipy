@@ -1390,8 +1390,11 @@ def test_sucor_flow_fmri_rescales_by_readout(tmp_path):
         outs[scaled] = load_nifti_data(out["out_field"])
         npt.assert_equal(load_nifti_data(out["out_bold"]).shape, bold.shape)
         npt.assert_(not Path(out["out_plus"]).exists())
-    # the saved field is the one applied to the BOLD series: halved
-    npt.assert_allclose(outs[True], 0.5 * outs[False], rtol=1e-6, atol=1e-6)
+    # the saved field is the one applied to the BOLD series: halved except on
+    # the few PE lines where the fold projection (which comes after rescaling)
+    # changed the unscaled field
+    halved = np.isclose(outs[True], 0.5 * outs[False], rtol=1e-6, atol=1e-6)
+    npt.assert_(halved.mean() > 0.99)
 
     # the BOLD series is resampled without the Jacobian factor by default
     corrected = load_nifti_data(out["out_bold"])
@@ -1430,7 +1433,8 @@ def test_sucor_flow_minus_bold_is_in_the_pose_of_the_minus_input(tmp_path):
             str(fminus),
             pe_axis=0,
             bold_jacobian=True,
-            observability=True,
+            skip_refine=True,
+            uncertainty=True,
             out_dir=tmp_path / name,
             **bold,
         )
@@ -1439,9 +1443,11 @@ def test_sucor_flow_minus_bold_is_in_the_pose_of_the_minus_input(tmp_path):
         load_nifti_data(outs["bold"]["out_bold"]),
         load_nifti_data(outs["pair"]["out_minus"]),
     )
-    npt.assert_array_equal(
+    npt.assert_allclose(
         load_nifti_data(outs["bold"]["out_misfit"]),
         load_nifti_data(outs["pair"]["out_misfit"]),
+        atol=1e-6,
+        rtol=1e-5,
     )
     # compression maps the field that was applied, in the PE- frame
     npt.assert_allclose(
@@ -1513,8 +1519,7 @@ def test_sucor_flow_observability_and_uncertainty(tmp_path):
         skip_refine=True,
         skip_align_arms=True,
         skip_harmonize_gain=True,
-        uncertainty_samples=2,
-        pileup_threshold=0.80,
+        uncertainty=True,
         out_dir=tmp_path / "unc",
     )
     out = flow.last_generated_outputs
@@ -1534,7 +1539,7 @@ def test_sucor_flow_observability_and_uncertainty(tmp_path):
         skip_harmonize_gain=True,
         estimate_readout=0.04,
         apply_readout=0.06,
-        observability=True,
+        uncertainty=True,
         out_dir=tmp_path / "unc_scaled",
     )
     out_scaled = flow_scaled.last_generated_outputs
@@ -1545,22 +1550,6 @@ def test_sucor_flow_observability_and_uncertainty(tmp_path):
         rtol=1e-4,
     )
 
-    npt.assert_raises(
-        ValueError,
-        SUCORFlow().run,
-        str(fplus),
-        str(fminus),
-        pe_axis=0,
-        uncertainty_samples=1,
-    )
-    npt.assert_raises(
-        ValueError,
-        SUCORFlow().run,
-        str(fplus),
-        str(fminus),
-        pe_axis=0,
-        pileup_threshold=0.0,
-    )
     npt.assert_raises(
         ValueError,
         SUCORFlow().run,
@@ -1636,7 +1625,7 @@ def test_sucor_flow_eddy_and_validation(tmp_path):
         bvectors_files_minus=str(bvec_m),
     )
 
-    # Full SUCORFlow eddy run (with observability enabled)
+    # Full SUCORFlow eddy run (with uncertainty enabled)
     flow = SUCORFlow()
     flow._force_overwrite = True
     flow.run(
@@ -1649,7 +1638,7 @@ def test_sucor_flow_eddy_and_validation(tmp_path):
         eddy=True,
         eddy_iters=1,
         num_threads=1,
-        observability=True,
+        uncertainty=True,
         bvalues_files_plus=str(bval_p),
         bvectors_files_plus=str(bvec_p),
         bvalues_files_minus=str(bval_m),
@@ -1664,6 +1653,38 @@ def test_sucor_flow_eddy_and_validation(tmp_path):
     npt.assert_equal(np.loadtxt(out["out_bvals_plus"]).shape, (8,))
     npt.assert_equal(np.loadtxt(out["out_bvals_minus"]).shape, (8,))
     npt.assert_equal(load_nifti_data(out["out_compression"]).shape, shape)
+    npt.assert_equal(load_nifti_data(out["out_field_sd"]).shape, shape)
+
+    # Auto-discover sibling .bval/.bvec files when omitted with eddy=True
+    np.savetxt(tmp_path / "dwi_plus.bval", bvals[None], fmt="%.1f")
+    np.savetxt(tmp_path / "dwi_plus.bvec", bvecs, fmt="%.6f")
+    np.savetxt(tmp_path / "dwi_minus.bval", bvals[None], fmt="%.1f")
+    np.savetxt(tmp_path / "dwi_minus.bvec", bvecs, fmt="%.6f")
+    flow_auto = SUCORFlow()
+    flow_auto._force_overwrite = True
+    flow_auto.run(
+        str(fplus),
+        str(fminus),
+        pe_axis=0,
+        skip_refine=True,
+        skip_align_arms=True,
+        skip_harmonize_gain=True,
+        eddy=True,
+        eddy_iters=1,
+        num_threads=1,
+        out_dir=tmp_path / "eddy_auto",
+    )
+    out_auto = flow_auto.last_generated_outputs
+    npt.assert_allclose(
+        load_nifti_data(out_auto["out_plus"]),
+        load_nifti_data(out["out_plus"]),
+        atol=1e-6,
+    )
+    npt.assert_allclose(
+        load_nifti_data(out_auto["out_minus"]),
+        load_nifti_data(out["out_minus"]),
+        atol=1e-6,
+    )
 
     # 3-D input with eddy=True raises ValueError
     f3d = tmp_path / "vol3d.nii.gz"

@@ -751,8 +751,73 @@ def test_invalid_pe_axis_raises():
     for exc, bad_values in ((ValueError, (-1, -3, 3, 5)), (TypeError, (True, 1.5))):
         for bad in bad_values:
             assert_raises(exc, sc.sucor, vol, vol, VOX, pe_axis=bad)
+            assert_raises(exc, sc.sucor_bold, vol, vol, vol, VOX, pe_axis=bad)
             assert_raises(exc, sc.apply_field, vol, field, pe_axis=bad)
             assert_raises(exc, sc.rescale_field, field, 1.0, pe_axis=bad)
             assert_raises(exc, sc.field_jacobian, field, pe_axis=bad)
             assert_raises(exc, sc.field_compression, field, pe_axis=bad)
             assert_raises(exc, sc.estimate_uncertainty, vol, vol, VOX, pe_axis=bad)
+
+
+def test_sucor_bold():
+    plus, minus, _, _ = _make_pair()
+    bold_4d = np.stack([plus, 0.9 * plus], axis=-1).astype(np.float32)
+    kw = {"pe_axis": PE, "refine": False, "align_arms": False, "harmonize_gain": False}
+
+    # Gradient-echo default omits Jacobian modulation; matches manual pipeline
+    corr_ge, field_ge = sc.sucor_bold(bold_4d, plus, minus, VOX, field_scale=0.6, **kw)
+    _, _, field_ref = sc.sucor(plus, minus, VOX, field_scale=0.6, **kw)
+    assert_array_equal(field_ge, field_ref)
+    assert corr_ge.shape == bold_4d.shape
+    assert corr_ge.dtype == bold_4d.dtype
+    expected_ge = sc.apply_field(
+        bold_4d, field_ref, pe_axis=PE, pe_direction="plus", jacobian_modulation=False
+    )
+    assert_allclose(corr_ge, expected_ge, rtol=1e-6, atol=1e-5)
+
+    # Spin-echo BOLD (jacobian_modulation=True) matches sucor() on PE+
+    corr_se, _ = sc.sucor_bold(
+        bold_4d,
+        bold_4d[..., 0],
+        minus,
+        VOX,
+        field_scale=0.6,
+        jacobian_modulation=True,
+        **kw,
+    )
+    expected_se, _, _ = sc.sucor(bold_4d, minus, VOX, field_scale=0.6, **kw)
+    assert_array_equal(corr_se, expected_se)
+
+    # PE- BOLD with inter-arm motion uses the PE- frame field automatically
+    moved_minus = ndshift(minus, (0.0, -1.5, 2.0), order=1)
+    corr_m, field_m, info_m = sc.sucor_bold(
+        moved_minus,
+        plus,
+        moved_minus,
+        VOX,
+        pe_axis=PE,
+        bold_pe_direction="minus",
+        jacobian_modulation=True,
+        refine=False,
+        harmonize_gain=False,
+        return_info=True,
+    )
+    _, expected_m, field_p, info_p = sc.sucor(
+        plus,
+        moved_minus,
+        VOX,
+        pe_axis=PE,
+        refine=False,
+        harmonize_gain=False,
+        return_info=True,
+    )
+    assert_array_equal(corr_m, expected_m)
+    assert_array_equal(field_m, info_p["field_minus"])
+    assert_array_equal(info_m["field_plus"], field_p)
+
+    # Validation errors
+    assert_raises(
+        ValueError, sc.sucor_bold, plus, plus, minus, VOX, bold_pe_direction="invalid"
+    )
+    assert_raises(ValueError, sc.sucor_bold, plus[..., 0], plus, minus, VOX)
+    assert_raises(ValueError, sc.sucor_bold, plus[:10, :10, :10], plus, minus, VOX)

@@ -13,12 +13,11 @@ from dipy.align.reslice import isotropic_voxel_size, reslice
 from dipy.align.streamlinear import slr_with_qbx
 from dipy.align.streamwarp import bundlewarp
 from dipy.align.sucor import (
-    apply_field,
     estimate_uncertainty,
     field_compression,
     field_jacobian,
-    rescale_field,
     sucor,
+    sucor_bold,
 )
 from dipy.align.sucor_eddy import eddy_correct_pair, mean_b0_pair
 from dipy.core.gradients import (
@@ -31,6 +30,7 @@ from dipy.io.gradients import read_bvals_bvecs
 from dipy.io.image import load_nifti, save_nifti, save_qa_metric
 from dipy.io.stateful_tractogram import StatefulTractogram
 from dipy.io.streamline import load_tractogram, save_tractogram
+from dipy.io.utils import split_filename_extension
 from dipy.tracking.streamline import set_number_of_points, transform_streamlines
 from dipy.utils.deprecator import deprecated_params, warning_for_keywords
 from dipy.utils.logging import logger
@@ -1246,6 +1246,38 @@ class BundleWarpFlow(Workflow):
         np.save(Path(out_dir) / out_matched_pairs, mp)
 
 
+def _resolve_gradient_file(*, nifti_path, explicit_path, extensions):
+    """Return an explicit gradient file or a sibling next to ``nifti_path``.
+
+    Uses ``Path.absolute()`` rather than ``Path.resolve()`` so symlinked
+    (DataLad/git-annex) images still locate sibling gradient files.
+
+    Parameters
+    ----------
+    nifti_path : str or Path
+        Path to the NIfTI image.
+    explicit_path : str, Path or None
+        User-provided gradient file path; returned as-is when truthy.
+    extensions : sequence of str
+        Candidate file extensions to probe next to ``nifti_path`` (e.g.
+        ``('.bval', '.bvals')``).
+
+    Returns
+    -------
+    str or None
+        Resolved file path, or None if not found.
+    """
+    if explicit_path:
+        return str(explicit_path)
+    path = Path(nifti_path).absolute()
+    stem, _ = split_filename_extension(path.name)
+    for ext in extensions:
+        candidate = path.parent / f"{stem}{ext}"
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
 def _readout_time(*, nifti_path):
     """Read TotalReadoutTime (s) from the BIDS JSON sidecar of a NIfTI file.
 
@@ -1442,10 +1474,7 @@ class SUCORFlow(Workflow):
         bvectors_files_minus=None,
         device="cpu",
         num_threads=None,
-        observability=False,
-        uncertainty_samples=0,
-        pileup_threshold=0.85,
-        uncertainty_seed=0,
+        uncertainty=False,
         out_dir="",
         out_plus="sucor_plus.nii.gz",
         out_minus="sucor_minus.nii.gz",
@@ -1545,42 +1574,41 @@ class SUCORFlow(Workflow):
             Diffusion MRI only: also correct eddy currents and the motion of
             every volume, together with the susceptibility distortion (see
             :func:`dipy.align.sucor_eddy.eddy_correct_pair`).
-            Needs the two full series and the four gradient files. The
-            susceptibility field is then estimated from the mean b0 of each
-            series, and the fully corrected series are written to ``out_plus``
-            and ``out_minus``, both on the grid of the PE+ series, alongside
-            their rotated b-vectors and b-values.
+            Needs two 4-D series and their gradient files; sibling ``.bval``
+            and ``.bvec`` files next to the input NIfTIs are discovered
+            automatically unless overridden with ``bvalues_files_*`` /
+            ``bvectors_files_*``. The susceptibility field is then estimated
+            from the mean b0 of each series, and the fully corrected series
+            are written to ``out_plus`` and ``out_minus``, both on the grid of
+            the PE+ series, alongside their rotated b-vectors and b-values.
         eddy_iters : int, optional
             With ``eddy``: number of rounds in which every volume is predicted
             from the others and corrected against its prediction.
         bvalues_files_plus : str or Path, optional
-            Path to the b-values file of ``input_files_plus``. Required for
-            ``eddy``; without ``eddy`` it is used to check ``b0_ref``.
+            Path to the b-values file of ``input_files_plus``. With ``eddy``,
+            auto-discovered next to ``input_files_plus`` if omitted; without
+            ``eddy`` it is used to check ``b0_ref``.
         bvectors_files_plus : str or Path, optional
-            With ``eddy``: path to the b-vectors file of ``input_files_plus``.
+            With ``eddy``: path to the b-vectors file of ``input_files_plus``
+            (auto-discovered next to ``input_files_plus`` if omitted).
         bvalues_files_minus : str or Path, optional
-            Path to the b-values file of ``input_files_minus``. Required for
-            ``eddy``; without ``eddy`` it is used to check ``b0_ref``.
+            Path to the b-values file of ``input_files_minus``. With ``eddy``,
+            auto-discovered next to ``input_files_minus`` if omitted; without
+            ``eddy`` it is used to check ``b0_ref``.
         bvectors_files_minus : str or Path, optional
-            With ``eddy``: path to the b-vectors file of ``input_files_minus``.
+            With ``eddy``: path to the b-vectors file of ``input_files_minus``
+            (auto-discovered next to ``input_files_minus`` if omitted).
         device : str, optional
             Where the field refinement runs: 'cpu', 'webgpu' (a GPU, with
             the wgpu package) or 'auto' (the GPU where one is found).
         num_threads : int, optional
             Number of CPU threads. If None, all usable CPUs. With ``eddy`` it
             is also the number of worker processes, one volume each.
-        observability : bool, optional
-            If True, also write per-voxel physical observability maps
-            (``out_compression``, ``out_pileup_mask``, ``out_misfit``).
-        uncertainty_samples : int, optional
-            Number of noise-perturbed solves (0 to skip, or >= 2) to estimate
-            per-voxel field standard deviation (``out_field_sd``) alongside
-            the observability maps.
-        pileup_threshold : float, optional
-            Threshold in ``(0, 1]`` on one-sided max ``|du/dx_PE|`` for
-            ``out_pileup_mask`` (default 0.85).
-        uncertainty_seed : int, optional
-            Random seed for noise perturbations when ``uncertainty_samples >= 2``.
+        uncertainty : bool, optional
+            If True, also compute and write per-voxel observability and field
+            uncertainty maps (``out_compression``, ``out_pileup_mask``,
+            ``out_misfit``, ``out_field_sd``) using the default parameters
+            (8 noise-perturbed solves, pile-up threshold 0.85, seed 0).
         out_dir : str or Path, optional
             Output directory.
         out_plus : str, optional
@@ -1607,23 +1635,23 @@ class SUCORFlow(Workflow):
         out_bvals_minus : str, optional
             With ``eddy``: name of the b-values file matching ``out_minus``.
         out_compression : str, optional
-            With ``observability`` or ``uncertainty_samples >= 2``: name of the
-            one-sided maximum PE compression map of the applied field.
+            With ``uncertainty``: name of the one-sided maximum PE compression
+            map of the applied field.
         out_pileup_mask : str, optional
-            With ``observability`` or ``uncertainty_samples >= 2``: name of the
-            binary pile-up mask where compression >= ``pileup_threshold``.
+            With ``uncertainty``: name of the binary pile-up mask where
+            compression >= 0.85.
         out_misfit : str, optional
-            With ``observability`` or ``uncertainty_samples >= 2``: name of the
-            smoothed relative residual between corrected opposite-PE b0 images,
-            in the frame of ``input_files_plus``.
-        out_field_sd : str, optional
-            With ``uncertainty_samples >= 2``: name of the per-voxel field
-            standard deviation map (voxels), in the frame of
+            With ``uncertainty``: name of the smoothed relative residual
+            between corrected opposite-PE b0 images, in the frame of
             ``input_files_plus``.
+        out_field_sd : str, optional
+            With ``uncertainty``: name of the per-voxel field standard
+            deviation map (voxels), in the frame of ``input_files_plus``.
 
         See Also
         --------
         dipy.align.sucor.sucor : Core susceptibility distortion correction.
+        dipy.align.sucor.sucor_bold : Direct fMRI BOLD susceptibility correction.
         dipy.align.sucor_eddy.eddy_correct_pair : Paired eddy and motion correction.
         """
         if bold_pe_direction not in (None, "plus", "minus"):
@@ -1631,25 +1659,10 @@ class SUCORFlow(Workflow):
                 f"bold_pe_direction must be 'plus' or 'minus', not "
                 f"{bold_pe_direction!r}"
             )
-        if uncertainty_samples < 0 or uncertainty_samples == 1:
-            raise ValueError("uncertainty_samples must be 0 or at least 2.")
-        if not (0.0 < float(pileup_threshold) <= 1.0):
-            raise ValueError("pileup_threshold must lie in (0, 1].")
         requested_pe_axis = pe_axis
-        gradient_files = (
-            bvalues_files_plus,
-            bvectors_files_plus,
-            bvalues_files_minus,
-            bvectors_files_minus,
-        )
         if eddy:
             if bold_file:
                 raise ValueError("eddy corrects diffusion series; drop bold_file.")
-            if not all(gradient_files):
-                raise ValueError(
-                    "eddy needs bvalues_files_plus, bvectors_files_plus, "
-                    "bvalues_files_minus and bvectors_files_minus."
-                )
             if eddy_iters < 1:
                 raise ValueError("eddy_iters must be 1 or more.")
         io_it = self.get_io_iterator()
@@ -1672,6 +1685,61 @@ class SUCORFlow(Workflow):
         ) in io_it:
             eddy_out = (obvec_plus, obvec_minus, obval_plus, obval_minus)
             unc_out = (ocomp, opileup, omisfit, ofield_sd)
+            if eddy:
+                gradient_files = (
+                    _resolve_gradient_file(
+                        nifti_path=fplus,
+                        explicit_path=bvalues_files_plus,
+                        extensions=(".bval", ".bvals"),
+                    ),
+                    _resolve_gradient_file(
+                        nifti_path=fplus,
+                        explicit_path=bvectors_files_plus,
+                        extensions=(".bvec", ".bvecs"),
+                    ),
+                    _resolve_gradient_file(
+                        nifti_path=fminus,
+                        explicit_path=bvalues_files_minus,
+                        extensions=(".bval", ".bvals"),
+                    ),
+                    _resolve_gradient_file(
+                        nifti_path=fminus,
+                        explicit_path=bvectors_files_minus,
+                        extensions=(".bvec", ".bvecs"),
+                    ),
+                )
+                if not all(gradient_files):
+                    missing = [
+                        name
+                        for name, path in zip(
+                            (
+                                "bvalues_files_plus",
+                                "bvectors_files_plus",
+                                "bvalues_files_minus",
+                                "bvectors_files_minus",
+                            ),
+                            gradient_files,
+                        )
+                        if not path
+                    ]
+                    raise ValueError(
+                        f"eddy could not find {', '.join(missing)}; place "
+                        "matching .bval/.bvec files next to the input NIfTIs "
+                        "or pass them explicitly."
+                    )
+                if not all(
+                    (
+                        bvalues_files_plus,
+                        bvectors_files_plus,
+                        bvalues_files_minus,
+                        bvectors_files_minus,
+                    )
+                ):
+                    logger.info(
+                        "Resolved eddy gradient files: "
+                        f"plus=({gradient_files[0]}, {gradient_files[1]}), "
+                        f"minus=({gradient_files[2]}, {gradient_files[3]})"
+                    )
             pe_axis, source = resolve_phase_encoding_axis(
                 pe_axis=requested_pe_axis,
                 pe_direction=pe_direction,
@@ -1715,10 +1783,7 @@ class SUCORFlow(Workflow):
                 )
 
             unc_kwargs = {
-                "observability": observability,
-                "uncertainty_samples": uncertainty_samples,
-                "pileup_threshold": pileup_threshold,
-                "uncertainty_seed": uncertainty_seed,
+                "uncertainty": uncertainty,
                 "unc_out": unc_out,
             }
             sucor_kwargs = {
@@ -1752,42 +1817,27 @@ class SUCORFlow(Workflow):
                 handle_b0_idx(b0_ref, bvalues_files_plus),
                 handle_b0_idx(b0_ref, bvalues_files_minus),
             )
-            c_plus, c_minus, field, info = sucor(
-                data_plus,
-                data_minus,
-                vox_plus,
-                pe_axis=pe_axis,
-                b0_ref=b0_ref_pair,
-                # the BOLD series gets the rescaled field below; the fieldmap
-                # pair, which is not saved, keeps its own
-                field_scale=1.0 if bold_file else scale,
-                return_info=True,
-                verbose=True,
-                **sucor_kwargs,
-            )
-            saved_field = field
-            bold_pe = bold_pe_direction
-            if bold_file and bold_pe is None:
-                bold_pe = _bold_polarity(
+            if bold_file:
+                bold_pe = bold_pe_direction or _bold_polarity(
                     bold_file=bold_file, pair=(fplus, fminus), pe_axis=pe_axis
                 )
-            minus_bold = bold_file and bold_pe == "minus"
-            if bold_file:
-                # a BOLD series lies in the pose of the arm of its polarity
-                if minus_bold:
-                    saved_field = info.get("field_minus", field)
-                if scale != 1.0:
-                    field = rescale_field(field, scale, pe_axis=pe_axis)
-                    saved_field = rescale_field(saved_field, scale, pe_axis=pe_axis)
-                corrected = apply_field(
+                minus_bold = bold_pe == "minus"
+                corrected, saved_field, info = sucor_bold(
                     np.asanyarray(img_bold.dataobj),
-                    saved_field,
+                    data_plus,
+                    data_minus,
+                    vox_plus,
                     pe_axis=pe_axis,
-                    pe_direction=bold_pe,
-                    interpolation=interpolation,
-                    num_threads=num_threads,
+                    bold_pe_direction=bold_pe,
+                    b0_ref=b0_ref_pair,
+                    field_scale=scale,
                     jacobian_modulation=bold_jacobian,
+                    return_info=True,
+                    verbose=True,
+                    **sucor_kwargs,
                 )
+                field = info["field_plus"]
+                c_plus = c_minus = None
                 save_nifti(
                     obold,
                     corrected,
@@ -1796,6 +1846,19 @@ class SUCORFlow(Workflow):
                 )
                 logger.info(f"Corrected BOLD series saved as {obold}")
             else:
+                minus_bold = False
+                c_plus, c_minus, field, info = sucor(
+                    data_plus,
+                    data_minus,
+                    vox_plus,
+                    pe_axis=pe_axis,
+                    b0_ref=b0_ref_pair,
+                    field_scale=scale,
+                    return_info=True,
+                    verbose=True,
+                    **sucor_kwargs,
+                )
+                saved_field = field
                 save_nifti(oplus, c_plus, affine_plus, hdr=img_plus.header)
                 save_nifti(ominus, c_minus, affine_minus, hdr=img_minus.header)
                 logger.info(f"Corrected series saved as {oplus} and {ominus}")
@@ -1835,10 +1898,7 @@ class SUCORFlow(Workflow):
         *,
         pe_axis,
         b0_ref=0,
-        observability,
-        uncertainty_samples,
-        pileup_threshold,
-        uncertainty_seed,
+        uncertainty,
         unc_out,
         field_scale,
         applied_field=None,
@@ -1859,19 +1919,16 @@ class SUCORFlow(Workflow):
         corr_plus, corr_minus : ndarray or None
             Corrected PE+ and PE- images when already computed.
         info : dict
-            Diagnostics dictionary returned by :func:`dipy.align.sucor.sucor`.
+            Diagnostics dictionary returned by :func:`dipy.align.sucor.sucor`
+            or :func:`dipy.align.sucor.sucor_bold`.
         pe_axis : int
             Phase-encoding axis of the voxel array.
         b0_ref : int or tuple of int, optional
             Reference volume index or pair of indices.
-        observability : bool
-            Whether to save compression, pile-up mask and misfit maps.
-        uncertainty_samples : int
-            Number of noise-perturbed solves (0 to skip, or >= 2).
-        pileup_threshold : float
-            Compression threshold in ``(0, 1]`` for the binary pile-up mask.
-        uncertainty_seed : int
-            Random seed for noise perturbations.
+        uncertainty : bool
+            Whether to compute and save uncertainty maps using default
+            parameters (8 noise-perturbed solves, pile-up threshold 0.85,
+            seed 0).
         unc_out : tuple of 4 paths
             Output paths ``(out_compression, out_pileup_mask, out_misfit,
             out_field_sd)``.
@@ -1883,7 +1940,7 @@ class SUCORFlow(Workflow):
         **sucor_kwargs
             Arguments of :func:`dipy.align.sucor.sucor`.
         """
-        if not (observability or uncertainty_samples >= 2):
+        if not uncertainty:
             return
         ocomp, opileup, omisfit, ofield_sd = unc_out
         unc = estimate_uncertainty(
@@ -1896,16 +1953,14 @@ class SUCORFlow(Workflow):
             info=info,
             pe_axis=pe_axis,
             b0_ref=b0_ref,
-            n_samples=uncertainty_samples,
-            pileup_threshold=pileup_threshold,
-            seed=uncertainty_seed,
+            n_samples=8,
             field_scale=field_scale,
             **sucor_kwargs,
         )
         if applied_field is not None:
             # a minus BOLD series gets the PE- frame field: map what was applied
             unc["compression"] = field_compression(applied_field, pe_axis=pe_axis)
-            unc["pileup_mask"] = unc["compression"] >= pileup_threshold
+            unc["pileup_mask"] = unc["compression"] >= unc["pileup_threshold"]
         save_nifti(ocomp, unc["compression"].astype(np.float32), affine)
         save_nifti(opileup, unc["pileup_mask"].astype(np.uint8), affine)
         save_nifti(omisfit, unc["misfit"].astype(np.float32), affine)
@@ -1926,10 +1981,7 @@ class SUCORFlow(Workflow):
         pe_axis,
         eddy_iters,
         sucor_kwargs,
-        observability,
-        uncertainty_samples,
-        pileup_threshold,
-        uncertainty_seed,
+        uncertainty,
         unc_out,
         hdrs,
     ):
@@ -1964,14 +2016,8 @@ class SUCORFlow(Workflow):
             Other arguments of :func:`dipy.align.sucor.sucor`; its
             ``num_threads`` also sets the worker processes of the eddy
             correction.
-        observability : bool
-            Whether to save observability maps.
-        uncertainty_samples : int
-            Number of noise-perturbed solves (0 or >= 2).
-        pileup_threshold : float
-            Compression threshold for the binary pile-up mask.
-        uncertainty_seed : int
-            Random seed for noise perturbations.
+        uncertainty : bool
+            Whether to save observability and field-uncertainty maps.
         unc_out : tuple of str
             Output names of the observability and uncertainty maps.
         hdrs : tuple of Nifti1Header
@@ -2019,10 +2065,7 @@ class SUCORFlow(Workflow):
             c_minus,
             info,
             pe_axis=pe_axis,
-            observability=observability,
-            uncertainty_samples=uncertainty_samples,
-            pileup_threshold=pileup_threshold,
-            uncertainty_seed=uncertainty_seed,
+            uncertainty=uncertainty,
             unc_out=unc_out,
             **sucor_kwargs,
         )

@@ -26,10 +26,11 @@ The stages run on the CPU, with NumPy, SciPy and Cython kernels. The
 refinement (Stage 4) can also run on a GPU through WebGPU, with the optional
 ``wgpu`` package.
 
-:func:`sucor` runs the pipeline. :func:`apply_field` applies a field to other
-data, :func:`rescale_field` adapts it to another readout time,
-:func:`field_jacobian` gives its Jacobian and :func:`minus_to_plus` moves the
-corrected PE- image onto the PE+ grid.
+:func:`sucor` runs the pipeline on opposite-PE pairs and :func:`sucor_bold`
+applies a fieldmap pair directly to an fMRI BOLD series. :func:`apply_field`
+applies a field to other data, :func:`rescale_field` adapts it to another
+readout time, :func:`field_jacobian` gives its Jacobian and
+:func:`minus_to_plus` moves the corrected PE- image onto the PE+ grid.
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -70,6 +71,7 @@ __all__ = [
     "minus_to_plus",
     "rescale_field",
     "sucor",
+    "sucor_bold",
 ]
 
 # ============================================================================
@@ -3567,139 +3569,29 @@ def _estimate_field(a_est, b_est, pe, voxel_size, *, tau, refine, device, verbos
     return field, info
 
 
-@_threaded
-def sucor(
-    data_plus,
-    data_minus,
+def _estimate_pair_field(
+    a_full,
+    b_full,
     voxel_size,
     *,
-    pe_axis=0,
-    b0_ref=0,
-    tau=1.5,
-    refine=True,
-    align_arms=True,
-    harmonize_gain=True,
-    field_scale=1.0,
-    interpolation="linear",
-    device="cpu",
-    num_threads=None,
-    return_info=False,
-    verbose=False,
+    pe_axis,
+    b0_ref,
+    tau,
+    refine,
+    align_arms,
+    harmonize_gain,
+    field_scale,
+    device,
+    return_info,
+    verbose,
 ):
-    """Susceptibility distortion correction of an opposite-PE EPI pair.
-
-    EPI images are displaced along the phase-encoding (PE) axis by the
-    susceptibility-induced field, in opposite directions for opposite PE
-    polarities :footcite:p:`Chang1992`, :footcite:p:`Andersson2003`. The
-    displacement field is estimated from one PE+/PE- volume pair (the b0
-    pair in diffusion MRI, or a spin-echo fieldmap pair in fMRI), then
-    applied to every volume of the data with a mass-conserving pullback.
-
-    The field is kept invertible for both acquisitions,
-    ``|du/dPE| <= 0.99``: it is projected onto that bound at the end of the
-    estimation, and again after it is resampled into the PE- acquisition's
-    frame.
-
-    Parameters
-    ----------
-    data_plus, data_minus : ndarray, shape (X, Y, Z) or (X, Y, Z, T)
-        Data acquired with opposite PE polarity, on the same grid. The two
-        may have different numbers of volumes, for example a diffusion series
-        and a single b0 image; a 3-D input is used as it is.
-    voxel_size : sequence of 3 floats
-        Voxel sizes in mm.
-    pe_axis : int, optional
-        Phase-encoding axis of the voxel array.
-    b0_ref : int or pair of int, optional
-        Volume of 4-D inputs the field is estimated from. It should have the
-        same contrast in both series (a b0 in diffusion MRI). A pair gives
-        the volume of ``data_plus`` and that of ``data_minus``.
-    tau : float, optional
-        Edge knee of the Charbonnier regularization of the field, in units of
-        the field noise across PE. Lower gives a sharper, noisier field.
-    refine : bool, optional
-        Refine the regularized field on the image intensities (Stage 4).
-    align_arms : bool, optional
-        Estimate and remove rigid motion between the two acquisitions
-        (Stage 0).
-    harmonize_gain : bool, optional
-        Estimate and remove the smooth intensity ratio of the two
-        acquisitions before the field estimation (Stage 1). The field is
-        applied to the original data.
-    field_scale : float, optional
-        Factor the estimated field is multiplied by before the data are
-        corrected. The displacement in voxels is proportional to the total
-        readout time of the EPI acquisition, so this is the readout time of
-        the data to correct divided by that of the volumes the field is
-        estimated from, when the two differ. The rescaled field is projected
-        onto the invertibility bound again, and it is the field returned.
-    interpolation : {'linear', 'cubic'}, optional
-        Interpolation of the cumulative sum along PE in the correction:
-        linear, or a monotone cubic that is sharper. Both conserve the sum
-        along each line, except signal displaced past the field of view, and
-        give non-negative output.
-    device : {'cpu', 'webgpu', 'auto'}, optional
-        Where the refinement (Stage 4) runs: on the CPU, or on a GPU through
-        WebGPU, which needs the ``wgpu`` package. 'auto' takes the GPU where
-        one is found. The other stages always run on the CPU. On the CPU the
-        field does not depend on the thread count; on a GPU it agrees with
-        the CPU's to rounding, amplified by the iteration.
-    num_threads : int, optional
-        CPU threads. If None, all usable CPUs. Negative values count back
-        from the number of CPUs.
-    return_info : bool, optional
-        Also return a dict of diagnostics.
-    verbose : bool, optional
-        Log the progress of each stage.
-
-    Returns
-    -------
-    corrected_plus, corrected_minus : ndarray
-        Corrected data, same shape and dtype as the input. Each is in the
-        frame of its own acquisition: with motion, ``corrected_minus`` is the
-        PE- data corrected with the field resampled into that frame, not
-        moved onto the PE+ grid (:func:`minus_to_plus` does that).
-    field : ndarray, shape (X, Y, Z)
-        Displacement along PE in voxels, PE+ frame.
-    info : dict
-        Only if ``return_info``. ``arm_alignment`` (Stage 0; its ``affine``
-        is None when the motion was below tolerance and not removed),
-        ``arm_gain`` (Stage 1), ``stage4`` (per-level ``iters`` and ``ssd``;
-        ``fold_lines``, the PE lines changed by the projection that ends
-        Stage 4), ``fold_lines`` (the same without Stage 4), ``field_scale``,
-        ``field_unscaled`` (when ``field_scale != 1``), and, when Stage 0
-        removed motion, ``minus_affine``, ``field_minus``,
-        ``fold_minus_pct_raw`` and ``fold_minus_lines``.
-
-    See Also
-    --------
-    apply_field : Apply a SUCOR field to additional EPI data.
-    rescale_field : Rescale a SUCOR field for another EPI readout time.
-    field_jacobian : Compute the Jacobian map of a displacement field.
-    field_compression : Compute the one-sided maximum PE compression map.
-    estimate_uncertainty : Compute observability and uncertainty maps.
-    minus_to_plus : Resample the corrected PE- output onto the PE+ grid.
-
-    Notes
-    -----
-    To correct data other than the pair itself, such as a BOLD series
-    acquired with one PE polarity, apply the returned field with
-    :func:`apply_field`, after :func:`rescale_field` if the total readout
-    times differ.
-
-    References
-    ----------
-    .. footbibliography::
-    """
-    _check_interpolation(interpolation)
+    """Run Stages 0-4 and readout/frame projection for an opposite-PE pair."""
     if not field_scale > 0:
         raise ValueError(f"field_scale must be positive, not {field_scale!r}")
     device = _resolve_device(device)
     t_total = time.time()
     voxel_size = [float(v) for v in voxel_size]
 
-    a_full = np.asarray(data_plus)
-    b_full = np.asarray(data_minus)
     if a_full.ndim not in (3, 4) or b_full.ndim not in (3, 4):
         raise ValueError("data must be 3-D or 4-D")
     if a_full.shape[:3] != b_full.shape[:3]:
@@ -3819,6 +3711,152 @@ def sucor(
         info["field_minus"] = fm
         info["minus_affine"] = A_align.tolist()
 
+    return field, field_minus, info, pe, t_total
+
+
+@_threaded
+def sucor(
+    data_plus,
+    data_minus,
+    voxel_size,
+    *,
+    pe_axis=0,
+    b0_ref=0,
+    tau=1.5,
+    refine=True,
+    align_arms=True,
+    harmonize_gain=True,
+    field_scale=1.0,
+    interpolation="linear",
+    device="cpu",
+    num_threads=None,
+    return_info=False,
+    verbose=False,
+):
+    """Susceptibility distortion correction of an opposite-PE EPI pair.
+
+    EPI images are displaced along the phase-encoding (PE) axis by the
+    susceptibility-induced field, in opposite directions for opposite PE
+    polarities :footcite:p:`Chang1992`, :footcite:p:`Andersson2003`. The
+    displacement field is estimated from one PE+/PE- volume pair (the b0
+    pair in diffusion MRI, or a spin-echo fieldmap pair in fMRI), then
+    applied to every volume of the data with a mass-conserving pullback.
+
+    The field is kept invertible for both acquisitions,
+    ``|du/dPE| <= 0.99``: it is projected onto that bound at the end of the
+    estimation, and again after it is resampled into the PE- acquisition's
+    frame.
+
+    Parameters
+    ----------
+    data_plus, data_minus : ndarray, shape (X, Y, Z) or (X, Y, Z, T)
+        Data acquired with opposite PE polarity, on the same grid. The two
+        may have different numbers of volumes, for example a diffusion series
+        and a single b0 image; a 3-D input is used as it is.
+    voxel_size : sequence of 3 floats
+        Voxel sizes in mm.
+    pe_axis : int, optional
+        Phase-encoding axis of the voxel array.
+    b0_ref : int or pair of int, optional
+        Volume of 4-D inputs the field is estimated from. It should have the
+        same contrast in both series (a b0 in diffusion MRI). A pair gives
+        the volume of ``data_plus`` and that of ``data_minus``.
+    tau : float, optional
+        Edge knee of the Charbonnier regularization of the field, in units of
+        the field noise across PE. Lower gives a sharper, noisier field.
+    refine : bool, optional
+        Refine the regularized field on the image intensities (Stage 4).
+    align_arms : bool, optional
+        Estimate and remove rigid motion between the two acquisitions
+        (Stage 0).
+    harmonize_gain : bool, optional
+        Estimate and remove the smooth intensity ratio of the two
+        acquisitions before the field estimation (Stage 1). The field is
+        applied to the original data.
+    field_scale : float, optional
+        Factor the estimated field is multiplied by before the data are
+        corrected. The displacement in voxels is proportional to the total
+        readout time of the EPI acquisition, so this is the readout time of
+        the data to correct divided by that of the volumes the field is
+        estimated from, when the two differ. The rescaled field is projected
+        onto the invertibility bound again, and it is the field returned.
+    interpolation : {'linear', 'cubic'}, optional
+        Interpolation of the cumulative sum along PE in the correction:
+        linear, or a monotone cubic that is sharper. Both conserve the sum
+        along each line, except signal displaced past the field of view, and
+        give non-negative output.
+    device : {'cpu', 'webgpu', 'auto'}, optional
+        Where the refinement (Stage 4) runs: on the CPU, or on a GPU through
+        WebGPU, which needs the ``wgpu`` package. 'auto' takes the GPU where
+        one is found. The other stages always run on the CPU. On the CPU the
+        field does not depend on the thread count; on a GPU it agrees with
+        the CPU's to rounding, amplified by the iteration.
+    num_threads : int, optional
+        CPU threads. If None, all usable CPUs. Negative values count back
+        from the number of CPUs.
+    return_info : bool, optional
+        Also return a dict of diagnostics.
+    verbose : bool, optional
+        Log the progress of each stage.
+
+    Returns
+    -------
+    corrected_plus, corrected_minus : ndarray
+        Corrected data, same shape and dtype as the input. Each is in the
+        frame of its own acquisition: with motion, ``corrected_minus`` is the
+        PE- data corrected with the field resampled into that frame, not
+        moved onto the PE+ grid (:func:`minus_to_plus` does that).
+    field : ndarray, shape (X, Y, Z)
+        Displacement along PE in voxels, PE+ frame.
+    info : dict
+        Only if ``return_info``. ``arm_alignment`` (Stage 0; its ``affine``
+        is None when the motion was below tolerance and not removed),
+        ``arm_gain`` (Stage 1), ``stage4`` (per-level ``iters`` and ``ssd``;
+        ``fold_lines``, the PE lines changed by the projection that ends
+        Stage 4), ``fold_lines`` (the same without Stage 4), ``field_scale``,
+        ``field_unscaled`` (when ``field_scale != 1``), and, when Stage 0
+        removed motion, ``minus_affine``, ``field_minus``,
+        ``fold_minus_pct_raw`` and ``fold_minus_lines``.
+
+    See Also
+    --------
+    sucor_bold : Correct a BOLD series from a spin-echo fieldmap pair.
+    apply_field : Apply a SUCOR field to additional EPI data.
+    rescale_field : Rescale a SUCOR field for another EPI readout time.
+    field_jacobian : Compute the Jacobian map of a displacement field.
+    field_compression : Compute the one-sided maximum PE compression map.
+    estimate_uncertainty : Compute observability and uncertainty maps.
+    minus_to_plus : Resample the corrected PE- output onto the PE+ grid.
+
+    Notes
+    -----
+    To correct a BOLD series acquired with one PE polarity from a spin-echo
+    fieldmap pair, use :func:`sucor_bold`. To reuse a precomputed field, call
+    :func:`apply_field` (after :func:`rescale_field` if readout times differ).
+
+    References
+    ----------
+    .. footbibliography::
+    """
+    _check_interpolation(interpolation)
+    a_full = np.asarray(data_plus)
+    b_full = np.asarray(data_minus)
+    field, field_minus, info, pe, t_total = _estimate_pair_field(
+        a_full,
+        b_full,
+        voxel_size,
+        pe_axis=pe_axis,
+        b0_ref=b0_ref,
+        tau=tau,
+        refine=refine,
+        align_arms=align_arms,
+        harmonize_gain=harmonize_gain,
+        field_scale=field_scale,
+        device=device,
+        return_info=return_info,
+        verbose=verbose,
+    )
+
     # Stage 5: apply the field to all volumes.
     if verbose:
         logger.info("Stage 5: CDF pullback ...")
@@ -3837,4 +3875,155 @@ def sucor(
         logger.info(f"Total: {time.time() - t_total:.1f}s")
 
     out = (corrected_plus, corrected_minus, np.moveaxis(field, -1, pe))
+    return (*out, info) if return_info else out
+
+
+@_threaded
+def sucor_bold(
+    bold,
+    fmap_plus,
+    fmap_minus,
+    voxel_size,
+    *,
+    pe_axis=0,
+    bold_pe_direction="plus",
+    b0_ref=0,
+    field_scale=1.0,
+    jacobian_modulation=False,
+    tau=1.5,
+    refine=True,
+    align_arms=True,
+    harmonize_gain=True,
+    interpolation="linear",
+    device="cpu",
+    num_threads=None,
+    return_info=False,
+    verbose=False,
+):
+    """Susceptibility distortion correction of an fMRI BOLD series.
+
+    Estimates the displacement field from an opposite-PE spin-echo fieldmap
+    pair (``fmap_plus``, ``fmap_minus``) and applies it directly to ``bold``,
+    handling readout-time rescaling, PE polarity (including the Stage-0 PE-
+    frame field when ``bold_pe_direction='minus'``), and gradient-echo
+    Jacobian handling in one call.
+
+    Parameters
+    ----------
+    bold : ndarray, shape (X, Y, Z) or (X, Y, Z, T)
+        BOLD volume or time series to correct, on the fieldmap voxel grid.
+    fmap_plus, fmap_minus : ndarray, shape (X, Y, Z) or (X, Y, Z, N)
+        Opposite-PE spin-echo fieldmap volumes or series, on the same grid as
+        ``bold``.
+    voxel_size : sequence of 3 floats
+        Voxel sizes in mm.
+    pe_axis : int, optional
+        Phase-encoding axis of the voxel array (0, 1, or 2).
+    bold_pe_direction : {'plus', 'minus'}, optional
+        PE polarity of ``bold`` relative to ``fmap_plus`` and ``fmap_minus``.
+        ``bold`` is assumed to be in the head pose of that fieldmap arm.
+    b0_ref : int or pair of int, optional
+        Volume index used when 4-D fieldmaps are passed.
+    field_scale : float, optional
+        Readout-time ratio ``bold_readout / fmap_readout`` used to rescale the
+        displacement field before applying it to ``bold``.
+    jacobian_modulation : bool, optional
+        If False (default, appropriate for gradient-echo BOLD), omit the
+        Jacobian factor. Set True for spin-echo BOLD to conserve signal sum.
+    tau : float, optional
+        Edge knee of the Charbonnier field regularization.
+    refine : bool, optional
+        Refine the regularized field on the image intensities (Stage 4).
+    align_arms : bool, optional
+        Remove rigid motion between ``fmap_plus`` and ``fmap_minus`` (Stage 0).
+    harmonize_gain : bool, optional
+        Remove smooth intensity ratio between the fieldmaps (Stage 1).
+    interpolation : {'linear', 'cubic'}, optional
+        Interpolation order along PE.
+    device : {'cpu', 'webgpu', 'auto'}, optional
+        Execution device for Stage 4 refinement.
+    num_threads : int, optional
+        CPU threads. If None, all usable CPUs.
+    return_info : bool, optional
+        Also return the diagnostics dictionary (includes ``field_plus`` in the
+        PE+ frame).
+    verbose : bool, optional
+        Log progress of each stage.
+
+    Returns
+    -------
+    corrected_bold : ndarray
+        Corrected BOLD volume or series, same shape and dtype as ``bold``.
+    field : ndarray, shape (X, Y, Z)
+        Displacement field applied to ``bold``, in voxels along PE and in the
+        frame of ``bold_pe_direction``.
+    info : dict
+        Only if ``return_info`` is True.
+
+    See Also
+    --------
+    sucor : Estimate and apply a field to an opposite-PE EPI pair.
+    apply_field : Apply a precomputed displacement field to additional data.
+    rescale_field : Rescale a field for a different readout time.
+    """
+    _check_interpolation(interpolation)
+    if bold_pe_direction not in ("plus", "minus"):
+        raise ValueError(
+            f"bold_pe_direction must be 'plus' or 'minus', not {bold_pe_direction!r}"
+        )
+    bold_arr = np.asarray(bold)
+    fplus_arr = np.asarray(fmap_plus)
+    fminus_arr = np.asarray(fmap_minus)
+    if bold_arr.ndim not in (3, 4):
+        raise ValueError("bold must be 3-D or 4-D")
+    if bold_arr.shape[:3] != fplus_arr.shape[:3]:
+        raise ValueError(
+            f"bold {bold_arr.shape[:3]} and fmap_plus {fplus_arr.shape[:3]} "
+            "are on different grids"
+        )
+    field, field_minus, info, pe, t_total = _estimate_pair_field(
+        fplus_arr,
+        fminus_arr,
+        voxel_size,
+        pe_axis=pe_axis,
+        b0_ref=b0_ref,
+        tau=tau,
+        refine=refine,
+        align_arms=align_arms,
+        harmonize_gain=harmonize_gain,
+        field_scale=field_scale,
+        device=device,
+        return_info=return_info,
+        verbose=verbose,
+    )
+    sign = +1 if bold_pe_direction == "plus" else -1
+    applied = field if sign == +1 else field_minus
+    if return_info:
+        info["field_plus"] = np.moveaxis(field, -1, pe)
+
+    if verbose:
+        logger.info("Stage 5: CDF pullback (BOLD) ...")
+    t0 = time.time()
+    corrected_bold = _apply_field_to_data(
+        bold_arr,
+        applied,
+        pe,
+        sign,
+        interpolation=interpolation,
+        num_threads=num_threads,
+        jacobian_modulation=jacobian_modulation,
+    )
+    if verbose:
+        jac = _jacobian_pe_last(applied)
+        if sign < 0:
+            jac = 2.0 - jac
+        n_fold = int((jac <= 0).sum())
+        logger.info(f"  {time.time() - t0:.1f}s")
+        logger.info(
+            f"  Jacobian: min={jac.min():.2f}, max={jac.max():.2f}, "
+            f"folded={100.0 * n_fold / jac.size:.3f}% ({n_fold} voxels)"
+        )
+        logger.info(f"Total: {time.time() - t_total:.1f}s")
+
+    out = (corrected_bold, np.moveaxis(applied, -1, pe))
     return (*out, info) if return_info else out

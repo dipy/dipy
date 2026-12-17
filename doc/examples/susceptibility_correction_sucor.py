@@ -246,17 +246,21 @@ print(
 # ===================================
 #
 # In fMRI, the field is usually estimated from a spin-echo fieldmap pair and
-# applied to a BOLD series acquired with one PE polarity. Estimate the field
-# from the fieldmap pair and apply it to the BOLD series with
-# :func:`dipy.align.sucor.apply_field`. If the readout times of the two
-# acquisitions differ, rescale the field first::
+# applied to a BOLD series acquired with one PE polarity. Use
+# :func:`dipy.align.sucor.sucor_bold`, which handles PE polarity (including
+# inter-arm motion for ``'minus'`` BOLD), readout-time rescaling, and
+# gradient-echo Jacobian handling in one call::
 #
-#     from dipy.align.sucor import apply_field, rescale_field, sucor
+#     from dipy.align.sucor import sucor_bold
 #
-#     _, _, field = sucor(fmap_ap, fmap_pa, voxel_size, pe_axis=1)
-#     field = rescale_field(field, bold_readout / fmap_readout, pe_axis=1)
-#     bold_corrected = apply_field(
-#         bold, field, pe_axis=1, pe_direction="plus", jacobian_modulation=False
+#     bold_corrected, field = sucor_bold(
+#         bold,
+#         fmap_ap,
+#         fmap_pa,
+#         voxel_size,
+#         pe_axis=1,
+#         bold_pe_direction="plus",
+#         field_scale=bold_readout / fmap_readout,
 #     )
 #
 # Both the susceptibility correction and the ``--eddy`` mode are available on

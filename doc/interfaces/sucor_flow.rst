@@ -65,16 +65,14 @@ Eddy currents and motion
 -------------------------
 
 With two full series, ``--eddy`` also corrects the eddy-current distortion and
-the motion of every volume. Give the b-values and b-vectors of each series::
+the motion of every volume. Matching ``.bval`` and ``.bvec`` files next to the
+input NIfTIs are discovered automatically (or can be passed explicitly with
+``--bvalues_files_*`` / ``--bvectors_files_*``)::
 
     dipy_correct_sucor \
         ~/.dipy/qtab_dwi/sub-0001_ses-01_dir-AP_run-01_dwi.nii.gz \
         ~/.dipy/qtab_dwi/sub-0001_ses-01_dir-PA_run-01_dwi.nii.gz \
         --eddy \
-        --bvalues_files_plus ~/.dipy/qtab_dwi/sub-0001_ses-01_dir-AP_run-01_dwi.bval \
-        --bvectors_files_plus ~/.dipy/qtab_dwi/sub-0001_ses-01_dir-AP_run-01_dwi.bvec \
-        --bvalues_files_minus ~/.dipy/qtab_dwi/sub-0001_ses-01_dir-PA_run-01_dwi.bval \
-        --bvectors_files_minus ~/.dipy/qtab_dwi/sub-0001_ses-01_dir-PA_run-01_dwi.bvec \
         --out_dir sucor_output
 
 The susceptibility field is estimated from the mean b0 of each series. Then
@@ -116,12 +114,11 @@ The outputs are:
 - ``sucor_jacobian.nii.gz``: the Jacobian ``1 + du/dx`` of the PE+
   correction; values at or below 0 mark folding. The Jacobian of the PE-
   correction is ``2 - J``.
-- With ``--observability``: ``sucor_compression.nii.gz``,
-  ``sucor_pileup_mask.nii.gz`` (compression at or above
-  ``--pileup_threshold``, default 0.85) and ``sucor_misfit.nii.gz``.
-- With ``--uncertainty_samples N`` (N >= 2), these and
-  ``sucor_field_sd.nii.gz``, the field standard deviation over N
-  noise-perturbed runs (seed ``--uncertainty_seed``).
+- With ``--uncertainty``: ``sucor_compression.nii.gz``,
+  ``sucor_pileup_mask.nii.gz`` (compression at or above 0.85),
+  ``sucor_misfit.nii.gz``, and ``sucor_field_sd.nii.gz`` (field standard
+  deviation over 8 noise-perturbed runs). For custom thresholds or sample
+  counts, use :func:`dipy.align.sucor.estimate_uncertainty` in Python.
 
 The two inputs, and the BOLD series, must share one voxel grid: their voxel
 positions may differ by at most 0.1 mm, and their affines must be in mm.
