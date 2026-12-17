@@ -439,6 +439,7 @@ cython_gen_cpp = generator(cython,
 
 subdir('accel')
 subdir('align')
+subdir('atlasing')
 subdir('core')
 subdir('data')
 subdir('denoise')
