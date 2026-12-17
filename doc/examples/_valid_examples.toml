@@ -145,6 +145,7 @@ enable = true
 files = [
     "tracking_bootstrap_peaks.py",
     "tracking_deterministic.py",
+    "tracking_disco_phantom.py",
     "tracking_introduction_eudx.py",
     "tracking_pft.py",
     "tracking_ptt.py",
@@ -244,7 +245,6 @@ enable = true
 files = [
     "reconst_csa_parallel.py",
     "reconst_csd_parallel.py",
-    "tracking_disco_phantom.py",
 ]
 
 [file_formats]

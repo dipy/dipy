@@ -37,11 +37,13 @@ def generate_disco_streamlines(params, *, nbr_seeds=1000, nbr_threads=0, sphere=
 
     # prepare ODFs
     if sphere is None:
-        sphere = HemiSphere.from_sphere(get_sphere(name="repulsion724"))
-    sh = nib.load(fnames[20]).get_fdata()
-    fODFs = sh_to_sf(
-        sh, sphere, sh_order_max=12, basis_type="tournier07", legacy=False
-        )
+        sphere = get_sphere(name="repulsion724")
+        fODFs = nib.load(fnames[42]).get_fdata()
+    else:
+        sh = nib.load(fnames[20]).get_fdata()
+        fODFs = sh_to_sf(
+            sh, sphere, sh_order_max=12, basis_type="tournier07", legacy=False
+            )
     fODFs[fODFs<0] = 0
     pmf_gen = SimplePmfGen(np.asarray(fODFs, dtype=float), sphere)
 
