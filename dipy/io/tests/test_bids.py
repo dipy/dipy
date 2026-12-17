@@ -202,6 +202,11 @@ def test_inherited_files():
         ]
         npt.assert_equal(names, ["sub-02_dwi.json", "dwi.json"])
 
+        # a file whose name is not BIDS is no one's parent
+        Path(dwi).with_name("rest2_dwi.json").write_text("{}")
+        chain = inherited_files(root=root, path=dwi, suffix="dwi", extension=".json")
+        npt.assert_equal(len(chain), 2)
+
 
 def test_read_sidecar_inheritance():
     with TemporaryDirectory() as tmp:
@@ -583,6 +588,34 @@ def test_find_opposite_pe_fmap_skips_other_modality():
         fmap = _fmap_of(root=root, dwi=dwi)
         npt.assert_equal(Path(fmap).name, "sub-04_dir-PA_epi.nii.gz")
 
+        # a same-polarity fieldmap that sorts first and names the DWI is skipped
+        _write_nifti(Path(root) / "sub-04/fmap/sub-04_dir-AP_epi.nii.gz")
+        _write_json(
+            Path(root) / "sub-04/fmap/sub-04_dir-AP_epi.json",
+            {
+                "PhaseEncodingDirection": "j-",
+                "IntendedFor": "sub-04/dwi/sub-04_dir-AP_dwi.nii.gz",
+            },
+        )
+        fmap = _fmap_of(root=root, dwi=dwi)
+        npt.assert_equal(Path(fmap).name, "sub-04_dir-PA_epi.nii.gz")
+
+        # a dir- label outside OPPOSITE_PE leaves the decision to the sidecars
+        renamed = Path(dwi).with_name("sub-04_dir-98_dwi.nii.gz")
+        Path(dwi).rename(renamed)
+        Path(dwi.replace(".nii.gz", ".json")).rename(
+            renamed.with_name("sub-04_dir-98_dwi.json")
+        )
+        _write_json(
+            Path(root) / "sub-04/fmap/sub-04_dir-AP_epi.json",
+            {
+                "PhaseEncodingDirection": "j",
+                "IntendedFor": "sub-04/dwi/sub-04_dir-98_dwi.nii.gz",
+            },
+        )
+        fmap = _fmap_of(root=root, dwi=str(renamed))
+        npt.assert_equal(Path(fmap).name, "sub-04_dir-AP_epi.nii.gz")
+
 
 def test_fmap_of_other_run_is_a_warned_last_resort(caplog):
     with TemporaryDirectory() as tmp:
@@ -661,6 +694,24 @@ def test_write_dataset_description_links():
             content = json.load(f)
         npt.assert_equal(content["SourceDatasets"], [])
         npt.assert_equal("DatasetLinks" in content, False)
+
+
+def test_read_sidecar_non_bids_same_stem():
+    with TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        ap = root / "AP_dwi.nii.gz"
+        pa = root / "PA_dwi.nii.gz"
+        _write_nifti(ap)
+        _write_nifti(pa)
+        _write_json(root / "AP_dwi.json", {"PhaseEncodingDirection": "j-"})
+        _write_json(root / "PA_dwi.json", {"PhaseEncodingDirection": "j"})
+
+        sidecar_ap, meta_ap = read_sidecar(root=root, path=ap)
+        sidecar_pa, meta_pa = read_sidecar(root=root, path=pa)
+        npt.assert_equal(Path(sidecar_ap).name, "AP_dwi.json")
+        npt.assert_equal(meta_ap["PhaseEncodingDirection"], "j-")
+        npt.assert_equal(Path(sidecar_pa).name, "PA_dwi.json")
+        npt.assert_equal(meta_pa["PhaseEncodingDirection"], "j")
 
 
 if __name__ == "__main__":

@@ -144,3 +144,17 @@ def test_synb0_syn_flow(tmp_path):
     npt.assert_equal(field.shape, dwi.shape[:3])
     npt.assert_(np.all(np.isfinite(field)))
     npt.assert_(np.any(field != 0))
+
+
+def test_synb0_syn_flow_checks_the_phase_encoding_direction(tmp_path):
+    # before anything is loaded
+    volume = tmp_path / "volume.nii.gz"
+    save_nifti(volume, np.zeros((4, 4, 4), dtype=np.float32), np.eye(4))
+    npt.assert_raises(
+        ValueError,
+        Synb0SynFlow().run,
+        volume,
+        volume,
+        pe_direction="x",
+        out_dir=tmp_path,
+    )

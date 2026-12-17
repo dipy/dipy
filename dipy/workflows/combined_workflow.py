@@ -71,6 +71,7 @@ from dipy.workflows.cli import cli_flows
 from dipy.workflows.multi_io import _resolve_path_or_pattern, connect_output_paths
 from dipy.workflows.qc import qc_result, run_stage_qc
 from dipy.workflows.stage_isolation import execute_stage_isolated
+from dipy.workflows.utils import resolve_phase_encoding_axis, sidecar_metadata
 from dipy.workflows.workflow import Workflow
 
 try:  # standard module since Python 3.11
@@ -498,10 +499,10 @@ def validate_pipeline_config(pipeline_stages):
             stage_outputs[stage_name] = outputs
             errors.extend(_stage_parameter_errors(stage=stage))
         except ValueError as e:
-            errors.append(f"Stage '{stage_name}': {str(e)}")
+            errors.append(f"Stage '{stage_name}': {e!s}")
         except Exception as e:
             errors.append(
-                f"Stage '{stage_name}': Failed to introspect CLI '{cli_name}': {str(e)}"
+                f"Stage '{stage_name}': Failed to introspect CLI '{cli_name}': {e!s}"
             )
 
     for stage in pipeline_stages:
@@ -537,7 +538,56 @@ def validate_pipeline_config(pipeline_stages):
                     f"{sorted(available_outputs)}"
                 )
 
+        if "unless" in stage:
+            unless_refs = _stage_references(stage={"unless": stage["unless"]})
+            if not stage.get("optional", False):
+                errors.append(
+                    f"Stage '{stage_name}': 'unless' needs 'optional = true', as "
+                    "it skips the stage"
+                )
+            if not unless_refs or any(not ref.startswith("io.") for ref in unless_refs):
+                errors.append(
+                    f"Stage '{stage_name}': 'unless' takes references to [io] "
+                    'entries, such as "${io.dwi_opp_phase}"'
+                )
+
+        fallback = stage.get("fallback")
+        if fallback is None:
+            continue
+        if not isinstance(fallback, dict):
+            errors.append(f"Stage '{stage_name}': 'fallback' must be a table")
+            continue
+        if not stage.get("optional", False):
+            errors.append(
+                f"Stage '{stage_name}': 'fallback' needs 'optional = true', as it "
+                "only applies when the stage is skipped"
+            )
+        unknown = sorted(set(fallback) - set(stage_outputs.get(stage_name, ())))
+        if unknown and stage_name in stage_outputs:
+            errors.append(
+                f"Stage '{stage_name}': 'fallback' names unknown outputs "
+                f"{unknown}. Available: {sorted(stage_outputs[stage_name])}"
+            )
+
     return len(errors) == 0, errors
+
+
+def _stage_inputs(*, stage):
+    """The entries of a stage that it reads when it runs.
+
+    Parameters
+    ----------
+    stage : dict
+        Stage configuration from a ``[[pipeline]]`` section.
+
+    Returns
+    -------
+    dict
+        ``stage`` without ``unless`` and ``fallback``: a ``fallback`` is read
+        only when the stage is skipped, so what it refers to does not decide
+        whether the stage can run.
+    """
+    return {k: v for k, v in stage.items() if k not in ("unless", "fallback")}
 
 
 def _unset_io_inputs(*, stage, io_config):
@@ -553,14 +603,57 @@ def _unset_io_inputs(*, stage, io_config):
     Returns
     -------
     list of str
-        Sorted ``[io]`` keys, excluding the ``out_*`` ones.
+        Sorted ``[io]`` keys, excluding the ``out_*`` ones. The ``unless``
+        and ``fallback`` entries are not inputs of the stage.
     """
-    refs = _stage_references(stage=stage)
+    refs = _stage_references(stage=_stage_inputs(stage=stage))
     keys = {ref.split(".", 1)[1] for ref in refs if ref.startswith("io.")}
     return sorted(
         key
         for key in keys
         if not key.startswith("out_") and not str(io_config.get(key, "") or "").strip()
+    )
+
+
+def _unless_keys(*, stage):
+    """The ``[io]`` keys named by the ``unless`` entry of a stage.
+
+    Parameters
+    ----------
+    stage : dict
+        Stage configuration from a ``[[pipeline]]`` section.
+
+    Returns
+    -------
+    list of str
+        Sorted ``[io]`` keys, empty when the stage has no ``unless``.
+    """
+    refs = _stage_references(stage={"unless": stage.get("unless")})
+    return sorted(ref.split(".", 1)[1] for ref in refs if ref.startswith("io."))
+
+
+def _reads_without_fallback(*, stage, skipped_stage):
+    """Tell whether a stage reads an output a skipped stage has no fallback for.
+
+    Parameters
+    ----------
+    stage : dict
+        Stage configuration from a ``[[pipeline]]`` section.
+    skipped_stage : dict
+        Configuration of a skipped optional stage ``stage`` depends on.
+
+    Returns
+    -------
+    bool
+        True when a reference of ``stage`` to ``skipped_stage`` names an
+        output absent from its ``fallback`` table.
+    """
+    prefix = f"{skipped_stage['name']}."
+    fallback = skipped_stage.get("fallback") or {}
+    return any(
+        ref[len(prefix) :] not in fallback
+        for ref in _stage_references(stage=_stage_inputs(stage=stage))
+        if ref.startswith(prefix)
     )
 
 
@@ -570,7 +663,13 @@ def optional_stages_to_skip(*, pipeline_stages, execution_order, io_config):
     A stage marked ``optional = true`` is skipped when an ``[io]`` entry it
     references is empty, for instance a T1 registration run without a T1
     image. An optional stage reading the outputs of a skipped stage is
-    skipped too.
+    skipped too, unless the skipped stage gives a ``fallback`` for every
+    output read: those outputs then stand for the fallback values, so the
+    stages after it run as if it had been left out of the pipeline.
+
+    An optional stage with an ``unless`` entry is also skipped when every
+    ``[io]`` entry named there has a value. This is how one of two
+    alternative stages is left out when the inputs of the other are given.
 
     Parameters
     ----------
@@ -589,7 +688,8 @@ def optional_stages_to_skip(*, pipeline_stages, execution_order, io_config):
     Raises
     ------
     PipelineError
-        If a stage that is not optional reads the outputs of a skipped stage.
+        If a stage that is not optional reads an output of a skipped stage
+        that has no fallback.
     """
     stage_map = {stage["name"]: stage for stage in pipeline_stages}
     dependencies = build_dependency_graph(pipeline_stages)
@@ -598,10 +698,21 @@ def optional_stages_to_skip(*, pipeline_stages, execution_order, io_config):
     for name in execution_order:
         stage = stage_map[name]
         unset = _unset_io_inputs(stage=stage, io_config=io_config)
-        upstream = sorted(dependencies.get(name, set()) & skipped.keys())
+        upstream = sorted(
+            dep
+            for dep in dependencies.get(name, set()) & skipped.keys()
+            if _reads_without_fallback(stage=stage, skipped_stage=stage_map[dep])
+        )
+
+        unless = _unless_keys(stage=stage)
+        replaced = unless and all(
+            str(io_config.get(key, "") or "").strip() for key in unless
+        )
 
         if stage.get("optional", False) and unset:
             skipped[name] = f"no value for {', '.join(f'io.{k}' for k in unset)}"
+        elif stage.get("optional", False) and replaced:
+            skipped[name] = f"not needed with {', '.join(f'io.{k}' for k in unless)}"
         elif upstream and stage.get("optional", False):
             skipped[name] = f"needs the skipped stage(s) {', '.join(upstream)}"
         elif upstream:
@@ -1041,7 +1152,7 @@ def resolve_output_conflicts(*, config, conflicts):
 # that DIPY's OpenMP extensions load in this process.
 _ISOLATED_STAGE_CLIS = frozenset(["dipy_brain_mask"])
 
-_STAGE_KEYS = ("name", "cli", "inputs", "params", "optional")
+_STAGE_KEYS = ("name", "cli", "inputs", "params", "optional", "fallback", "unless")
 
 
 def _stage_run_params(*, resolved_config):
@@ -1134,7 +1245,7 @@ def _write_stage_qc(
         else:
             try:
                 resolved = resolve_stage_parameters(
-                    stage_map[name], resolved_outputs, io_config
+                    _stage_inputs(stage=stage_map[name]), resolved_outputs, io_config
                 )
             except ValueError:
                 resolved = stage_map[name]
@@ -1250,7 +1361,10 @@ def execute_pipeline_stage(
 
     workflow_params = _stage_run_params(
         resolved_config=resolve_stage_parameters(
-            stage_config, resolved_outputs, io_config, known_stages=known_stages
+            _stage_inputs(stage=stage_config),
+            resolved_outputs,
+            io_config,
+            known_stages=known_stages,
         )
     )
 
@@ -1945,7 +2059,10 @@ def _stage_params_fingerprint(
     try:
         params = _stage_run_params(
             resolved_config=resolve_stage_parameters(
-                stage_config, resolved_outputs, io_config, known_stages=known_stages
+                _stage_inputs(stage=stage_config),
+                resolved_outputs,
+                io_config,
+                known_stages=known_stages,
             )
         )
     except Exception:
@@ -2194,6 +2311,26 @@ def execute_semantic_pipeline(
         run_id=run_id,
     )
 
+    def skip_optional(*, stage_name):
+        """Record a skipped optional stage, its fallback standing for its outputs."""
+        fallback = stage_map[stage_name].get("fallback")
+        if fallback:
+            resolved_outputs[stage_name] = resolve_stage_parameters(
+                fallback, resolved_outputs, io_config, known_stages=stage_names
+            )
+        stages_info.append(
+            {
+                "name": stage_name,
+                "cli": stage_map[stage_name].get("cli"),
+                "duration": 0.0,
+                "success": True,
+                "outputs": {},
+                "skipped": "optional",
+                "reason": optional_skips[stage_name],
+            }
+        )
+        write_qc(record=stages_info[-1])
+
     stage_state = _load_stage_state(out_dir=out_dir, stage_names=stage_names)
 
     if start:
@@ -2207,6 +2344,9 @@ def execute_semantic_pipeline(
             logger.info("=" * 60)
 
             for skipped_stage in skipped_stages:
+                if skipped_stage in optional_skips:
+                    skip_optional(stage_name=skipped_stage)
+                    continue
                 stage_config = stage_map[skipped_stage]
                 record = stage_state.get(skipped_stage, {})
                 discovered = discover_stage_outputs(
@@ -2294,18 +2434,7 @@ def execute_semantic_pipeline(
         stage_start = time.perf_counter()
 
         if stage_name in optional_skips:
-            stages_info.append(
-                {
-                    "name": stage_name,
-                    "cli": stage_config.get("cli"),
-                    "duration": 0.0,
-                    "success": True,
-                    "outputs": {},
-                    "skipped": "optional",
-                    "reason": optional_skips[stage_name],
-                }
-            )
-            write_qc(record=stages_info[-1])
+            skip_optional(stage_name=stage_name)
             continue
 
         if stage_name in user_mask_stages:
@@ -2438,7 +2567,7 @@ def execute_semantic_pipeline(
                 logger.debug(f"Stage '{stage_name}' outputs: {outputs}")
 
         except Exception as e:
-            logger.error(f"Pipeline failed at stage '{stage_name}': {str(e)}")
+            logger.error(f"Pipeline failed at stage '{stage_name}': {e!s}")
             logger.error(traceback.format_exc())
             write_qc(
                 record={
@@ -2619,6 +2748,51 @@ def _fill_io_section(*, config, overrides, out_dir, out_report, reset_keys=()):
     os.makedirs(io_config["out_dir"], exist_ok=True)
 
     return io_config
+
+
+def _fill_phase_encoding(*, io_config):
+    """Find the phase encoding of the diffusion file when ``pe_dir`` has no value.
+
+    Only when an image with the opposite phase encoding or a T1 image is
+    given: the distortion corrections need the phase-encoding axis, and are
+    skipped without it. The axis is looked up as ``dipy_correct_sucor`` does:
+    in the JSON sidecar of the diffusion file, then, with an image of the
+    opposite phase encoding, in that image's sidecar and in the NIfTI headers
+    of the two.
+
+    Parameters
+    ----------
+    io_config : dict
+        Values of the ``[io]`` section, modified in place.
+    """
+    opposite = io_config.get("dwi_opp_phase")
+    if not (opposite or io_config.get("t1w")) or io_config.get("pe_dir"):
+        return
+    dwi = Path(str(io_config.get("dwi", "")))
+    metadata = sidecar_metadata(nifti_path=dwi)
+    pe_dir = metadata.get("PhaseEncodingDirection") or metadata.get("PhaseEncodingAxis")
+    source = "the JSON sidecar of the DWI"
+    if not pe_dir and opposite:
+        try:
+            axis, source = resolve_phase_encoding_axis(
+                pe_axis=None, pe_direction=None, nifti_paths=(dwi, opposite)
+            )
+            pe_dir = "ijk"[axis]
+        except (OSError, ValueError) as e:
+            logger.debug(f"Phase encoding not found: {e}")
+    if pe_dir:
+        io_config["pe_dir"] = pe_dir
+        logger.info(f"Phase encoding '{pe_dir}', from {source}")
+        return
+    message = (
+        "The phase-encoding axis is unknown: it is not in the JSON sidecar of "
+        "the DWI and pe_dir is not set in the [io] section. The susceptibility "
+        "distortion correction is skipped."
+    )
+    if opposite:
+        logger.warning(message)
+    else:
+        logger.info(message)
 
 
 def _write_pipeline_config(*, config, out_dir, timestamp, pipeline_name):
@@ -3828,6 +4002,7 @@ class AutoFlow(Workflow):
         log_file_path = os.path.join(out_dir, f"{timestamp}_dipy_auto.log")
         with file_handler(log_file_path, level=logger.getEffectiveLevel()):
             logger.info(f"Log file: {log_file_path}")
+            _fill_phase_encoding(io_config=io_config)
 
             generated_config = config_file is None
             if generated_config:
@@ -4134,7 +4309,8 @@ sequence of str or None
                     "subject": run.subject,
                     "session": run.session,
                     "entities": run.label,
-                    "pe_dir": metadata.get("PhaseEncodingDirection"),
+                    "pe_dir": metadata.get("PhaseEncodingDirection")
+                    or metadata.get("PhaseEncodingAxis"),
                     "total_readout_time": metadata.get("TotalReadoutTime"),
                     "effective_echo_spacing": metadata.get("EffectiveEchoSpacing"),
                     "echo_time": metadata.get("EchoTime"),
