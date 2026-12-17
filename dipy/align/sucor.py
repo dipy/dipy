@@ -52,6 +52,8 @@ from scipy.ndimage import (
 from scipy.optimize import isotonic_regression
 from scipy.stats import median_abs_deviation
 
+from dipy.accel.multiproc import determine_num_processes
+from dipy.accel.parallel import available_ram
 from dipy.align import sucor_webgpu
 from dipy.align.sucor_kernels import (
     cdf_lines,
@@ -60,8 +62,6 @@ from dipy.align.sucor_kernels import (
     upsample_trilinear,
 )
 from dipy.utils.logging import logger
-from dipy.utils.multiproc import determine_num_processes
-from dipy.utils.parallel import available_ram
 
 __all__ = [
     "apply_field",
@@ -324,7 +324,7 @@ def _threads(num_threads):
     ----------
     num_threads : int or None
         Number of threads (None selects all usable CPUs via
-        :func:`dipy.utils.multiproc.determine_num_processes`).
+        :func:`dipy.accel.multiproc.determine_num_processes`).
 
     Yields
     ------

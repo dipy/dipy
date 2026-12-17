@@ -42,6 +42,8 @@ from scipy.optimize import minimize
 from scipy.spatial.transform import Rotation
 from tqdm import tqdm
 
+from dipy.accel.multiproc import determine_num_processes
+from dipy.accel.parallel import blas_single_thread, threadpool_controller
 import dipy.align.sucor as _S
 from dipy.align.sucor_kernels import (
     gradient_normal_equations,
@@ -51,8 +53,6 @@ from dipy.align.sucor_kernels import (
 )
 from dipy.core.gradients import extract_b0, mask_non_weighted_bvals
 from dipy.utils.logging import logger
-from dipy.utils.multiproc import determine_num_processes
-from dipy.utils.parallel import blas_single_thread, threadpool_controller
 
 __all__ = [
     "eddy_correct_pair",
