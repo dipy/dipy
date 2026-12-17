@@ -22,6 +22,7 @@ from dipy.viz.skyline.render.renderer import (
     slice_slider_bounds,
     slice_slider_values_from_state,
     slice_state_from_slider_values,
+    voxel_values_from_slice_state,
 )
 
 fury_trip_msg = (
@@ -59,6 +60,7 @@ def create_image_visualization(
     value_percentiles=(2, 98),
     colormap="Gray",
     sync_callabck=None,
+    pick_callback=None,
 ):
     """Create an Image3D visualization from already-loaded image data.
 
@@ -88,6 +90,8 @@ def create_image_visualization(
         "Plasma", and "Viridis". This parameter is ignored if rgb=True.
     sync_callabck : callable, optional
         Callback function to synchronize slice positions across visualizations.
+    pick_callback : callable, optional
+        Called as ``pick_callback(image, world_point)`` after a voxel is picked.
 
     Returns
     -------
@@ -122,7 +126,20 @@ def create_image_visualization(
         value_percentiles=value_percentiles,
         colormap=colormap,
         sync_callabck=sync_callabck,
+        pick_callback=pick_callback,
     )
+
+
+def _lift(polygon, axis, position):
+    """Place a 2D polygon in voxel space on the plane ``axis == position``.
+
+    The polygon coordinates run along the two other axes in cyclic order, so
+    that their cross product points along ``+axis``.
+    """
+    points = np.empty((len(polygon), 3))
+    points[:, [(axis + 1) % 3, (axis + 2) % 3]] = polygon
+    points[:, axis] = position
+    return points
 
 
 def _lift(polygon, axis, position):
@@ -169,6 +186,9 @@ class Image3D(Visualization):
         Colormap used for scalar volumes; ignored when ``rgb`` is True.
     sync_callabck : callable, optional
         Callback used to synchronize state across views.
+    pick_callback : callable, optional
+        Called as ``pick_callback(image, world_point)`` after a voxel is picked
+        while synchronization is on.
     """
 
     def __init__(
@@ -184,6 +204,7 @@ class Image3D(Visualization):
         value_percentiles=(2, 98),
         colormap="Gray",
         sync_callabck=None,
+        pick_callback=None,
     ):
         """Initialize the volume slicer visualization.
 
@@ -211,6 +232,9 @@ class Image3D(Visualization):
             Colormap used for scalar volumes; ignored when ``rgb`` is True.
         sync_callabck : callable, optional
             Callback used to synchronize state across views.
+        pick_callback : callable, optional
+            Called as ``pick_callback(image, world_point)`` after a voxel is
+            picked while synchronization is on.
         """
         self._img = (
             volume if isinstance(volume, nib.spatialimages.SpatialImage) else None
@@ -268,23 +292,144 @@ class Image3D(Visualization):
         self._slice_visibility = [True, True, True]
         self._synchronize = True
         self._sync_callabck = sync_callabck
+        self._pick_callback = pick_callback
         super().__init__(name, render_callback)
 
         self._create_slicer_actor()
         self.opacity = opacity
 
     def _pick_voxel(self, event):
-        """Record the picked voxel index and intensity from a pointer event.
+        """Record the picked voxel from a pointer event and sync it.
 
         Parameters
         ----------
         event : Event
             Interaction event from the renderer callback.
         """
-        info = event.pick_info
-        voxel = info["index"]
+        voxel = tuple(int(i) for i in event.pick_info["index"])
         self._picked_voxel = voxel
-        self._picked_intensity = self.active_volume[voxel]
+        if self._synchronize and self._pick_callback is not None:
+            world_point = (
+                voxel
+                if self.affine is None
+                else nib.affines.apply_affine(self.affine, voxel)
+            )
+            self._pick_callback(self, world_point)
+
+    def update_pick(self, world_point):
+        """Pick the voxel at a world point picked in another view.
+
+        Only applies when :attr:`_synchronize` is enabled. The pick is cleared
+        when the point lies outside this volume.
+
+        Parameters
+        ----------
+        world_point : array-like
+            Picked point in world coordinates (voxel coordinates without an
+            affine).
+        """
+        if not self._synchronize:
+            return
+        voxel = np.rint(
+            voxel_values_from_slice_state(world_point, affine=self.affine)
+        ).astype(int)
+        inside = np.all((voxel >= 0) & (voxel < self.dwi.shape[:3]))
+        self._picked_voxel = tuple(int(i) for i in voxel) if inside else None
+
+    @property
+    def picked_intensity(self):
+        """Intensity at the picked voxel in the active direction.
+
+        Returns
+        -------
+        ndarray or None
+            Value of :attr:`active_volume` at the picked voxel, or None before
+            any pick.
+        """
+        if self._picked_voxel is None:
+            return None
+        return self.active_volume[self._picked_voxel]
+
+    def start_roi_drawing(self, on_preview, on_done):
+        """Turn left-button strokes on a slice into ROIs.
+
+        Parameters
+        ----------
+        on_preview : callable
+            Called with the world segment ``(2, 3)`` from the last stroke point
+            back to the first while the stroke is drawn, then with None once it
+            ends.
+        on_done : callable
+            Called as ``on_done(image, mask, outline)`` when a stroke ends.
+            ``mask`` is a uint8 volume marking the voxels of the slice inside
+            the closed stroke, ``outline`` the world polygon ``(N, 3)``.
+        """
+        self._draw_callbacks = (on_preview, on_done)
+
+    def stop_roi_drawing(self):
+        """Stop turning strokes into ROIs."""
+        self._draw_callbacks = None
+        self._stroke = None
+
+    def _draw_stroke(self, event):
+        """Collect pointer events of a stroke and finish it on release.
+
+        The pointer is not captured, so the events still bubble to the canvas,
+        where fury's drawing mode draws the stroke itself.
+
+        Parameters
+        ----------
+        event : PointerEvent
+            Pointer event of one slice plane; the plane is the event target.
+        """
+        if self._draw_callbacks is None:
+            return
+        if event.type == "pointer_up":
+            self.finish_roi_stroke()
+            return
+        if event.type == "pointer_down":
+            if event.button != 1:
+                return
+            axis = self._slicer.children.index(event.target)
+            self._stroke = (axis, event.pick_info["index"][axis], [])
+        elif self._stroke is None:
+            return
+        axis, index, points = self._stroke
+        on_preview = self._draw_callbacks[0]
+        affine = np.eye(4) if self.affine is None else self.affine
+        info = event.pick_info
+        if info.get("world_object") is event.target and "index" in info:
+            voxel = np.add(info["index"], info["voxel_coord"])
+            points.append(voxel[[(axis + 1) % 3, (axis + 2) % 3]])
+        if len(points) > 1:
+            closing = _lift(np.asarray([points[-1], points[0]]), axis, index)
+            on_preview(closing @ affine[:3, :3].T + affine[:3, 3])
+
+    def finish_roi_stroke(self):
+        """End the stroke in progress and report the ROI it closes, if any.
+
+        Does nothing when no stroke is in progress, so it can be called on every
+        pointer release, also when the pointer left the slice.
+        """
+        if self._stroke is None:
+            return
+        axis, index, points = self._stroke
+        on_preview, on_done = self._draw_callbacks
+        affine = np.eye(4) if self.affine is None else self.affine
+        self._stroke = None
+        on_preview(None)
+        polygon = np.asarray(points)
+        keep = np.any(polygon != np.roll(polygon, 1, axis=0), axis=1)
+        polygon = polygon[keep]
+        if len(polygon) < 3:
+            return
+        mask = np.zeros(self.dwi.shape[:3], dtype=np.uint8)
+        plane = np.moveaxis(mask, [(axis + 1) % 3, (axis + 2) % 3, axis], [0, 1, 2])
+        plane[..., index] = polygon_mask(polygon, plane.shape[:2])
+        if not mask.any():
+            return
+        outline = _lift(polygon, axis, index) @ affine[:3, :3].T + affine[:3, 3]
+        on_done(self, mask, outline)
 
     def start_roi_drawing(self, on_preview, on_done):
         """Turn left-button strokes on a slice into ROIs.
@@ -761,9 +906,10 @@ class Image3D(Visualization):
         imgui.spacing()
 
         voxel = str(self._picked_voxel) if self._picked_voxel is not None else ""
+        picked_intensity = self.picked_intensity
         intensity = (
-            np.array2string(self._picked_intensity, precision=2, separator=", ")
-            if self._picked_intensity is not None
+            np.array2string(picked_intensity, precision=2, separator=", ")
+            if picked_intensity is not None
             else ""
         )
         value_color = THEME["primary"]

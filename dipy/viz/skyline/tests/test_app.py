@@ -38,6 +38,7 @@ if not has_fury:
     pytest.skip("Requires fury>=2.2.0", allow_module_level=True)
 else:
     from PIL import Image
+    from fury.lib import PointerEvent
 
     from dipy.viz import skyline, skyline_from_files
     from dipy.viz.skyline.app import Skyline
@@ -149,6 +150,30 @@ def make_skyline(tmp_path):
 @pytest.fixture
 def image_skyline(make_skyline):
     return make_skyline(images=[_image_input()])
+
+
+SHIFTED_SCALED_AFFINE = np.array(
+    [
+        [2.0, 0.0, 0.0, 2.0],
+        [0.0, 2.0, 0.0, 0.0],
+        [0.0, 0.0, 2.0, -2.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+)
+
+
+@pytest.fixture
+def two_grids_skyline(make_skyline):
+    """An identity-grid image and a 2 mm shifted grid image of the same space."""
+    shifted = (_volume(seed=1), SHIFTED_SCALED_AFFINE, "shifted.nii.gz")
+    viewer = make_skyline(images=[_image_input("identity.nii.gz"), shifted])
+    return viewer, *viewer._image_visualizations
+
+
+def _click(image, voxel):
+    image.actor.handle_event(
+        PointerEvent(type="pointer_down", x=0, y=0, pick_info={"index": voxel})
+    )
 
 
 def test_stealth_viewer_writes_the_requested_png(tmp_path, make_skyline):
@@ -1982,3 +2007,44 @@ def test_removing_the_last_image_ends_roi_drawing(image_skyline):
 
     assert image_skyline.roi_drawing is False
     assert image_skyline.window.screens[0].controller.enabled is True
+
+
+def test_picked_voxel_syncs_to_the_same_world_point_in_other_images(
+    two_grids_skyline,
+):
+    _, identity, shifted = two_grids_skyline
+
+    _click(identity, (4, 6, 6))
+    assert identity._picked_voxel == (4, 6, 6)
+    assert shifted._picked_voxel == (1, 3, 4)
+    npt.assert_array_equal(shifted.picked_intensity, shifted.dwi[1, 3, 4])
+
+    _click(shifted, (2, 3, 3))
+    assert identity._picked_voxel == (6, 6, 4)
+    npt.assert_array_equal(identity.picked_intensity, identity.dwi[6, 6, 4])
+
+
+def test_picked_voxel_outside_another_image_clears_its_pick(two_grids_skyline):
+    _, identity, shifted = two_grids_skyline
+    _click(shifted, (2, 3, 3))
+    assert identity._picked_voxel == (6, 6, 4)
+
+    _click(shifted, (3, 3, 3))
+
+    assert shifted._picked_voxel == (3, 3, 3)
+    assert identity._picked_voxel is None
+    assert identity.picked_intensity is None
+
+
+@pytest.mark.parametrize("source_sync, target_sync", [(False, True), (True, False)])
+def test_picked_voxel_does_not_sync_when_either_view_has_sync_off(
+    two_grids_skyline, source_sync, target_sync
+):
+    _, identity, shifted = two_grids_skyline
+    identity._synchronize = source_sync
+    shifted._synchronize = target_sync
+
+    _click(identity, (4, 6, 6))
+
+    assert identity._picked_voxel == (4, 6, 6)
+    assert shifted._picked_voxel is None

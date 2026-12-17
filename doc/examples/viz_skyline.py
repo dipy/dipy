@@ -245,6 +245,9 @@ _skyline = skyline(
 # - Switching synchronization off on one layer freezes it. For example, FA can
 #   stay on one axial slice while the ODFs or peaks are scrubbed through
 #   others.
+# - Clicking a voxel in one image shows the voxel at the same world position,
+#   and its intensity in the active direction, in every other synchronized
+#   image. The readout is empty in an image that does not cover that position.
 #
 # Horizon had no per-layer synchronization.
 
