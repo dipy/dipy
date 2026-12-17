@@ -10,6 +10,7 @@ from dipy.data import default_sphere, get_fnames
 from dipy.io.gradients import read_bvals_bvecs
 from dipy.io.image import load_nifti, load_nifti_data, save_nifti
 from dipy.io.peaks import load_pam
+from dipy.reconst.dti import TensorModel
 from dipy.reconst.shm import descoteaux07_legacy_msg, sph_harm_ind_list
 from dipy.sims.voxel import multi_tensor
 from dipy.utils.optpkg import optional_package
@@ -493,6 +494,36 @@ def test_reconst_force_basic(monkeypatch, tmp_path):
         data_arr = load_nifti_data(out_path)
         npt.assert_equal(data_arr.shape, volume.shape[:3])
         assert np.isfinite(data_arr).all(), f"Non-finite values in {metric}"
+
+
+def test_reconst_force_s0(monkeypatch, tmp_path):
+    """ReconstForceFlow saves an S0 map that agrees with the DTI S0 estimate."""
+    monkeypatch.setenv("DIPY_HOME", str(tmp_path / "dipy_home"))
+    data_path, bval_path, bvec_path = get_fnames(name="small_64D")
+    volume, affine = load_nifti(data_path)
+    mask_path = tmp_path / "mask.nii.gz"
+    save_nifti(mask_path, np.ones(volume.shape[:3], dtype=np.uint8), affine)
+    bvals, bvecs = read_bvals_bvecs(bval_path, bvec_path)
+    gtab = gradient_table(bvals, bvecs=bvecs)
+    dti_s0 = TensorModel(gtab, return_S0_hat=True).fit(volume).S0_hat
+
+    flow = ReconstForceFlow()
+    with pytest.warns(PendingDeprecationWarning, match=descoteaux07_legacy_msg):
+        flow.run(
+            str(data_path),
+            str(bval_path),
+            str(bvec_path),
+            str(mask_path),
+            num_simulations=500,
+            num_cpus=1,
+            save_metrics=["s0"],
+            out_dir=str(tmp_path),
+        )
+
+    s0 = load_nifti_data(flow.last_generated_outputs["out_s0"])
+    npt.assert_equal(s0.shape, volume.shape[:3])
+    assert np.corrcoef(s0.ravel(), dti_s0.ravel())[0, 1] > 0.98
+    npt.assert_allclose(np.median(s0 / dti_s0), 1, atol=0.1)
 
 
 def test_reconst_force_select_metrics(monkeypatch, tmp_path):

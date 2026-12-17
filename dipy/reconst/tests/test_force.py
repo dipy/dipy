@@ -848,3 +848,51 @@ def test_force_fit_zero_voxels(rng):
     npt.assert_array_equal(fit.fa, model.fit(data, mask=signal).fa)
     npt.assert_array_equal(model.fit(np.zeros_like(data)).fa, 0)
     assert model.fit(data[0, 1]).fa == 0
+
+
+@pytest.mark.parametrize("use_posterior, rtol", [(False, 1e-4), (True, 2e-2)])
+def test_force_fit_s0_hat(use_posterior, rtol, tmp_path, monkeypatch):
+    """S0_hat is the b0 signal of data built from scaled library entries."""
+    monkeypatch.setenv("DIPY_HOME", str(tmp_path))
+    gtab = _make_gtab([1000, 2000])
+    model = FORCEModel(gtab, penalty=0, use_posterior=use_posterior)
+    model.generate(num_simulations=200, num_cpus=1, verbose=False)
+    scales = np.array([1.0, 7.5, 250.0, 3000.0])
+    data = scales[:, None] * model.simulations["signals"][:4].astype(np.float64)
+    data = data.reshape(2, 2, -1)
+    data[1, 1] = 0
+
+    fit = model.fit(data)
+
+    expected = data[..., gtab.b0s_mask].mean(axis=-1)
+    npt.assert_allclose(fit.S0_hat, expected, rtol=rtol)
+    npt.assert_allclose(model.fit(data[0, 1]).S0_hat, expected[0, 1], rtol=rtol)
+
+
+@pytest.mark.parametrize("has_gtab", [False, True])
+@set_random_number_generator()
+def test_force_fit_s0_hat_without_b0(has_gtab, rng):
+    """Without b0 volumes S0_hat is None."""
+    gtab = _make_gtab([1000])
+    no_b0 = gradient_table(gtab.bvals[2:], bvecs=gtab.bvecs[2:]) if has_gtab else None
+    n_lib, dim = 50, 6
+    sims = {
+        "signals": rng.random((n_lib, dim)).astype(np.float32),
+        "labels": np.zeros((n_lib, 4), dtype=np.uint8),
+        "fraction_array": rng.random((n_lib, 3)).astype(np.float32),
+        "num_fibers": np.zeros(n_lib, dtype=np.float32),
+    }
+    for name in (
+        "fa",
+        "md",
+        "rd",
+        "wm_fraction",
+        "gm_fraction",
+        "csf_fraction",
+        "dispersion",
+        "nd",
+    ):
+        sims[name] = rng.random(n_lib).astype(np.float32)
+    model = FORCEModel(no_b0, simulations=sims, n_neighbors=5)
+
+    assert model.fit(sims["signals"][0]).S0_hat is None
