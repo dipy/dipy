@@ -17,6 +17,7 @@ DIPY Workflows Interfaces
     reconstruction_flow.rst
     tracking_flow.rst
     buan_flow.rst
+    spectra_flow.rst
     bundle_segmentation_flow.rst
     bundlewarp_registration_flow.rst
     viz_flow.rst
