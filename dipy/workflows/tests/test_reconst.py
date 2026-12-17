@@ -562,18 +562,24 @@ def test_reconst_force_single_shell_writes_no_kurtosis(tmp_path):
     save_nifti(mask_path, np.ones(volume.shape[:3], dtype=np.uint8), affine)
 
     flow = ReconstForceFlow()
-    with pytest.warns(UserWarning, match="non-zero b-value shell"):
-        flow.run(
-            str(data_path),
-            str(bval_path),
-            str(bvec_path),
-            str(mask_path),
-            num_simulations=500,
-            use_cache=False,
-            compute_kurtosis=True,
-            engine="serial",
-            out_dir=str(tmp_path),
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=descoteaux07_legacy_msg,
+            category=PendingDeprecationWarning,
         )
+        with pytest.warns(UserWarning, match="non-zero b-value shell"):
+            flow.run(
+                str(data_path),
+                str(bval_path),
+                str(bvec_path),
+                str(mask_path),
+                num_simulations=500,
+                use_cache=False,
+                compute_kurtosis=True,
+                engine="serial",
+                out_dir=str(tmp_path),
+            )
 
     outputs = flow.last_generated_outputs
     for metric in ["mk", "ak", "rk", "kfa"]:
