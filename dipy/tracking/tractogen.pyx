@@ -359,6 +359,81 @@ cdef void generate_tractogram_c(
                                               pmf_gen)
 
 
+cdef StreamlineStatus _track_unidirectional(double* seed_stream,
+                                            int step_sign,
+                                            double* init_dir,
+                                            cnp.npy_intp* end_step,
+                                            double* stream_data,
+                                            StoppingCriterion sc,
+                                            TrackerParameters params,
+                                            PmfGen pmf_gen,
+                                            fast_numpy.RNGState* rng) noexcept nogil:
+    """Track a half-streamline in one direction from the seed.
+
+    Parameters
+    ----------
+    seed_stream : double*
+        Pointer to the seed position inside the streamline buffer
+        (``&stream[params.max_nbr_pts * 3]``).
+    step_sign : int
+        Direction of indexing in ``stream``: ``1`` for forward tracking,
+        ``-1`` for backward tracking.
+    init_dir : double*
+        Initial unit tracking direction (3,).
+    end_step : cnp.npy_intp*
+        Output number of accepted steps from the seed (``>= 0``).
+    stream_data : double*
+        Scratch buffer (>= max(100, len(pmf)) doubles): pmf and propagator
+        state.
+    sc : StoppingCriterion
+        Stopping criterion for the streamline.
+    params : TrackerParameters
+        Parameters for the streamline generation.
+    pmf_gen : PmfGen
+        Probability mass function generator.
+    rng : RNGState*
+        Thread-local Philox random number generator state.
+
+    Returns
+    -------
+    status : StreamlineStatus
+        Terminal status of the half-streamline.
+
+    """
+    cdef:
+        cnp.npy_intp i = 1, j
+        cnp.npy_intp stride = step_sign * 3
+        double[3] point
+        double[3] voxdir
+        StreamlineStatus status = TRACKPOINT
+
+    fast_numpy.copy_point(seed_stream, point)
+    fast_numpy.copy_point(init_dir, voxdir)
+    memset(stream_data, 0, 100 * sizeof(double))
+
+    for i in range(1, params.max_nbr_pts):
+        if (
+            params.tracker(&point[0], &voxdir[0], params, stream_data, pmf_gen, rng)
+            == TrackerStatus.FAIL
+        ):
+            break
+        # update position
+        for j in range(3):
+            point[j] += voxdir[j] * params.inv_voxel_size[j] * params.step_size
+        fast_numpy.copy_point(point, &seed_stream[i * stride])
+
+        status = sc.check_point_c(point, rng)
+        if (
+            status == ENDPOINT
+            or status == INVALIDPOINT
+            or status == OUTSIDEIMAGE
+        ):
+            break
+
+    end_step[0] = i - 1
+    return status
+
+
 cdef StreamlineStatus generate_local_streamline(double* seed,
                                                 double* direction,
                                                 double* stream,
@@ -398,8 +473,8 @@ cdef StreamlineStatus generate_local_streamline(double* seed,
 
     """
     cdef:
-        cnp.npy_intp i, j
-        double[3] point
+        cnp.npy_intp end_forward, end_backward, j
+        double* seed_stream = &stream[params.max_nbr_pts * 3]
         double[3] voxdir
         double voxdir_norm
         StreamlineStatus status_forward, status_backward
@@ -408,9 +483,8 @@ cdef StreamlineStatus generate_local_streamline(double* seed,
     fast_numpy.seed_philox_streamline(&rng, rng_seed, seed, direction)
 
     # set the initial position
-    fast_numpy.copy_point(seed, point)
     fast_numpy.copy_point(direction, voxdir)
-    fast_numpy.copy_point(seed, &stream[params.max_nbr_pts * 3])
+    fast_numpy.copy_point(seed, seed_stream)
     stream_idx[0] = stream_idx[1] = params.max_nbr_pts
 
     # the input direction is invalid
@@ -419,64 +493,43 @@ cdef StreamlineStatus generate_local_streamline(double* seed,
         return INVALIDSTREAMLINE
 
     # forward tracking
-    memset(stream_data, 0, 100 * sizeof(double))
-    status_forward = TRACKPOINT
-    for i in range(1, params.max_nbr_pts):
-        if (
-            params.tracker(&point[0], &voxdir[0], params, stream_data, pmf_gen, &rng)
-            == TrackerStatus.FAIL
-        ):
-            break
-        # update position
-        for j in range(3):
-            point[j] += voxdir[j] * params.inv_voxel_size[j] * params.step_size
-        fast_numpy.copy_point(point, &stream[(params.max_nbr_pts + i)* 3])
-
-        status_forward = sc.check_point_c(point, &rng)
-        if (
-            status_forward == ENDPOINT
-            or status_forward == INVALIDPOINT
-            or status_forward == OUTSIDEIMAGE
-        ):
-            break
-    stream_idx[1] = params.max_nbr_pts + i - 1
+    status_forward = _track_unidirectional(
+        seed_stream,
+        1,
+        voxdir,
+        &end_forward,
+        stream_data,
+        sc,
+        params,
+        pmf_gen,
+        &rng,
+    )
+    stream_idx[1] = params.max_nbr_pts + end_forward
 
     # backward tracking
-    memset(stream_data, 0, 100 * sizeof(double))
-
-    fast_numpy.copy_point(seed, point)
     fast_numpy.copy_point(direction, voxdir)
-    if i > 1:
+    if end_forward > 0:
         # Use the first selected orientation for the backward tracking segment
         for j in range(3):
-            voxdir[j] = (stream[(params.max_nbr_pts + 1) * 3 + j]
-                         - stream[params.max_nbr_pts * 3 + j])
+            voxdir[j] = seed_stream[3 + j] - seed_stream[j]
         fast_numpy.normalize(voxdir)
 
     # flip the initial direction for backward streamline segment
     for j in range(3):
         voxdir[j] = voxdir[j] * -1
 
-    status_backward = TRACKPOINT
-    for i in range(1, params.max_nbr_pts):
-        if (
-            params.tracker(&point[0], &voxdir[0], params, stream_data, pmf_gen, &rng)
-            == TrackerStatus.FAIL
-        ):
-            break
-        # update position
-        for j in range(3):
-            point[j] += voxdir[j] * params.inv_voxel_size[j] * params.step_size
-        fast_numpy.copy_point(point, &stream[(params.max_nbr_pts - i)* 3])
-
-        status_backward = sc.check_point_c(point, &rng)
-        if (
-            status_backward == ENDPOINT
-            or status_backward == INVALIDPOINT
-            or status_backward == OUTSIDEIMAGE
-        ):
-            break
-    stream_idx[0] = params.max_nbr_pts - i + 1
+    status_backward = _track_unidirectional(
+        seed_stream,
+        -1,
+        voxdir,
+        &end_backward,
+        stream_data,
+        sc,
+        params,
+        pmf_gen,
+        &rng,
+    )
+    stream_idx[0] = params.max_nbr_pts - end_backward
 
     # check for valid streamline ending status
     if (
