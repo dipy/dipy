@@ -201,7 +201,7 @@ def test_mode_evals(rng=None):
     nan_q_form = q_form[0, 0].copy()
     nan_q_form[2, 0, 1] = np.nan
     result = mode(nan_q_form)
-    assert np.isnan(result[2])
+    npt.assert_equal(result[2], np.nan)
     npt.assert_array_almost_equal(np.delete(result, 2), np.delete(expected[0, 0], 2))
 
     npt.assert_raises(ValueError, mode)
@@ -213,7 +213,7 @@ def test_mode_isotropic_rounding(rng=None):
     for dtype in (np.float32, np.float64):
         for scale in (7e-4, 3e-3, 0.1, 1.0, 1e3):
             iso = np.full(3, scale, dtype=dtype)
-            assert mode(evals=iso) == 0
+            npt.assert_array_equal(mode(evals=iso), 0)
             assert mode(np.diag(iso)) == 0
 
         iso = np.full((3, 5), 3e-3, dtype=dtype)

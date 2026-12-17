@@ -584,8 +584,9 @@ def mode(q_form=None, *, evals=None, axis=-1):  # pep3102: ignore
     absolute eigenvalue, so rounding residues of an isotropic tensor give 0.
     Nearly isotropic tensors above that tolerance, such as isotropic tensors
     fitted from a signal, still give unstable values. The result is clipped to
-    [-1, 1]. Mode is
-    calculated with the following equation (equation 9 in
+    [-1, 1].
+
+    Mode is calculated with the following equation (equation 9 in
     :footcite:p:`Ennis2006`):
 
     .. math::
@@ -616,6 +617,8 @@ def mode(q_form=None, *, evals=None, axis=-1):  # pep3102: ignore
         evals[finite] = np.linalg.eigvalsh(q_form[finite])
         axis = -1
     dev, na = _deviatoric_evals(evals, axis=axis)
+    # Isotropic tensors leave rounding NA up to ~11 eps * max|evals| (measured
+    # on randomly rotated tensors via eigvalsh); 16 eps treats those as 0.
     tol = 16 * np.finfo(dev.dtype).eps * np.abs(evals).max(axis=axis)
     na = np.where(na <= tol, np.inf, na)
     return np.clip(3 * np.sqrt(6) * (dev / na).prod(axis=0), -1, 1)
