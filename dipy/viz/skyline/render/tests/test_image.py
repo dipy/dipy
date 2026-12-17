@@ -13,6 +13,8 @@ _, has_fury, _ = optional_package("fury", min_version="2.2.0")
 if not has_fury:
     pytest.skip("Requires fury>=2.2.0", allow_module_level=True)
 else:
+    from fury.lib import PointerEvent
+
     from dipy.viz.skyline.io import load_files
     from dipy.viz.skyline.render.image import Image3D, create_image_visualization
     from dipy.viz.skyline.render.renderer import (
@@ -647,6 +649,27 @@ def test_image3d_set_interpolation_updates_every_slice():
     assert image.interpolation == "nearest"
     for material in _materials(image):
         assert material.interpolation == "nearest"
+
+
+def _click(image, voxel):
+    image.actor.handle_event(
+        PointerEvent(type="pointer_down", x=0, y=0, pick_info={"index": voxel})
+    )
+
+
+def test_image3d_picked_intensity_follows_the_active_direction():
+    data = _volume((6, 7, 8, 5))
+    image = Image3D("dwi.nii.gz", data, affine=AFFINE)
+
+    _click(image, (1, 2, 3))
+    npt.assert_array_equal(image.picked_intensity, data[1, 2, 3, 0])
+
+    image.update_state([*image.state, 3])
+    npt.assert_array_equal(image.picked_intensity, data[1, 2, 3, 3])
+
+
+def test_image3d_picked_intensity_is_none_before_any_pick():
+    assert _image().picked_intensity is None
 
 
 def test_image3d_slice_slider_bounds_use_affine_scaled_shape():

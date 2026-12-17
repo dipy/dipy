@@ -21,6 +21,7 @@ from dipy.viz.skyline.render.renderer import (
     slice_slider_bounds,
     slice_slider_values_from_state,
     slice_state_from_slider_values,
+    voxel_values_from_slice_state,
 )
 
 fury_trip_msg = (
@@ -58,6 +59,7 @@ def create_image_visualization(
     value_percentiles=(2, 98),
     colormap="Gray",
     sync_callabck=None,
+    pick_callback=None,
 ):
     """Create an Image3D visualization from already-loaded image data.
 
@@ -87,6 +89,8 @@ def create_image_visualization(
         "Plasma", and "Viridis". This parameter is ignored if rgb=True.
     sync_callabck : callable, optional
         Callback function to synchronize slice positions across visualizations.
+    pick_callback : callable, optional
+        Called as ``pick_callback(image, world_point)`` after a voxel is picked.
 
     Returns
     -------
@@ -121,6 +125,7 @@ def create_image_visualization(
         value_percentiles=value_percentiles,
         colormap=colormap,
         sync_callabck=sync_callabck,
+        pick_callback=pick_callback,
     )
 
 
@@ -156,6 +161,9 @@ class Image3D(Visualization):
         Colormap used for scalar volumes; ignored when ``rgb`` is True.
     sync_callabck : callable, optional
         Callback used to synchronize state across views.
+    pick_callback : callable, optional
+        Called as ``pick_callback(image, world_point)`` after a voxel is picked
+        while synchronization is on.
     """
 
     def __init__(
@@ -171,6 +179,7 @@ class Image3D(Visualization):
         value_percentiles=(2, 98),
         colormap="Gray",
         sync_callabck=None,
+        pick_callback=None,
     ):
         """Initialize the volume slicer visualization.
 
@@ -198,6 +207,9 @@ class Image3D(Visualization):
             Colormap used for scalar volumes; ignored when ``rgb`` is True.
         sync_callabck : callable, optional
             Callback used to synchronize state across views.
+        pick_callback : callable, optional
+            Called as ``pick_callback(image, world_point)`` after a voxel is
+            picked while synchronization is on.
         """
         self._img = (
             volume if isinstance(volume, nib.spatialimages.SpatialImage) else None
@@ -249,27 +261,66 @@ class Image3D(Visualization):
         )
         self.colormap = colormap
         self._picked_voxel = None
-        self._picked_intensity = None
         self._slice_visibility = [True, True, True]
         self._synchronize = True
         self._sync_callabck = sync_callabck
+        self._pick_callback = pick_callback
         super().__init__(name, render_callback)
 
         self._create_slicer_actor()
         self.opacity = opacity
 
     def _pick_voxel(self, event):
-        """Record the picked voxel index and intensity from a pointer event.
+        """Record the picked voxel from a pointer event and sync it.
 
         Parameters
         ----------
         event : Event
             Interaction event from the renderer callback.
         """
-        info = event.pick_info
-        voxel = info["index"]
+        voxel = tuple(int(i) for i in event.pick_info["index"])
         self._picked_voxel = voxel
-        self._picked_intensity = self.active_volume[voxel]
+        if self._synchronize and self._pick_callback is not None:
+            world_point = (
+                voxel
+                if self.affine is None
+                else nib.affines.apply_affine(self.affine, voxel)
+            )
+            self._pick_callback(self, world_point)
+
+    def update_pick(self, world_point):
+        """Pick the voxel at a world point picked in another view.
+
+        Only applies when :attr:`_synchronize` is enabled. The pick is cleared
+        when the point lies outside this volume.
+
+        Parameters
+        ----------
+        world_point : array-like
+            Picked point in world coordinates (voxel coordinates without an
+            affine).
+        """
+        if not self._synchronize:
+            return
+        voxel = np.rint(
+            voxel_values_from_slice_state(world_point, affine=self.affine)
+        ).astype(int)
+        inside = np.all((voxel >= 0) & (voxel < self.dwi.shape[:3]))
+        self._picked_voxel = tuple(int(i) for i in voxel) if inside else None
+
+    @property
+    def picked_intensity(self):
+        """Intensity at the picked voxel in the active direction.
+
+        Returns
+        -------
+        ndarray or None
+            Value of :attr:`active_volume` at the picked voxel, or None before
+            any pick.
+        """
+        if self._picked_voxel is None:
+            return None
+        return self.active_volume[self._picked_voxel]
 
     def _create_slicer_actor(self):
         """Create the volume-slicer actor for the active volume.
@@ -661,9 +712,10 @@ class Image3D(Visualization):
         imgui.spacing()
 
         voxel = str(self._picked_voxel) if self._picked_voxel is not None else ""
+        picked_intensity = self.picked_intensity
         intensity = (
-            np.array2string(self._picked_intensity, precision=2, separator=", ")
-            if self._picked_intensity is not None
+            np.array2string(picked_intensity, precision=2, separator=", ")
+            if picked_intensity is not None
             else ""
         )
         value_color = THEME["primary"]
