@@ -460,6 +460,22 @@ def test_spectra_profile_flow(tmp_path):
         assert saved["n_radial"] == grid.n_radial
         npt.assert_allclose(saved["segment_length"], grid.segment_length_actual)
 
+    # An existing output is kept without --force
+    np.savez(out_dir / "AF_L" / "fa.npz", kept=1)
+    flow_args = (tmp_path / "model", tmp_path / "rec", tmp_path / "org")
+    SpectraProfileFlow().run(*flow_args, tmp_path / "fa.nii.gz", out_dir=out_dir)
+    assert "kept" in np.load(out_dir / "AF_L" / "fa.npz")
+    SpectraProfileFlow(force=True).run(
+        *flow_args, tmp_path / "fa.nii.gz", out_dir=out_dir
+    )
+    assert "profile_1d" in np.load(out_dir / "AF_L" / "fa.npz")
+
+    # "none" on the command line gives None: the QuickBundles centroid
+    SpectraProfileFlow().run(
+        *flow_args, reference, robust_method=None, out_dir=tmp_path / "qb"
+    )
+    assert (tmp_path / "qb" / "AF_L" / "fa.npz").exists()
+
     # Bundles with too few streamlines are skipped
     out_dir = tmp_path / "skipped"
     SpectraProfileFlow().run(
@@ -507,7 +523,7 @@ def _spectra_study(tmp_path, *, n_subjects=90, seed=2):
     rng = np.random.default_rng(seed)
     metadata = pd.DataFrame(
         {
-            "subject": [f"sub{i:02d}" for i in range(n_subjects)],
+            "subject": [f"{i:03d}" for i in range(n_subjects)],
             "dx": np.repeat(["AD", "CN"], n_subjects // 2),
             "age": rng.normal(70, 8, n_subjects),
             "sex": np.tile(["F", "M"], n_subjects // 2),
@@ -523,7 +539,7 @@ def _spectra_study(tmp_path, *, n_subjects=90, seed=2):
         folder.mkdir(parents=True)
         np.savez(folder / "fa.npz", profile_2d=profile, profile_1d=profile.mean(1))
     # A subject without profile is left out
-    metadata.loc[n_subjects] = ["sub99", "AD", 70.0, "F", "a"]
+    metadata.loc[n_subjects] = ["999", "AD", 70.0, "F", "a"]
     metadata.to_csv(tmp_path / "metadata.csv", index=False)
     return grid
 
@@ -596,12 +612,47 @@ def test_spectra_lmm_and_fdr_flows(tmp_path):
     )
     assert len(pd.read_csv(tmp_path / "hfdr_1d" / "spectra_blocks.csv")) == 1
 
-    # Fits without length scales cannot be used for the hierarchical FDR
+    # Fits without length scales can only use one block per bundle
     SpectraLMMFlow().run(
         *args, **kwargs, stats_mode="fdr", out_dir=tmp_path / "fits_fdr"
     )
     with pytest.raises(ValueError):
         SpectraFDRFlow().run(tmp_path / "fits_fdr", tmp_path / "model")
+    SpectraFDRFlow().run(
+        tmp_path / "fits_fdr",
+        tmp_path / "model",
+        stats_mode="hfdr_bundle",
+        out_dir=tmp_path / "bundle_only",
+    )
+    assert (tmp_path / "bundle_only" / "spectra_stats.csv").exists()
+
+    # An existing output is kept without --force
+    (tmp_path / "bundle_only" / "spectra_stats.csv").write_text("kept")
+    SpectraFDRFlow().run(
+        tmp_path / "fits_fdr",
+        tmp_path / "model",
+        stats_mode="hfdr_bundle",
+        out_dir=tmp_path / "bundle_only",
+    )
+    assert (tmp_path / "bundle_only" / "spectra_stats.csv").read_text() == "kept"
+
+    # Signed group labels
+    metadata = pd.read_csv(tmp_path / "metadata.csv", dtype={"subject": str})
+    metadata["dx"] = metadata["dx"].map({"AD": -1, "CN": 1})
+    metadata.to_csv(tmp_path / "metadata_signed.csv", index=False)
+    SpectraLMMFlow().run(
+        tmp_path / "metadata_signed.csv",
+        tmp_path / "profiles",
+        tmp_path / "model",
+        target_case="-1",
+        target_ref="1",
+        mode="2d",
+        stats_mode="fdr",
+        out_dir=tmp_path / "fits_signed",
+    )
+    fit_signed_labels = np.load(tmp_path / "fits_signed" / "AF_L.npz")
+    fit_numeric_labels = np.load(tmp_path / "fits_fdr" / "AF_L.npz")
+    npt.assert_allclose(fit_signed_labels["t"], fit_numeric_labels["t"], equal_nan=True)
 
     # The grid options must be those of the profiles
     with pytest.raises(ValueError):
@@ -616,7 +667,7 @@ def test_spectra_lmm_and_fdr_flows(tmp_path):
 )
 def test_spectra_hfdr_external_flow(tmp_path):
     grid = _spectra_study(tmp_path)
-    metadata = pd.read_csv(tmp_path / "metadata.csv").iloc[:90]
+    metadata = pd.read_csv(tmp_path / "metadata.csv", dtype={"subject": str}).iloc[:90]
     profiles = np.array(
         [
             np.load(tmp_path / "profiles" / s / "AF_L" / "fa.npz")["profile_2d"]
@@ -699,6 +750,20 @@ def test_spectra_hfdr_external_flow(tmp_path):
     )
     blocks = pd.read_csv(tmp_path / "external_bundle" / "spectra_blocks.csv")
     assert len(blocks) == 1
+
+    # Statistics of radial bin 0 only, with residuals in all the radial bins
+    external_stats = pd.read_csv(tmp_path / "stats.csv")
+    external_stats[external_stats["r_idx"] == 0].to_csv(
+        tmp_path / "stats_bin0.csv", index=False
+    )
+    SpectraHFDRExternalFlow().run(
+        tmp_path / "stats_bin0.csv",
+        tmp_path / "model",
+        residuals_folder=tmp_path / "residuals",
+        out_dir=tmp_path / "external_bin0",
+    )
+    stats_bin0 = pd.read_csv(tmp_path / "external_bin0" / "spectra_stats.csv")
+    assert (stats_bin0["radial"] == 0).all()
 
     pd.DataFrame({"grid_name": ["AF_L"], "s_idx": [0]}).to_csv(
         tmp_path / "bad.csv", index=False

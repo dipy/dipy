@@ -853,16 +853,26 @@ def _file_name(path):
     return name
 
 
-def _parse_group(value):
-    """Group label given on the command line, as an int if it is a number."""
+def _parse_group(value, column):
+    """Group label given on the command line, with the type of its column."""
     if value is None:
         return None
-    value = str(value)
-    return int(value) if value.isdecimal() else value
+    if pd.api.types.is_numeric_dtype(column):
+        numeric_value = float(value)
+        return int(numeric_value) if numeric_value.is_integer() else numeric_value
+    return str(value)
+
+
+def _can_write(flow, out_files):
+    """False if an output exists and --force is not given, as in DIPY."""
+    flow.flat_outputs = [str(f) for f in out_files]
+    return flow.manage_output_overwrite()
 
 
 def _spectra_grids(model_bundle_files, segment_length, radial_length, robust_method):
     """SPECTRA grid of each model bundle, keyed by the bundle name."""
+    # The command line gives None for "none"
+    robust_method = robust_method or "none"
     if robust_method not in ("linear", "spline", "none"):
         raise ValueError("robust_method must be 'linear', 'spline' or 'none'")
 
@@ -876,7 +886,7 @@ def _spectra_grids(model_bundle_files, segment_length, radial_length, robust_met
             segment_length=segment_length,
             radial_length=radial_length,
             use_robust_centroid=robust_method != "none",
-            robust_method=robust_method,
+            robust_method="linear" if robust_method == "none" else robust_method,
         )
     if not grids:
         raise ValueError("No model bundle found")
@@ -1092,6 +1102,13 @@ class SpectraProfileFlow(Workflow):
         ]
         if not metric_list:
             raise ValueError("No metric file found")
+        out_files = [
+            Path(out_dir) / name / f"{_file_name(metric_file)}.npz"
+            for name in grids
+            for metric_file in metric_list
+        ]
+        if not _can_write(self, out_files):
+            return
 
         for (name, grid), bundle_file, orig_file in zip(
             grids.items(), bundle_list, orig_list
@@ -1266,11 +1283,14 @@ class SpectraLMMFlow(Workflow):
         if stats_mode not in ("fdr", "hfdr_resel", "hfdr_bundle"):
             raise ValueError("stats_mode must be 'fdr', 'hfdr_resel' or 'hfdr_bundle'")
 
-        metadata = pd.read_csv(metadata_file)
+        # Subject names are text, e.g. 001 must not become 1
+        metadata = pd.read_csv(metadata_file, dtype={subject_col: str})
         fit_reduced = stats_mode != "fdr"
         grids = _spectra_grids(
             model_bundle_files, segment_length, radial_length, robust_method
         )
+        if not _can_write(self, [Path(out_dir) / f"{name}.npz" for name in grids]):
+            return
         Path(out_dir).mkdir(parents=True, exist_ok=True)
 
         for name, grid in grids.items():
@@ -1282,11 +1302,18 @@ class SpectraLMMFlow(Workflow):
             if not has_profile.any():
                 logger.warning(f"Skipping {name}: no {metric} profile found")
                 continue
+            if not has_profile.all():
+                missing_subjects = metadata[subject_col][~has_profile].tolist()
+                logger.warning(
+                    f"{name}: no {metric} profile for {len(missing_subjects)} "
+                    f"subjects, left out: {', '.join(missing_subjects[:10])}"
+                    + (", ..." if len(missing_subjects) > 10 else "")
+                )
 
             profiles = np.array(
                 [
-                    np.load(f)[f"profile_{mode}"]
-                    for f, found in zip(files, has_profile)
+                    np.load(profile_file)[f"profile_{mode}"]
+                    for profile_file, found in zip(files, has_profile)
                     if found
                 ]
             )
@@ -1324,8 +1351,8 @@ class SpectraLMMFlow(Workflow):
                 covariates=list(covariates),
                 groups=group_col or None,
                 continuous=list(continuous),
-                case_group=_parse_group(target_case),
-                ref_group=_parse_group(target_ref),
+                case_group=_parse_group(target_case, metadata[target_col]),
+                ref_group=_parse_group(target_ref, metadata[target_col]),
                 mask=mask,
                 min_prop=min_prop,
                 min_subjects=min_subjects,
@@ -1417,8 +1444,9 @@ class SpectraFDRFlow(Workflow):
         stats_mode : string, optional
             Correction for multiple comparisons: "fdr" (Benjamini-Hochberg
             over all the cells), "hfdr_resel" (hierarchical FDR with blocks
-            of about one RESEL) or "hfdr_bundle" (hierarchical FDR with one
-            block per bundle).
+            of about one RESEL, which needs the length scales of
+            ``dipy_spectra_lmm --stats_mode hfdr_resel``) or "hfdr_bundle"
+            (hierarchical FDR with one block per bundle).
         alpha : float, optional
             FDR level of the "fdr" mode.
         adaptive : bool, optional
@@ -1461,6 +1489,11 @@ class SpectraFDRFlow(Workflow):
             grids = _spectra_grids(
                 model_bundle_files, segment_length, radial_length, robust_method
             )
+        out_files = [Path(out_dir) / out_stats, Path(out_dir) / out_summary]
+        if stats_mode != "fdr":
+            out_files.append(Path(out_dir) / out_blocks)
+        if not _can_write(self, out_files):
+            return
 
         bundles = {}
         for fit_file in files:
@@ -1471,11 +1504,12 @@ class SpectraFDRFlow(Workflow):
             if stats_mode != "fdr":
                 if name not in grids:
                     raise ValueError(f"No model bundle found for {name}")
-                if l_s is None:
-                    raise ValueError(
-                        f"{name} has no length scales. Run dipy_spectra_lmm with "
-                        f"--stats_mode {stats_mode}."
-                    )
+            # Only the RESEL blocks need the length scales
+            if stats_mode == "hfdr_resel" and l_s is None:
+                raise ValueError(
+                    f"{name} has no length scales. Run dipy_spectra_lmm with "
+                    "--stats_mode hfdr_resel, or use --stats_mode hfdr_bundle."
+                )
             columns = ["n_subjects", "t", "p", "beta", "se", "dof"]
             columns += ["ci_lower", "ci_upper", "r2_partial", "d_cohen"]
             bundles[name] = {
@@ -1608,6 +1642,9 @@ class SpectraHFDRExternalFlow(Workflow):
         unknown = sorted(set(table["grid_name"].astype(str)) - set(grids))
         if unknown:
             raise ValueError(f"No model bundle found for {unknown}")
+        out_files = [Path(out_dir) / f for f in (out_stats, out_blocks, out_summary)]
+        if not _can_write(self, out_files):
+            return
 
         bundles = {}
         for name, rows in table.groupby(table["grid_name"].astype(str)):
@@ -1617,7 +1654,26 @@ class SpectraHFDRExternalFlow(Workflow):
             if s_idx.max() >= grid.n_segments or r_idx.max() >= grid.n_radial:
                 raise ValueError(f"The cells of {name} are outside of its grid")
 
-            shape = (grid.n_segments, 1 if r_idx.max() == 0 else grid.n_radial)
+            residuals = None
+            residual_file = Path(residuals_folder or "") / f"{name}_residuals.csv"
+            if not no_resel_blocks and residuals_folder and residual_file.exists():
+                residuals = pd.read_csv(residual_file)
+                residual_s_idx = residuals["s_idx"].to_numpy(int)
+                residual_r_idx = residuals["r_idx"].to_numpy(int)
+                if (
+                    residual_s_idx.max() >= grid.n_segments
+                    or residual_r_idx.max() >= grid.n_radial
+                ):
+                    raise ValueError(f"The residuals of {name} are outside of its grid")
+
+            # 1D statistics only if neither the statistics nor the residuals
+            # use another radial bin than 0
+            max_radial_bin = (
+                r_idx.max()
+                if residuals is None
+                else max(r_idx.max(), residual_r_idx.max())
+            )
+            shape = (grid.n_segments, 1 if max_radial_bin == 0 else grid.n_radial)
             columns = {}
             for column in ("t_stat", "p_value", "beta", "se", "dof", "d_cohen"):
                 if column in rows:
@@ -1632,19 +1688,15 @@ class SpectraHFDRExternalFlow(Workflow):
             z = np.sign(columns["t_stat"]) * stats.norm.ppf(1 - p_bounded / 2)
 
             l_s = l_r = None
-            residual_file = Path(residuals_folder or "") / f"{name}_residuals.csv"
-            if not no_resel_blocks and residuals_folder and residual_file.exists():
-                residuals = pd.read_csv(residual_file)
+            if residuals is not None:
                 subjects = sorted(residuals["subject_id"].unique())
                 subject_index = residuals["subject_id"].map(
                     {subject: i for i, subject in enumerate(subjects)}
                 )
                 resid = np.full(shape + (len(subjects),), np.nan)
-                resid[
-                    residuals["s_idx"].to_numpy(int),
-                    residuals["r_idx"].to_numpy(int),
-                    subject_index.to_numpy(int),
-                ] = residuals["residual"].to_numpy(float)
+                resid[residual_s_idx, residual_r_idx, subject_index.to_numpy(int)] = (
+                    residuals["residual"].to_numpy(float)
+                )
                 try:
                     l_s, l_r = estimate_length_scales(resid, grid)
                 except ValueError as error:

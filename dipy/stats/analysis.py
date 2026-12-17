@@ -1379,6 +1379,19 @@ def _fit_cell_model(df, formula, groups):
             return None
 
 
+def _cell_residuals(fit):
+    """Residuals of a fitted cell model."""
+    try:
+        return np.asarray(fit.resid)
+    except (np.linalg.LinAlgError, ValueError):
+        # A mixed model whose random intercept variance is 0: statsmodels cannot
+        # predict its random effects, but they are 0, so the residuals are
+        # those of the fixed effects
+        observed = fit.model.endog
+        fixed_effects_fit = fit.model.exog @ np.asarray(fit.fe_params)
+        return observed - fixed_effects_fit
+
+
 def fit_grid_lmm(
     profiles,
     data,
@@ -1460,7 +1473,9 @@ def fit_grid_lmm(
         - ``"n_subjects"``: number of subjects with a valid measure per cell.
         - ``"mask"``: cells that were fitted and tested.
         - ``"n_failed"``: number of cells whose model could not be fitted, for
-          example because of a singular design. Their statistics are NaN.
+          example because of a singular design or because the target cannot be
+          estimated, such as a cell where only the cases have data. Their
+          statistics are NaN.
         - ``"residuals"``: shape ``(n_segments, n_radial, n_subjects)``,
           residuals of the model.
         - ``"residuals_reduced"``: residuals of the model without the target,
@@ -1560,6 +1575,13 @@ def fit_grid_lmm(
         if fit is None:
             n_failed += 1
             continue
+        # One row per subject and one column per effect of the formula
+        design = fit.model.exog
+        if np.linalg.matrix_rank(design) < design.shape[1]:
+            # The design cannot estimate all the effects, e.g. a cell where only
+            # the cases have data
+            n_failed += 1
+            continue
 
         beta = fit.params[target]
         se = fit.bse[target]
@@ -1578,7 +1600,7 @@ def fit_grid_lmm(
         results["ci_lower"][s, r] = beta - margin
         results["ci_upper"][s, r] = beta + margin
         results["r2_partial"][s, r] = t**2 / (t**2 + dof)
-        residuals[s, r, rows] = np.asarray(fit.resid)
+        residuals[s, r, rows] = _cell_residuals(fit)
 
         if case_group is not None:
             is_case = df_cell[target].to_numpy() == 1
@@ -1588,7 +1610,7 @@ def fit_grid_lmm(
         if fit_reduced:
             fit_reduced_model = _fit_cell_model(df_cell, formula_reduced, groups)
             if fit_reduced_model is not None:
-                residuals_reduced[s, r, rows] = np.asarray(fit_reduced_model.resid)
+                residuals_reduced[s, r, rows] = _cell_residuals(fit_reduced_model)
 
     # Test only the cells with a fitted neighbor in both directions
     tested = _has_fitted_neighbors(~np.isnan(results["t"]))

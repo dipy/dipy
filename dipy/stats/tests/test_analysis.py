@@ -1,3 +1,5 @@
+import warnings
+
 import numpy as np
 import numpy.testing as npt
 import pytest
@@ -6,6 +8,7 @@ from scipy.ndimage import gaussian_filter
 
 from dipy.stats.analysis import (
     SpectraGrid,
+    _cell_residuals,
     _cohen_d,
     _storey_pi0,
     afq_profile,
@@ -610,7 +613,7 @@ def test_parameterize_bundle_counts_are_raw_occupancy():
 
 
 pd, have_pd, _ = optional_package("pandas")
-_, have_smf, _ = optional_package("statsmodels.formula.api")
+smf, have_smf, _ = optional_package("statsmodels.formula.api")
 needs_statsmodels = pytest.mark.skipif(
     not (have_pd and have_smf), reason="Requires pandas and statsmodels"
 )
@@ -660,7 +663,7 @@ def test_cohen_d():
 @needs_statsmodels
 def test_fit_grid_lmm():
     profiles, data = _simulate_study()
-    res = fit_grid_lmm(
+    results = fit_grid_lmm(
         profiles,
         data,
         "group",
@@ -673,39 +676,41 @@ def test_fit_grid_lmm():
     )
 
     for name in ("t", "p", "beta", "se", "dof", "ci_lower", "ci_upper", "d_cohen"):
-        assert res[name].shape == (12, 4)
-    assert res["mask"].all()
-    npt.assert_array_equal(res["n_subjects"], 60)
+        assert results[name].shape == (12, 4)
+    assert results["mask"].all()
+    npt.assert_array_equal(results["n_subjects"], 60)
     # 60 subjects, 3 fixed effects (intercept, group, age)
-    npt.assert_array_equal(res["dof"], 57)
-    assert res["n_failed"] == 0
-    assert res["residuals"].shape == (12, 4, 60)
-    assert res["residuals_reduced"].shape == (12, 4, 60)
+    npt.assert_array_equal(results["dof"], 57)
+    assert results["n_failed"] == 0
+    assert results["residuals"].shape == (12, 4, 60)
+    assert results["residuals_reduced"].shape == (12, 4, 60)
 
     # The effect is only in the first half of the segments
-    assert np.all(res["p"][:6] < 0.01)
-    assert np.all(res["t"][:6] > 0)
-    assert np.all(res["d_cohen"][:6] > 1)
-    assert np.mean(res["p"][6:] < 0.05) < 0.2
+    assert np.all(results["p"][:6] < 0.01)
+    assert np.all(results["t"][:6] > 0)
+    assert np.all(results["d_cohen"][:6] > 1)
+    assert np.mean(results["p"][6:] < 0.05) < 0.2
 
-    assert np.all(res["ci_lower"] < res["beta"])
-    assert np.all(res["beta"] < res["ci_upper"])
-    npt.assert_allclose(res["r2_partial"], res["t"] ** 2 / (res["t"] ** 2 + res["dof"]))
+    assert np.all(results["ci_lower"] < results["beta"])
+    assert np.all(results["beta"] < results["ci_upper"])
+    npt.assert_allclose(
+        results["r2_partial"], results["t"] ** 2 / (results["t"] ** 2 + results["dof"])
+    )
 
 
 @needs_statsmodels
 def test_fit_grid_lmm_without_groups_is_ols():
     profiles, data = _simulate_study()
-    res = fit_grid_lmm(profiles, data, "age", continuous=["age"])
-    assert "d_cohen" not in res
-    assert "residuals_reduced" not in res
+    results = fit_grid_lmm(profiles, data, "age", continuous=["age"])
+    assert "d_cohen" not in results
+    assert "residuals_reduced" not in results
 
     # Same slope as a least-squares fit of the standardized data
     y = (profiles[:, 3, 2] - profiles.mean()) / profiles.std()
     x = (data["age"] - data["age"].mean()) / data["age"].std(ddof=0)
     design = np.column_stack([np.ones(60), x])
     beta = np.linalg.lstsq(design, y, rcond=None)[0][1]
-    npt.assert_allclose(res["beta"][3, 2], beta, rtol=1e-6)
+    npt.assert_allclose(results["beta"][3, 2], beta, rtol=1e-6)
 
 
 @needs_statsmodels
@@ -713,22 +718,56 @@ def test_fit_grid_lmm_counts_failed_cells():
     # A cell with the same value for every subject cannot be fitted
     profiles, data = _simulate_study(seed=5)
     profiles[:, 3, 2] = 0.5
-    res = fit_grid_lmm(profiles, data, "age")
-    assert res["n_failed"] == 1
-    assert np.isnan(res["t"][3, 2])
+    results = fit_grid_lmm(profiles, data, "age")
+    assert results["n_failed"] == 1
+    assert np.isnan(results["t"][3, 2])
+
+
+@needs_statsmodels
+def test_fit_grid_lmm_rejects_non_estimable_contrasts():
+    # Cells where only the cases have data cannot estimate the group difference
+    profiles, data = _simulate_study(seed=7)
+    profiles[30:, 3:6] = np.nan
+    results = fit_grid_lmm(
+        profiles,
+        data,
+        "group",
+        case_group="case",
+        ref_group="control",
+        min_prop=0.2,
+        min_component_size=1,
+    )
+    assert results["n_failed"] == 12
+    assert np.isnan(results["t"][3:6]).all()
+
+
+@needs_statsmodels
+def test_cell_residuals_zero_random_effect_variance():
+    profiles, data = _simulate_study(seed=8)
+    data["metric"] = profiles[:, 0, 0]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        fit = smf.mixedlm("metric ~ age", data, groups=data["site"]).fit(reml=True)
+    # With a random intercept variance of 0, statsmodels cannot compute the
+    # residuals, but they are those of the fixed effects
+    fit._results.cov_re = fit.cov_re * 0
+    with pytest.raises((np.linalg.LinAlgError, ValueError)):
+        _ = fit.resid
+    expected = fit.model.endog - fit.model.exog @ np.asarray(fit.fe_params)
+    npt.assert_allclose(_cell_residuals(fit), expected)
 
 
 @needs_statsmodels
 def test_fit_grid_lmm_drops_missing_values():
     profiles, data = _simulate_study(seed=1)
     profiles[:15, 0, 0] = np.nan
-    res = fit_grid_lmm(profiles, data, "age")
+    results = fit_grid_lmm(profiles, data, "age")
 
     # The missing values are dropped from the cell...
-    assert res["n_subjects"][0, 0] == 45
-    assert res["dof"][0, 0] == 43
-    assert np.isnan(res["residuals"][0, 0, :15]).all()
-    assert not np.isnan(res["residuals"][0, 0, 15:]).any()
+    assert results["n_subjects"][0, 0] == 45
+    assert results["dof"][0, 0] == 43
+    assert np.isnan(results["residuals"][0, 0, :15]).all()
+    assert not np.isnan(results["residuals"][0, 0, 15:]).any()
 
     # ...which gives the same statistics as fitting the subjects with a value
     alone = fit_grid_lmm(
@@ -739,8 +778,8 @@ def test_fit_grid_lmm_drops_missing_values():
         min_prop=0,
         min_component_size=1,
     )
-    npt.assert_allclose(res["t"][0, 0], alone["t"][0, 0])
-    npt.assert_allclose(res["p"][0, 0], alone["p"][0, 0])
+    npt.assert_allclose(results["t"][0, 0], alone["t"][0, 0])
+    npt.assert_allclose(results["p"][0, 0], alone["p"][0, 0])
 
 
 @needs_statsmodels
@@ -752,11 +791,11 @@ def test_fit_grid_lmm_missing_values_are_not_zeros():
     profiles[rng.random(profiles.shape) < 0.25] = np.nan
     kwargs = {"case_group": "case", "ref_group": "control", "min_subjects": 10}
 
-    res = fit_grid_lmm(profiles, data, "group", **kwargs)
+    results = fit_grid_lmm(profiles, data, "group", **kwargs)
     zero_filled = fit_grid_lmm(np.nan_to_num(profiles), data, "group", **kwargs)
 
-    assert np.all(res["p"][:6] < 0.05)
-    assert np.mean(zero_filled["t"][:6]) < 0.5 * np.mean(res["t"][:6])
+    assert np.all(results["p"][:6] < 0.05)
+    assert np.mean(zero_filled["t"][:6]) < 0.5 * np.mean(results["t"][:6])
 
 
 @needs_statsmodels
@@ -765,15 +804,15 @@ def test_fit_grid_lmm_cell_selection():
     profiles[:, 0] = np.nan
     profiles[:40, 1] = np.nan
 
-    res = fit_grid_lmm(profiles, data, "age", min_prop=0.5)
-    assert not res["mask"][:2].any()
-    assert res["mask"][2:].all()
-    assert np.isnan(res["t"][:2]).all()
+    results = fit_grid_lmm(profiles, data, "age", min_prop=0.5)
+    assert not results["mask"][:2].any()
+    assert results["mask"][2:].all()
+    assert np.isnan(results["t"][:2]).all()
 
     mask = np.zeros((12, 4), dtype=bool)
     mask[5:7] = True
-    res = fit_grid_lmm(profiles, data, "age", mask=mask)
-    npt.assert_array_equal(res["mask"], mask)
+    results = fit_grid_lmm(profiles, data, "age", mask=mask)
+    npt.assert_array_equal(results["mask"], mask)
 
 
 @needs_statsmodels
@@ -785,29 +824,29 @@ def test_fit_grid_lmm_cells_like_spectra():
     profiles[:, 9, 0] = np.nan  # segments 10 and 11 form a region of 2 cells
     profiles[:, 2:6, 2] = 0.5  # a strip of 4 cells, one cell wide
 
-    res = fit_grid_lmm(profiles, data, "age", min_component_size=3)
-    assert not res["mask"][9:].any()
-    assert np.isnan(res["residuals"][10:]).all()
+    results = fit_grid_lmm(profiles, data, "age", min_component_size=3)
+    assert not results["mask"][9:].any()
+    assert np.isnan(results["residuals"][10:]).all()
 
     # Radial bin 1 is empty, so no cell has a fitted neighbor across the
     # radial bins and no cell is tested. The fitted cells keep their residuals.
-    npt.assert_array_equal(res["mask"], np.zeros((12, 4), dtype=bool))
-    assert not np.isnan(res["residuals"][0, 0]).any()
+    npt.assert_array_equal(results["mask"], np.zeros((12, 4), dtype=bool))
+    assert not np.isnan(results["residuals"][0, 0]).any()
 
     # With a fitted neighbor across the radial bins, the cells are tested
     profiles[:, :, 1] = profiles[:, :, 0] + 0.01
-    res = fit_grid_lmm(profiles, data, "age", min_component_size=3)
-    assert res["mask"][:9, :2].all()
+    results = fit_grid_lmm(profiles, data, "age", min_component_size=3)
+    assert results["mask"][:9, :2].all()
 
 
 @needs_statsmodels
 def test_fit_grid_lmm_1d_profiles():
     profiles, data = _simulate_study(n_radial=1)
-    res = fit_grid_lmm(
+    results = fit_grid_lmm(
         profiles[:, :, 0], data, "group", case_group="case", ref_group="control"
     )
-    assert res["t"].shape == (12, 1)
-    assert res["mask"].all()
+    assert results["t"].shape == (12, 1)
+    assert results["mask"].all()
 
 
 @needs_statsmodels
