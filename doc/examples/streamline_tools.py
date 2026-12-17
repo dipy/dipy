@@ -139,7 +139,7 @@ def corpus_callosum_scene(visibility):
         outline_thickness=0,
     )
     cc_ROI_actor = actor.contour_from_roi(
-        cc_slice, color=(1.0, 1.0, 0.0), opacity=0.5, affine=affine
+        cc_slice, color=(1.0, 1.0, 0.0), opacity=0.5, affine=affine, iterations=20
     )
     scene = window.Scene()
     scene.add(vol_actor, cc_streamlines_actor, cc_ROI_actor)

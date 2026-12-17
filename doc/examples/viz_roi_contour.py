@@ -81,13 +81,18 @@ streamlines_actor = actor.streamlines(
 # Next, we create a surface actor from the corpus callosum seed ROI. We
 # provide the ROI data, the affine, the color in [R,G,B], and the opacity as
 # a decimal between zero and one. Here, we set the color as blue/green with
-# 50% opacity.
+# 50% opacity. ``iterations`` sets the number of smoothing passes applied to
+# the blocky voxel surface; use 0 to keep the voxel surface.
 
 surface_opacity = 0.5
 surface_color = [0, 1, 1]
 
 seedroi_actor = actor.contour_from_roi(
-    seed_mask, affine=affine, color=surface_color, opacity=surface_opacity
+    seed_mask,
+    affine=affine,
+    color=surface_color,
+    opacity=surface_opacity,
+    iterations=20,
 )
 
 ###############################################################################

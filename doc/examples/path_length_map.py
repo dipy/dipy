@@ -101,7 +101,11 @@ streamlines_actor = actor.streamlines(
 surface_opacity = 0.5
 surface_color = [0, 1, 1]
 seedroi_actor = actor.contour_from_roi(
-    seed_mask, affine=affine, color=surface_color, opacity=surface_opacity
+    seed_mask,
+    affine=affine,
+    color=surface_color,
+    opacity=surface_opacity,
+    iterations=20,
 )
 
 scene = window.Scene()

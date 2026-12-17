@@ -14,7 +14,7 @@ fury_pckg_msg = (
 )
 # Allow import, but disable doctests if we don't have fury
 fury, has_fury, _ = optional_package(
-    "fury", trip_msg=fury_pckg_msg, min_version="2.1.0"
+    "fury", trip_msg=fury_pckg_msg, min_version="2.2.0"
 )
 if has_fury:
     from fury import ui, window

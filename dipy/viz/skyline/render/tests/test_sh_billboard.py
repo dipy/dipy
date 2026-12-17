@@ -7,9 +7,9 @@ import pytest
 
 from dipy.utils.optpkg import optional_package
 
-_, has_fury, _ = optional_package("fury", min_version="2.1.0")
+_, has_fury, _ = optional_package("fury", min_version="2.2.0")
 if not has_fury:
-    pytest.skip("Requires fury>=2.1.0", allow_module_level=True)
+    pytest.skip("Requires fury>=2.2.0", allow_module_level=True)
 else:
     from fury import window
 
@@ -48,7 +48,7 @@ def test_rendered_glyphs_are_collected_after_scene_removal(hidden_before_removal
             actor.material.vis_y = -1
             actor.material.vis_z = -1
             screen.scene.add(actor)
-            window.update_camera(screen.camera, None, actor)
+            window.update_camera(screen.camera, target=actor)
             manager._draw_function()
             pixels = manager.snapshot(fname=None)
             assert np.any(pixels[..., :3] != pixels[0, 0, :3])
