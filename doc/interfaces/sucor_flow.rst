@@ -97,6 +97,29 @@ files: along the voxel axes of the image, with the first component negated
 when the determinant of the image affine is positive. The volumes are corrected in parallel processes,
 ``--num_threads`` of them.
 
+Without an opposite-PE series
+-----------------------------
+
+``dipy_correct_eddy`` runs the same eddy-current and motion correction on a
+single series, with a susceptibility field estimated elsewhere, again in one
+interpolation. With a T1-weighted image, estimate the field with
+``dipy_correct_synb0_syn``, which saves it in mm along PE, then apply it with
+the eddy correction::
+
+    dipy_correct_synb0_syn dwi.nii.gz t1.nii.gz --pe_direction j- \
+        --bvalues_files dwi.bval --out_dir synb0_output
+    dipy_correct_eddy dwi.nii.gz dwi.bval dwi.bvec \
+        --field_file synb0_output/field.nii.gz --pe_direction j- \
+        --out_dir eddy_output
+
+A field of ``dipy_correct_sucor``, in voxels, takes ``--field_units voxels``.
+Without ``--field_file``, only eddy currents and motion are corrected. The
+phase-encoding axis is read as ``dipy_correct_sucor`` reads it. The outputs
+are the corrected series ``eddy_corrected.nii.gz``, its rotated b-vectors and
+b-values ``eddy_corrected.bvec`` / ``eddy_corrected.bval``, and
+``eddy_affine.txt``, the rigid transform of each volume in the layout of
+``dipy_correct_motion``.
+
 The ``preprocessing`` and ``full`` pipelines of ``dipy_auto`` run the
 susceptibility correction, without ``--eddy``, when an opposite-PE image is
 given, and ``dipy_correct_synb0_syn`` when only a T1 image is. For data without one,
