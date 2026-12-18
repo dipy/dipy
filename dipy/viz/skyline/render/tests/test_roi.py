@@ -156,6 +156,26 @@ def test_roi3d_set_opacity_updates_every_contour_actor():
         assert actor.material.depth_write is True
 
 
+def _surface_box(viz):
+    low, high = np.asarray(viz.actor.get_bounding_box())
+    return (low + high) / 2, high - low
+
+
+def test_roi3d_drawn_surface_is_centred_on_its_voxels_and_loaded_is_not():
+    mask = np.zeros((8, 8, 8), dtype=np.uint8)
+    mask[4, 3, 2] = 1
+    affine = np.array([[2.0, 0, 0, 10], [0, 3.0, 0, 20], [0, 0, 4.0, 30], [0, 0, 0, 1]])
+    voxel_centre = (affine @ [4, 3, 2, 1])[:3]
+
+    loaded = ROI3D("loaded", mask, affine=affine)
+    drawn = ROI3D("drawn", mask, affine=affine, outline=np.zeros((3, 3)))
+
+    centre, extent = _surface_box(drawn)
+    np.testing.assert_allclose(centre, voxel_centre)
+    np.testing.assert_allclose(extent, [2, 3, 4])
+    np.testing.assert_allclose(_surface_box(loaded)[0], voxel_centre + [1, 1.5, 2])
+
+
 def test_roi3d_keeps_its_constructor_color():
     viz = ROI3D("mask.nii.gz", _binary_roi(), affine=np.eye(4), color=(0.0, 0.5, 1.0))
 

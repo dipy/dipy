@@ -103,6 +103,7 @@ class ROI3D(Visualization):
         Callback used to request a render/update.
     outline : ndarray, optional
         World polygon ``(N, 3)`` of a hand-drawn ROI; the last point joins the first.
+        A hand-drawn ROI is centred on its voxel centres, like the image slices.
 
     Raises
     ------
@@ -140,7 +141,8 @@ class ROI3D(Visualization):
             Callback used to request a render/update.
         outline : ndarray, optional
             World polygon ``(N, 3)`` of a hand-drawn ROI; the last point joins
-            the first.
+            the first. A hand-drawn ROI is centred on its voxel centres, like
+            the image slices.
 
         Raises
         ------
@@ -175,8 +177,15 @@ class ROI3D(Visualization):
         alpha blend mode, and disables depth writing when opacity is below
         100%.
         """
+        affine = self.affine
+        if self.outline is not None:
+            # contour_from_roi spans voxel i over [i, i + 1], image slices over
+            # [i - 0.5, i + 0.5]; shift so a drawn slab is centred on its slice.
+            centred = np.eye(4)
+            centred[:3, 3] = -0.5
+            affine = centred if affine is None else affine @ centred
         self._roi_surface = contour_from_roi(
-            self.roi, affine=self.affine, color=self.color, opacity=self.opacity / 100.0
+            self.roi, affine=affine, color=self.color, opacity=self.opacity / 100.0
         )
         for actor in self._roi_surface.children:
             actor.material.alpha_mode = "blend"

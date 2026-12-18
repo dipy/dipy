@@ -15,7 +15,7 @@ from dipy.viz.skyline.UI.elements import (
     thin_slider,
     toggle_button,
 )
-from dipy.viz.skyline.UI.theme import FONT, FONT_AWESOME, THEME
+from dipy.viz.skyline.UI.theme import FONT, FONT_AWESOME, THEME, hex_to_rgba
 from dipy.viz.skyline.io import SH_BASES, _validate_sh_basis
 
 imgui_bundle, has_imgui, _ = optional_package("imgui_bundle", min_version="1.93.0")
@@ -116,6 +116,8 @@ class UIWindow:
         Command accepting a slice axis index and slider coordinate.
     slice_visibility_callback : callable, optional
         Command accepting a slice axis index and visibility flag.
+    draw_roi_callback : callable, optional
+        Command accepting whether ROI drawing is on.
     """
 
     def __init__(
@@ -135,6 +137,7 @@ class UIWindow:
         slice_controls_callback=None,
         slice_position_callback=None,
         slice_visibility_callback=None,
+        draw_roi_callback=None,
     ):
         """Initialize the sidebar window.
 
@@ -169,6 +172,8 @@ class UIWindow:
             Command accepting a slice axis index and slider coordinate.
         slice_visibility_callback : callable, optional
             Command accepting a slice axis index and visibility flag.
+        draw_roi_callback : callable, optional
+            Command accepting whether ROI drawing is on.
         """
         self._sh_basis = _validate_sh_basis(sh_basis)
         self.title = title
@@ -207,6 +212,10 @@ class UIWindow:
         self.snapshot_callback = snapshot_callback
         if snapshot_callback is None or not isinstance(snapshot_callback, Callable):
             self.snapshot_callback = lambda: None
+        self.draw_roi_callback = draw_roi_callback
+        if draw_roi_callback is None or not isinstance(draw_roi_callback, Callable):
+            self.draw_roi_callback = lambda active: None
+        self.roi_drawing = False
         self._bg_color = (0.1, 0.1, 0.1)
         self._draft_color = self._bg_color
         self._color_picker_open = False
@@ -254,6 +263,29 @@ class UIWindow:
             del self._sections[name]
         if name in self._section_open:
             del self._section_open[name]
+        if self.roi_drawing and not self.has_images:
+            self.toggle_roi_drawing()
+
+    @property
+    def has_images(self):
+        """Whether an image section is registered.
+
+        Returns
+        -------
+        bool
+            True when ROI drawing has an image to draw on.
+        """
+        return any(viz_type == "image" for _, viz_type in self._sections.values())
+
+    def toggle_roi_drawing(self):
+        """Switch ROI drawing on or off and report it to ``draw_roi_callback``.
+
+        Does nothing to switch it on while no image is loaded.
+        """
+        if not self.roi_drawing and not self.has_images:
+            return
+        self.roi_drawing = not self.roi_drawing
+        self.draw_roi_callback(self.roi_drawing)
 
     def render(self):
         """Draw the full sidebar for the current frame."""
@@ -440,6 +472,20 @@ class UIWindow:
                 file_name="snapshot.png",
                 type="viz",
             )
+        imgui.same_line(0, 8)
+        if self.roi_drawing:
+            roi_color = THEME["primary"]
+        elif self.has_images:
+            roi_color = THEME["text"]
+        else:
+            roi_color = hex_to_rgba("#838383", alpha=0.35)
+        imgui.text_colored(roi_color, icons_fontawesome_6.ICON_FA_PEN)
+        if imgui.is_item_hovered():
+            imgui.set_item_tooltip(
+                "Draw ROI" if self.has_images else "Load an image to draw an ROI"
+            )
+        if imgui.is_item_clicked(imgui.MouseButton_.left):
+            self.toggle_roi_drawing()
 
         imgui.set_cursor_screen_pos(org_start)
         imgui.dummy((available_width, self.logo_size[1] + spacing * 5 + 1))

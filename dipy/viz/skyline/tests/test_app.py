@@ -29,7 +29,9 @@ from dipy.viz.skyline.compute import process_async_callbacks
 
 _, has_pygfx, _ = optional_package("pygfx")
 if has_pygfx:
-    from pygfx.objects import KeyboardEvent
+    from fury.actor import Line
+    from fury.window import render_screens
+    from pygfx.objects import KeyboardEvent, PointerEvent
 
 _, has_fury, _ = optional_package("fury", min_version="2.2.0")
 if not has_fury:
@@ -1778,3 +1780,205 @@ def test_dropping_a_queued_file_again_does_not_count_against_the_limit(
 
     assert viewer._pending_open_paths == paths
     assert "at most" not in caplog.text
+
+
+def test_roi_drawing_pauses_the_camera_controller(image_skyline):
+    window = image_skyline.window
+    controller = window.screens[0].controller
+
+    image_skyline.set_roi_drawing(True)
+    assert window.drawing_enabled is True
+    assert controller.enabled is False
+    image_skyline.set_roi_drawing(False)
+
+    assert window.drawing_enabled is False
+    assert controller.enabled is True
+
+
+def test_roi_drawing_needs_an_image(make_skyline):
+    viewer = make_skyline(rois=[_roi_input()])
+
+    viewer.set_roi_drawing(True)
+
+    assert viewer.roi_drawing is False
+    assert viewer.window.drawing_enabled is False
+    assert viewer.window.screens[0].controller.enabled is True
+
+
+def test_drawn_stroke_becomes_an_roi_visualization(
+    image_skyline, rectangle, draw_stroke
+):
+    image_skyline.set_roi_drawing(True)
+
+    draw_stroke(image_skyline.active_image, rectangle)
+
+    (roi,) = image_skyline._roi_visualizations
+    assert isinstance(roi, ROI3D)
+    assert roi.roi.sum() == 6
+    assert len(roi.outline) == 4
+    npt.assert_allclose(roi.affine, image_skyline.active_image.affine)
+
+
+def test_stroke_is_ignored_while_drawing_is_off(image_skyline, rectangle, draw_stroke):
+    draw_stroke(image_skyline.active_image, rectangle)
+
+    assert image_skyline._roi_visualizations == []
+
+
+def test_each_drawn_stroke_gets_its_own_roi_name(image_skyline, rectangle, draw_stroke):
+    image_skyline.set_roi_drawing(True)
+
+    draw_stroke(image_skyline.active_image, rectangle)
+    draw_stroke(image_skyline.active_image, rectangle + 1)
+
+    names = [roi.path for roi in image_skyline._roi_visualizations]
+    assert len(set(names)) == 2
+
+
+def test_image_added_while_drawing_yields_an_roi_from_a_stroke(
+    image_skyline, rectangle, draw_stroke
+):
+    image_skyline.set_roi_drawing(True)
+    second = Image3D("second.nii.gz", _volume(seed=2), affine=AFFINE)
+
+    image_skyline._add_visualization(second)
+    draw_stroke(second, rectangle)
+
+    (roi,) = image_skyline._roi_visualizations
+    assert roi.roi.sum() == 6
+
+
+def test_refresh_keeps_the_roi_preview_in_the_scene(image_skyline):
+    image_skyline.set_roi_drawing(True)
+    image_skyline._show_roi_preview(np.array([[0.0, 0, 0], [1, 0, 0], [1, 1, 0]]))
+    preview = image_skyline._roi_preview
+    scene = image_skyline.window.screens[0].scene.main_scene
+
+    image_skyline._perform_refresh()
+
+    assert preview in scene.children
+
+
+def test_roi_preview_is_a_dotted_segment_over_an_opaque_slice(image_skyline):
+    window = image_skyline.window
+    behind = image_skyline.active_image.state[2] - 0.5
+    segment = np.array([[1.5, 1.5, behind], [6.5, 1.5, behind]])
+
+    image_skyline._show_roi_preview(segment)
+
+    preview = image_skyline._roi_preview
+    assert preview.material.dash_pattern
+    npt.assert_allclose(preview.geometry.positions.data, segment)
+    render_screens(window.renderer, window.screens)
+    pixels = np.asarray(window.snapshot())[..., :3]
+    assert np.sum(np.all(pixels == (255, 255, 153), axis=-1)) > 100
+
+
+def _scene_lines(viewer):
+    scene = viewer.window.screens[0].scene.main_scene
+    return list(scene.iter(lambda obj: isinstance(obj, Line)))
+
+
+def _release_at(viewer, fraction):
+    x, y, width, height = viewer.window.screens[0].viewport.rect
+    viewer.window.renderer.dispatch_event(
+        PointerEvent(
+            type="pointer_up",
+            x=x + fraction * width,
+            y=y + fraction * height,
+            button=1,
+        )
+    )
+
+
+def test_fury_draws_the_stroke_while_it_is_drawn(image_skyline, rectangle, draw_stroke):
+    image_skyline.set_roi_drawing(True)
+
+    draw_stroke(
+        image_skyline.active_image,
+        rectangle,
+        window=image_skyline.window,
+        release=False,
+    )
+    image_skyline._perform_refresh()
+
+    fury_stroke, closing = sorted(
+        _scene_lines(image_skyline), key=lambda obj: bool(obj.material.dash_pattern)
+    )
+    assert closing.material.dash_pattern
+    assert len(fury_stroke.geometry.positions.data) >= len(rectangle)
+
+
+def test_a_released_stroke_leaves_only_the_roi(image_skyline, rectangle, draw_stroke):
+    image_skyline.set_roi_drawing(True)
+
+    draw_stroke(image_skyline.active_image, rectangle, window=image_skyline.window)
+
+    assert len(image_skyline._roi_visualizations) == 1
+    assert _scene_lines(image_skyline) == []
+
+
+def test_a_stroke_released_off_its_slice_still_ends(
+    image_skyline, rectangle, draw_stroke
+):
+    image_skyline.set_roi_drawing(True)
+    draw_stroke(
+        image_skyline.active_image,
+        rectangle,
+        window=image_skyline.window,
+        release=False,
+    )
+
+    _release_at(image_skyline, 0.99)
+
+    assert len(image_skyline._roi_visualizations) == 1
+    assert _scene_lines(image_skyline) == []
+
+
+def test_a_stroke_started_off_the_images_leaves_no_line(image_skyline):
+    image_skyline.set_roi_drawing(True)
+    window = image_skyline.window
+    x, y, width, height = window.screens[0].viewport.rect
+
+    for kind, fraction in (("pointer_down", 0.05), ("pointer_move", 0.1)):
+        window.renderer.dispatch_event(
+            PointerEvent(
+                type=kind,
+                x=x + fraction * width,
+                y=y + fraction * height,
+                button=1,
+                buttons=(1,),
+            )
+        )
+    assert len(_scene_lines(image_skyline)) == 1
+    _release_at(image_skyline, 0.1)
+
+    assert _scene_lines(image_skyline) == []
+    assert image_skyline._roi_visualizations == []
+
+
+def test_roi_drawing_off_during_ui_draw_defers_clearing_the_preview(
+    image_skyline,
+):
+    image_skyline.set_roi_drawing(True)
+    image_skyline._show_roi_preview(np.array([[0.0, 0, 0], [1, 0, 0], [1, 1, 0]]))
+    preview = image_skyline._roi_preview
+    scene = image_skyline.window.screens[0].scene.main_scene
+
+    image_skyline._is_drawing_ui = True
+    image_skyline.set_roi_drawing(False)
+    assert preview in scene.children
+    image_skyline._is_drawing_ui = False
+    image_skyline._flush_pending_scene_ops()
+
+    assert image_skyline._roi_preview is None
+    assert preview not in scene.children
+
+
+def test_removing_the_last_image_ends_roi_drawing(image_skyline):
+    image_skyline.set_roi_drawing(True)
+
+    image_skyline._remove_visualization(image_skyline.active_image)
+
+    assert image_skyline.roi_drawing is False
+    assert image_skyline.window.screens[0].controller.enabled is True

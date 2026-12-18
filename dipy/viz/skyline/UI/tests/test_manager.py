@@ -883,3 +883,46 @@ def test_global_slices_remain_interactive_with_collapsed_groups(
         np.testing.assert_array_equal(chunk.cross_section, np.round(before[2]))
     assert window.section_open_states == expansion
     assert window._group_open == groups
+
+
+def _add_image_section(window):
+    window.add(
+        "vol.nii.gz:vol", lambda *a, **k: (False, False, False), viz_type="image"
+    )
+
+
+def test_toggle_roi_drawing_needs_a_loaded_image(ui):
+    states = []
+    window = _window(draw_roi_callback=states.append)
+
+    window.toggle_roi_drawing()
+
+    assert window.roi_drawing is False
+    assert states == []
+
+
+def test_toggle_roi_drawing_flips_and_reports_the_state(ui):
+    states = []
+    window = _window(draw_roi_callback=states.append)
+    _add_image_section(window)
+
+    window.toggle_roi_drawing()
+    window.toggle_roi_drawing()
+
+    assert states == [True, False]
+    assert window.roi_drawing is False
+
+
+def test_removing_the_last_image_turns_roi_drawing_off(ui):
+    states = []
+    window = _window(draw_roi_callback=states.append)
+    _add_image_section(window)
+    window.add("roi:roi", lambda *a, **k: (False, False, False), viz_type="roi")
+    window.toggle_roi_drawing()
+
+    window.remove("roi:roi")
+    assert window.roi_drawing is True
+    window.remove("vol.nii.gz:vol")
+
+    assert window.roi_drawing is False
+    assert states == [True, False]
