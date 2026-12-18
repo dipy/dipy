@@ -32,7 +32,7 @@ fury, has_fury_v2, _ = optional_package(
     trip_msg=fury_trip_msg,
 )
 if has_fury_v2:
-    from fury.actor import Actor, show_slices
+    from fury.actor import Actor, line, show_slices
     from fury.colormap import distinguishable_colormap
     from fury.io import load_image_as_wgpu_texture_view
     from fury.lib import loop
@@ -358,6 +358,7 @@ class Skyline:
                 self.window = create_window(
                     visualizer_type=self._visualizer_type, size=self.size, title=title
                 )
+            self.window.renderer.add_event_handler(self._end_roi_stroke, "pointer_up")
             if bg_color is None:
                 bg_color = (1, 1, 1) if glass_brain else (0.1, 0.1, 0.1)
             self._bg_color = bg_color
@@ -393,6 +394,9 @@ class Skyline:
             self._color_gen = distinguishable_colormap()
             self.active_image = None
             self._slice_focus_viz = None
+            self.roi_drawing = False
+            self._roi_preview = None
+            self._drawn_roi_count = 0
 
             if self._visualizer_type != "stealth":
                 gpu_texture = load_image_as_wgpu_texture_view(
@@ -411,6 +415,7 @@ class Skyline:
                     slice_controls_callback=self._get_global_slice_controls,
                     slice_position_callback=self._set_global_slice_position,
                     slice_visibility_callback=self._set_global_slice_visibility,
+                    draw_roi_callback=self.set_roi_drawing,
                 )
                 self.window._imgui.set_gui(self.draw_ui)
                 if self._visualizer_type == "standalone":
@@ -487,8 +492,13 @@ class Skyline:
         """
         all_actors = [v.actor for v in self.visualizations]
 
+        strokes = self.window._strokes
         for actor in list(self.window.screens[0].scene.main_scene.children):
-            if not isinstance(actor, Actor):
+            if (
+                not isinstance(actor, Actor)
+                or actor is self._roi_preview
+                or actor in strokes
+            ):
                 continue
             if not any(a == actor for a in all_actors):
                 self.window.screens[0].scene.main_scene.remove(actor)
@@ -1117,8 +1127,107 @@ class Skyline:
         else:
             raise TypeError("Unsupported visualization type")
         viz._scene_op_callback = self.enqueue_scene_op
+        if self.roi_drawing and isinstance(viz, Image3D):
+            viz.start_roi_drawing(self._show_roi_preview, self._add_drawn_roi)
         if self.UI_window is not None:
             self.UI_window.add(viz_id, viz.renderer, viz_type=viz.viz_type)
+
+    def set_roi_drawing(self, active):
+        """Turn free-hand ROI drawing on the loaded images on or off.
+
+        While on, fury's drawing mode shows the pencil and pauses the camera
+        controller, and a left-button stroke on an image slice adds an
+        ``ROI3D`` of the closed stroke. It stays off while no image is loaded.
+
+        Parameters
+        ----------
+        active : bool
+            Whether to draw.
+        """
+        self.roi_drawing = bool(active) and bool(self._image_visualizations)
+        self.enqueue_scene_op(self._sync_fury_drawing)
+        for image in self._image_visualizations:
+            if self.roi_drawing:
+                image.start_roi_drawing(self._show_roi_preview, self._add_drawn_roi)
+            else:
+                image.stop_roi_drawing()
+        if not self.roi_drawing:
+            self.enqueue_scene_op(self._show_roi_preview, None)
+        if self.UI_window is not None:
+            self.UI_window.roi_drawing = self.roi_drawing
+
+    def _sync_fury_drawing(self):
+        """Match fury's drawing mode, which shows the pencil, to ``roi_drawing``."""
+        if self.roi_drawing:
+            self.window.enable_drawing(color=(1, 1, 0))
+        else:
+            self.window.disable_drawing()
+
+    def _end_roi_stroke(self, event):
+        """Close the stroke on every image and remove the line fury drew for it.
+
+        Runs on every pointer release, so a stroke released off its slice ends
+        too and one that started off the images leaves no line behind.
+
+        Parameters
+        ----------
+        event : PointerEvent
+            Pointer release on the canvas.
+        """
+        for image in self._image_visualizations:
+            image.finish_roi_stroke()
+        if self.roi_drawing:
+            self.window.clear_drawing()
+
+    def _show_roi_preview(self, segment):
+        """Show the segment that would close the stroke, or clear it.
+
+        Fury's drawing mode already draws the stroke itself.
+
+        Parameters
+        ----------
+        segment : ndarray, shape (2, 3) or None
+            World points from the last stroke point back to the first; None
+            clears the preview.
+        """
+        scene = self.window.screens[0].scene.main_scene
+        if self._roi_preview is not None:
+            scene.remove(self._roi_preview)
+            self._roi_preview = None
+        if segment is not None:
+            self._roi_preview = line([segment], colors=(1, 1, 0.6))
+            self._roi_preview.material.dash_pattern = (1, 2)
+            self._roi_preview.material.depth_test = False
+            self._roi_preview.render_order = 1
+            # fury.actor.line anchors the actor at its first point, which would
+            # shift these already-absolute vertices.
+            self._roi_preview.local.position = (0, 0, 0)
+            scene.add(self._roi_preview)
+        self.request_refresh()
+
+    def _add_drawn_roi(self, image, mask, outline):
+        """Add a finished stroke as an ROI on the image it was drawn on.
+
+        Parameters
+        ----------
+        image : Image3D
+            Image whose slice was drawn on.
+        mask : ndarray
+            Binary ROI volume on the grid of ``image``.
+        outline : ndarray, shape (N, 3)
+            World polygon of the stroke.
+        """
+        roi = ROI3D(
+            f"drawn_roi_{self._drawn_roi_count}",
+            mask,
+            affine=image.affine,
+            color=next(self._color_gen),
+            render_callback=self.request_refresh,
+            outline=outline,
+        )
+        self._drawn_roi_count += 1
+        self._add_visualization(roi)
+        self.request_refresh()
 
     def _load_visualiations(
         self,
@@ -1376,6 +1485,8 @@ class Skyline:
         """
         if isinstance(viz, Image3D):
             self._image_visualizations.remove(viz)
+            if not self._image_visualizations:
+                self.set_roi_drawing(False)
             if viz is self.active_image:
                 self.active_image = (
                     self._image_visualizations[-1]

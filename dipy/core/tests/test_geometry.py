@@ -27,6 +27,7 @@ from dipy.core.geometry import (
     lambert_equal_area_projection_polar,
     nearest_pos_semi_def,
     perpendicular_directions,
+    polygon_mask,
     rodrigues_axis_rotation,
     sphere2cart,
     sphere_distance,
@@ -473,3 +474,31 @@ def test_is_hemispherical():
 
     # Smoke test the ValueError for non unit-vectors
     assert_raises(ValueError, is_hemispherical, xyz * 2.0)
+
+
+RECTANGLE = np.array([[1.5, 1.5], [4.5, 1.5], [4.5, 3.5], [1.5, 3.5]])
+L_SHAPE = np.array(
+    [[0.5, 0.5], [4.5, 0.5], [4.5, 2.5], [2.5, 2.5], [2.5, 4.5], [0.5, 4.5]]
+)
+
+
+def test_polygon_mask_marks_voxel_centres_inside_the_polygon():
+    mask = polygon_mask(RECTANGLE, (8, 8))
+
+    assert mask.dtype == bool
+    assert mask.sum() == 6
+    assert mask[2:5, 2:4].all()
+
+
+def test_polygon_mask_follows_a_concave_outline():
+    mask = polygon_mask(L_SHAPE, (8, 8))
+
+    assert mask.sum() == 12
+    assert not mask[3:5, 3:5].any()
+
+
+def test_polygon_mask_is_clipped_to_the_grid():
+    polygon = np.array([[-3.0, -3.0], [2.5, -3.0], [2.5, 2.5], [-3.0, 2.5]])
+
+    assert polygon_mask(polygon, (8, 8)).sum() == 9
+    assert not polygon_mask(polygon + 20, (8, 8)).any()

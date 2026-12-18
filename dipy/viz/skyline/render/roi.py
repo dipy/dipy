@@ -101,6 +101,9 @@ class ROI3D(Visualization):
         RGB color of the contour surface, in ``[0, 1]``.
     render_callback : callable, optional
         Callback used to request a render/update.
+    outline : ndarray, optional
+        World polygon ``(N, 3)`` of a hand-drawn ROI; the last point joins the first.
+        A hand-drawn ROI is centred on its voxel centres, like the image slices.
 
     Raises
     ------
@@ -117,6 +120,7 @@ class ROI3D(Visualization):
         opacity=100,
         color=(1, 0, 0),
         render_callback=None,
+        outline=None,
     ):
         """Initialize the ROI contour visualization.
 
@@ -135,12 +139,17 @@ class ROI3D(Visualization):
             RGB color of the contour surface, in ``[0, 1]``.
         render_callback : callable, optional
             Callback used to request a render/update.
+        outline : ndarray, optional
+            World polygon ``(N, 3)`` of a hand-drawn ROI; the last point joins
+            the first. A hand-drawn ROI is centred on its voxel centres, like
+            the image slices.
 
         Raises
         ------
         ValueError
             If ``roi`` is ``None`` or not an ``ndarray``.
         """
+        self.outline = outline
         self.roi = roi
         if self.roi is None:
             raise ValueError("ROI data cannot be None for ROI visualization.")
@@ -168,8 +177,15 @@ class ROI3D(Visualization):
         alpha blend mode, and disables depth writing when opacity is below
         100%.
         """
+        affine = self.affine
+        if self.outline is not None:
+            # contour_from_roi spans voxel i over [i, i + 1], image slices over
+            # [i - 0.5, i + 0.5]; shift so a drawn slab is centred on its slice.
+            centred = np.eye(4)
+            centred[:3, 3] = -0.5
+            affine = centred if affine is None else affine @ centred
         self._roi_surface = contour_from_roi(
-            self.roi, affine=self.affine, color=self.color, opacity=self.opacity / 100.0
+            self.roi, affine=affine, color=self.color, opacity=self.opacity / 100.0
         )
         for actor in self._roi_surface.children:
             actor.material.alpha_mode = "blend"
@@ -202,6 +218,8 @@ class ROI3D(Visualization):
         """
         info = f"ROI shape: {self.roi.shape}\nROI dtype: {self.roi.dtype}\n"
         info += f"Total voxels in ROI: {np.sum(self.roi > 0)}\n"
+        if self.outline is not None:
+            info += f"Outline: {len(self.outline)} points\n"
         if self.affine is not None:
             info += format_affine_info(self.affine) + "\n"
         return info

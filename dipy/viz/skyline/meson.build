@@ -1,6 +1,7 @@
 python_sources = [
   '__init__.py',
   'app.py',
+  'conftest.py',
   'io.py',
   'compute.py'
   ]
