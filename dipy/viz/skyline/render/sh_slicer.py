@@ -67,7 +67,6 @@ def create_shm_visualization(
     color_type="orientation",
     opacity=100,
     mask=None,
-    sync_callback=None,
 ):
     """Create SH glyph visualization from input.
 
@@ -100,8 +99,6 @@ def create_shm_visualization(
         Glyph opacity in percent, expected in ``[0, 100]``.
     mask : ndarray, optional
         Boolean mask of valid voxels.
-    sync_callback : callable, optional
-        Callback to trigger when synchronization is available.
 
     Returns
     -------
@@ -141,7 +138,6 @@ def create_shm_visualization(
         color_type=color_type,
         opacity=opacity,
         mask=mask,
-        sync_callback=sync_callback,
     )
 
 
@@ -459,8 +455,6 @@ class SHGlyph3D(Visualization):
         Glyph opacity in percent, expected in ``[0, 100]``.
     mask : ndarray of bool, optional
         Boolean mask of valid voxels.
-    sync_callback : callable, optional
-        Callback used to synchronize state across views.
     """
 
     def __init__(
@@ -477,7 +471,6 @@ class SHGlyph3D(Visualization):
         color_type="orientation",
         opacity=100,
         mask=None,
-        sync_callback=None,
     ):
         """Initialize the ODF visualization.
 
@@ -511,8 +504,6 @@ class SHGlyph3D(Visualization):
             Glyph opacity in percent, expected in ``[0, 100]``.
         mask : ndarray of bool, optional
             Boolean mask of valid voxels.
-        sync_callback : callable, optional
-            Callback used to synchronize state across views.
         """
         self.affine = affine
         if self.affine is not None:
@@ -541,7 +532,6 @@ class SHGlyph3D(Visualization):
         self._opacity = int(opacity)
         self._slice_visibility = [True, True, True]
         self._synchronize = True
-        self._sync_callback = sync_callback
 
         self._last_state = [-1, -1, -1]
 
@@ -668,7 +658,10 @@ class SHGlyph3D(Visualization):
                 self._last_state[i] = -1
 
     def render_widgets(self):
-        """Draw the sync toggle, scale/opacity controls, and per-axis sliders."""
+        """Draw the sync toggle, scale/opacity controls, and per-axis sliders.
+
+        The per-axis sliders are hidden while synchronized.
+        """
         changed, new = toggle_button(self._synchronize, label="Synchronize Slices")
         if changed:
             self._synchronize = new
@@ -701,6 +694,8 @@ class SHGlyph3D(Visualization):
 
         imgui.spacing()
 
+        if self._synchronize:
+            return
         axis_labels = ("X", "Y", "Z")
         slider_bounds = slice_slider_bounds(self.shape, affine=self.affine)
         slider_state = slice_slider_values_from_state(self.state, affine=self.affine)
@@ -729,8 +724,6 @@ class SHGlyph3D(Visualization):
                     slider_state, affine=self.affine
                 )
                 self.apply_scene_op(self.set_slices)
-                if self._synchronize and self._sync_callback is not None:
-                    self._sync_callback(self, self.state)
             visibility[idx] = toggle
         if visibility != self._slice_visibility:
             self.set_slice_visibility(visibility)
