@@ -101,6 +101,8 @@ class ROI3D(Visualization):
         RGB color of the contour surface, in ``[0, 1]``.
     render_callback : callable, optional
         Callback used to request a render/update.
+    outline : ndarray, optional
+        World polygon ``(N, 3)`` of a hand-drawn ROI; the last point joins the first.
 
     Raises
     ------
@@ -117,6 +119,7 @@ class ROI3D(Visualization):
         opacity=100,
         color=(1, 0, 0),
         render_callback=None,
+        outline=None,
     ):
         """Initialize the ROI contour visualization.
 
@@ -135,12 +138,16 @@ class ROI3D(Visualization):
             RGB color of the contour surface, in ``[0, 1]``.
         render_callback : callable, optional
             Callback used to request a render/update.
+        outline : ndarray, optional
+            World polygon ``(N, 3)`` of a hand-drawn ROI; the last point joins
+            the first.
 
         Raises
         ------
         ValueError
             If ``roi`` is ``None`` or not an ``ndarray``.
         """
+        self.outline = outline
         self.roi = roi
         if self.roi is None:
             raise ValueError("ROI data cannot be None for ROI visualization.")
@@ -202,6 +209,8 @@ class ROI3D(Visualization):
         """
         info = f"ROI shape: {self.roi.shape}\nROI dtype: {self.roi.dtype}\n"
         info += f"Total voxels in ROI: {np.sum(self.roi > 0)}\n"
+        if self.outline is not None:
+            info += f"Outline: {len(self.outline)} points\n"
         if self.affine is not None:
             info += format_affine_info(self.affine) + "\n"
         return info

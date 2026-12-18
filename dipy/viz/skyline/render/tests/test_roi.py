@@ -163,3 +163,13 @@ def test_roi3d_keeps_its_constructor_color():
     assert viz._draft_color == (0.0, 0.5, 1.0)
     assert viz._color_picker_open is False
     assert viz.viz_type == "roi"
+
+
+def test_roi3d_reports_a_drawn_outline():
+    outline = np.array([[4.0, 4, 4], [8, 4, 4], [8, 8, 4], [4, 8, 4]])
+
+    viz = ROI3D("drawn", _binary_roi(), affine=np.eye(4), outline=outline)
+
+    assert viz.outline is outline
+    assert "Outline: 4 points" in viz._info
+    assert "Outline" not in ROI3D("plain", _binary_roi())._info

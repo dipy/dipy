@@ -1168,3 +1168,36 @@ def is_hemispherical(vecs):
     else:
         pole = np.array([0.0, 0.0, 0.0])
     return is_hemi, pole
+
+
+def polygon_mask(polygon, shape):
+    """Mark the grid points inside a polygon.
+
+    Parameters
+    ----------
+    polygon : ndarray, shape (N, 2)
+        Polygon vertices in grid coordinates; the last joins the first.
+    shape : tuple of int
+        Grid shape; grid points sit at integer coordinates.
+
+    Returns
+    -------
+    ndarray of bool
+        True at the grid points inside the polygon, by the even-odd rule.
+    """
+    polygon = np.asarray(polygon, dtype=float)
+    low = np.maximum(np.ceil(polygon.min(axis=0)), 0).astype(int)
+    high = np.minimum(np.floor(polygon.max(axis=0)), np.subtract(shape, 1)).astype(int)
+    mask = np.zeros(shape, dtype=bool)
+    if np.any(high < low):
+        return mask
+    u, v = np.meshgrid(
+        np.arange(low[0], high[0] + 1), np.arange(low[1], high[1] + 1), indexing="ij"
+    )
+    inside = np.zeros(u.shape, dtype=bool)
+    for (ux, uy), (vx, vy) in zip(polygon, np.roll(polygon, -1, axis=0)):
+        crosses = (uy > v) != (vy > v)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            inside ^= crosses & (u < ux + (v - uy) * (vx - ux) / (vy - uy))
+    mask[low[0] : high[0] + 1, low[1] : high[1] + 1] = inside
+    return mask
