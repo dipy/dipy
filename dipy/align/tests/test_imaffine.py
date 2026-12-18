@@ -880,3 +880,68 @@ def test_CCMetric_exceptions():
         factors_cc = np.zeros(shape + (5,))
         mask = np.ones((8,) + shape[1:], dtype=np.int32)
         assert_raises(ValueError, compute_affine, factors_cc, 1, mask=mask)
+
+
+@set_random_number_generator(1234)
+def test_affreg_prepare_static(rng=None):
+    transform = regtransforms[("RIGID", 3)]
+    static, moving, static_grid2world, moving_grid2world, smask, _, _ = (
+        setup_random_transform(transform, 0.1, 30, 1.0, rng=rng)
+    )
+    kwargs = {"level_iters": [20, 10], "sigmas": [1, 0], "factors": [2, 1]}
+
+    def run(affreg, static_img, **extra):
+        return affreg.optimize(
+            static_img,
+            moving,
+            transform,
+            None,
+            static_grid2world=static_grid2world,
+            moving_grid2world=moving_grid2world,
+            **extra,
+        ).affine
+
+    # Precomputed static levels give the same result as computing them.
+    affreg = imaffine.AffineRegistration(verbosity=0, **kwargs)
+    for mask in (None, smask):
+        levels = affreg.prepare_static(
+            static, static_grid2world=static_grid2world, static_mask=mask
+        )
+        assert_array_equal(
+            run(affreg, static, static_mask=mask, static_levels=levels),
+            run(
+                imaffine.AffineRegistration(verbosity=0, **kwargs),
+                static,
+                static_mask=mask,
+            ),
+        )
+
+    # Without grid2world on either side, the levels are accepted (identity).
+    no_grid = affreg.prepare_static(static)
+    assert_array_equal(
+        affreg.optimize(static, moving, transform, None, static_levels=no_grid).affine,
+        imaffine.AffineRegistration(verbosity=0, **kwargs)
+        .optimize(static, moving, transform, None)
+        .affine,
+    )
+
+    # Nothing is kept between calls: changing static in place is seen.
+    static_2 = static.copy()
+    run(affreg, static_2)
+    static_2[:] = np.roll(static, 2, axis=0)
+    assert_array_equal(
+        run(affreg, static_2),
+        run(imaffine.AffineRegistration(verbosity=0, **kwargs), static_2),
+    )
+
+    # Levels that do not match the static image, its mask or its grid2world.
+    assert_raises(ValueError, run, affreg, static[:-1], static_levels=levels)
+    assert_raises(ValueError, run, affreg, static, static_levels=levels)
+    no_mask = affreg.prepare_static(static, static_grid2world=static_grid2world)
+    assert_raises(
+        ValueError, run, affreg, static, static_mask=smask, static_levels=no_mask
+    )
+    shifted = static_grid2world.copy()
+    shifted[:3, 3] += 1
+    other_grid = affreg.prepare_static(static, static_grid2world=shifted)
+    assert_raises(ValueError, run, affreg, static, static_levels=other_grid)

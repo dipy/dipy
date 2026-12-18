@@ -20,7 +20,9 @@ from dipy.align import (
     translation,
     write_mapping,
 )
+from dipy.align.imaffine import AffineMap
 from dipy.align.imwarp import DiffeomorphicMap
+from dipy.align.transforms import RigidTransform3D
 import dipy.core.gradients as dpg
 import dipy.data as dpd
 from dipy.io.gradients import read_bvals_bvecs
@@ -342,6 +344,53 @@ def test_register_dwi_series_and_motion_correction(tmp_path, metric, metric_kwar
 
     npt.assert_array_equal(reg_img.get_fdata(), reg_img_2.get_fdata())
     npt.assert_array_equal(reg_affines, reg_affines_2)
+
+
+@pytest.mark.parametrize(
+    "optimizer_options, max_error",
+    # The default ftol=1e-3 stops the optimizer early (~2 mm here).
+    [(None, 3.0), ({"gtol": 1e-4}, 1.0)],
+)
+def test_motion_correction_recovers_rigid_motion(optimizer_options, max_error):
+    dwi_fname, _, _ = dpd.get_fnames(name="sherbrooke_3shell")
+    data, affine_mat = load_nifti(dwi_fname)
+    b0 = data[24:104, 24:104, 10:50, 0].astype(np.float64)
+
+    # Small head motions (radians, mm) applied to copies of the b0.
+    motions = [
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [0.03, 0.0, 0.0, 1.0, 0.0, 0.0],
+        [0.0, -0.04, 0.02, 0.0, -1.5, 0.5],
+        [0.02, 0.02, -0.03, 0.5, 1.0, -1.0],
+    ]
+    transform = RigidTransform3D()
+    true_affines = [transform.param_to_matrix(np.array(m)) for m in motions]
+    series = np.stack(
+        [
+            AffineMap(
+                T,
+                domain_grid_shape=b0.shape,
+                domain_grid2world=affine_mat,
+                codomain_grid_shape=b0.shape,
+                codomain_grid2world=affine_mat,
+            ).transform(b0)
+            for T in true_affines
+        ],
+        axis=-1,
+    )
+    gtab = dpg.gradient_table(np.zeros(len(motions)), bvecs=np.zeros((len(motions), 3)))
+
+    _, reg_affines = motion_correction(
+        series, gtab, affine=affine_mat, optimizer_options=optimizer_options
+    )
+
+    # Volume i samples the b0 at T_i x, so it is registered back by inv(T_i).
+    # Compare where both transforms send the corners of the volume, in mm.
+    corners = np.array(np.meshgrid(*[[0, n - 1] for n in b0.shape], indexing="ij"))
+    corners = affine_mat @ np.vstack([corners.reshape(3, -1), np.ones(8)])
+    for i, T in enumerate(true_affines):
+        error = (reg_affines[..., i] - np.linalg.inv(T)) @ corners
+        npt.assert_array_less(np.abs(error[:3]), max_error)
 
 
 @set_random_number_generator()
