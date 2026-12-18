@@ -425,7 +425,7 @@ def test_bvecs_follow_the_rotation_of_their_volume():
     B = _rotation_about_center(shape, 6.0)
     series[..., 5] = _moved(clean, B)  # raw(x) = clean(B x)
     affine = np.diag([-1.25, 1.25, 1.25, 1.0])
-    corrected, rotated, _ = sucor_eddy.eddy_correct_series(
+    corrected, rotated, info = sucor_eddy.eddy_correct_series(
         series, bvals, bvecs, np.zeros(shape), 0, affine=affine, num_processes=1
     )
     inside = (slice(4, -4), slice(4, -4), slice(3, -3))
@@ -443,6 +443,12 @@ def test_bvecs_follow_the_rotation_of_their_volume():
     )
     others = [v for v in range(2, 10) if v != 5]
     assert_allclose(rotated[:, others], bvecs[:, others], atol=0.04)
+    # each world affine maps the corrected grid onto the raw one, as those of
+    # motion_correction: here inv(B) in voxels
+    assert_equal(info["affines"].shape, (10, 4, 4))
+    found = np.linalg.inv(affine) @ info["affines"][5] @ affine
+    assert_allclose(found[:3, :3], np.linalg.inv(B)[:3, :3], atol=0.01)
+    assert_allclose(found[:3, 3], np.linalg.inv(B)[:3, 3], atol=0.2)
     assert_raises(
         ValueError,
         sucor_eddy.eddy_correct_series,
@@ -457,10 +463,11 @@ def test_lone_b0_is_not_moved():
     rng = np.random.default_rng(5)
     bvecs = rng.standard_normal((3, 7))
     series = _dwi_series(shape, bvals)
-    corrected, _, _ = sucor_eddy.eddy_correct_series(
+    corrected, _, info = sucor_eddy.eddy_correct_series(
         series, bvals, bvecs, np.zeros(shape), 0, n_iter=1, num_processes=1
     )
     assert_allclose(corrected[..., 0], series[..., 0], atol=1e-3)
+    assert_equal(info["affines"][0], np.eye(4))
 
 
 def test_pair_puts_the_minus_series_on_the_plus_grid():

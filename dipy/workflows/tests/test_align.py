@@ -12,6 +12,7 @@ from scipy import ndimage
 from dipy.align.sucor import apply_field, field_compression
 from dipy.align.tests.test_imwarp import get_synthetic_warped_circle
 from dipy.align.tests.test_parzenhist import setup_random_transform
+from dipy.align.tests.test_sucor_eddy import _dwi_series
 from dipy.align.transforms import regtransforms
 from dipy.core.gradients import gradient_table
 from dipy.data import get_fnames
@@ -25,6 +26,7 @@ from dipy.utils.optpkg import optional_package
 from dipy.workflows.align import (
     ApplyTransformFlow,
     BundleWarpFlow,
+    EddyCorrectionFlow,
     ImageRegistrationFlow,
     MotionCorrectionFlow,
     ResliceFlow,
@@ -1724,3 +1726,80 @@ def test_sucor_flow_eddy_and_validation(tmp_path):
     np.savetxt(b0_late, np.array([[1000.0, 0.0, 1000.0]]))
     npt.assert_equal(handle_b0_idx(0, b0_late), 1)
     npt.assert_equal(handle_b0_idx(1, None), 1)
+
+
+def _eddy_inputs(tmp_path):
+    """A DWI series with a lone b0, its gradient files and a 1-voxel field
+    along axis 0, in voxels and in mm."""
+    shape = (24, 24, 16)
+    bvals = np.array([0.0] + [1000.0] * 6)
+    rng = np.random.default_rng(5)
+    bvecs = rng.standard_normal((3, 7))
+    bvecs /= np.linalg.norm(bvecs, axis=0)
+    bvecs[:, 0] = 0
+    affine = np.diag([1.25, 1.25, 1.25, 1.0])
+    paths = {
+        "dwi": tmp_path / "dwi.nii.gz",
+        "bvals": tmp_path / "dwi.bval",
+        "bvecs": tmp_path / "dwi.bvec",
+        "field_vox": tmp_path / "field_vox.nii.gz",
+        "field_mm": tmp_path / "field_mm.nii.gz",
+    }
+    series = _dwi_series(shape, bvals).astype(np.float32)
+    save_nifti(paths["dwi"], series, affine)
+    np.savetxt(paths["bvals"], bvals[None])
+    np.savetxt(paths["bvecs"], bvecs)
+    save_nifti(paths["field_vox"], np.ones(shape, np.float32), affine)
+    save_nifti(paths["field_mm"], np.full(shape, 1.25, np.float32), affine)
+    return {k: str(v) for k, v in paths.items()}, series, bvals
+
+
+def test_eddy_correction_flow(tmp_path):
+    paths, series, bvals = _eddy_inputs(tmp_path)
+    corrected = {}
+    for units in ("mm", "voxels"):
+        out_dir = tmp_path / units
+        flow = EddyCorrectionFlow()
+        flow.run(
+            paths["dwi"],
+            paths["bvals"],
+            paths["bvecs"],
+            field_file=paths[f"field_{'mm' if units == 'mm' else 'vox'}"],
+            field_units=units,
+            pe_direction="i",
+            eddy_iters=1,
+            num_processes=1,
+            out_dir=str(out_dir),
+        )
+        corrected[units] = load_nifti_data(out_dir / "eddy_corrected.nii.gz")
+
+    # the field gives where each voxel is read in the raw series: the lone
+    # b0, neither moved nor eddy-corrected, is the raw one shifted by a voxel
+    npt.assert_allclose(
+        corrected["mm"][:-1, ..., 0], series[1:, ..., 0], rtol=1e-5, atol=1e-3
+    )
+    npt.assert_allclose(corrected["mm"], corrected["voxels"], atol=1e-3)
+
+    out_dir = tmp_path / "voxels"
+    npt.assert_equal(np.loadtxt(out_dir / "eddy_corrected.bval"), bvals)
+    npt.assert_equal(np.loadtxt(out_dir / "eddy_corrected.bvec").shape, (3, 7))
+    text = (out_dir / "eddy_affine.txt").read_text()
+    npt.assert_equal(text.splitlines()[0], "# Array shape: (4, 4, 7)")
+    affines = np.loadtxt(out_dir / "eddy_affine.txt").reshape(4, 4, 7)
+    npt.assert_equal(affines[..., 0], np.eye(4))
+
+
+def test_eddy_correction_flow_rejects_bad_inputs(tmp_path):
+    paths, _, _ = _eddy_inputs(tmp_path)
+    args = (paths["dwi"], paths["bvals"], paths["bvecs"])
+    small = tmp_path / "small_field.nii.gz"
+    save_nifti(small, np.zeros((4, 4, 4), np.float32), np.eye(4))
+    for kwargs in (
+        # no sidecar and no phase dimension in the header
+        {},
+        {"pe_direction": "i", "field_file": str(small)},
+        {"pe_direction": "i", "field_file": paths["field_mm"], "field_units": "cm"},
+    ):
+        npt.assert_raises(
+            ValueError, EddyCorrectionFlow().run, *args, out_dir=str(tmp_path), **kwargs
+        )
