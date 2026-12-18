@@ -883,3 +883,26 @@ def test_global_slices_remain_interactive_with_collapsed_groups(
         np.testing.assert_array_equal(chunk.cross_section, np.round(before[2]))
     assert window.section_open_states == expansion
     assert window._group_open == groups
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["_image_visualizations", "_peak_visualizations", "_sh_glyph_visualizations"],
+)
+def test_synchronized_views_hide_their_own_slice_sliders(ui, slice_viewer, kind):
+    viz = getattr(slice_viewer, kind)[0]
+
+    def drawn_height():
+        def render():
+            top = imgui.get_cursor_pos_y()
+            viz.render_widgets()
+            return imgui.get_cursor_pos_y() - top
+
+        return ui.draw(render)
+
+    viz._synchronize = False
+    own_sliders = drawn_height()
+    viz._synchronize = True
+    global_sliders_only = drawn_height()
+
+    assert own_sliders - global_sliders_only >= 3 * 26

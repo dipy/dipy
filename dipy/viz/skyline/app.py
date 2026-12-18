@@ -1183,7 +1183,6 @@ class Skyline:
                 input,
                 idx,
                 render_callback=self.request_refresh,
-                sync_callabck=self._synchronize_visualizations,
             )
             self._add_visualization(peak3d)
         for idx, input in enumerate(rois or []):
@@ -1256,7 +1255,6 @@ class Skyline:
                 scale=1.0,
                 l_max=8,
                 basis_type=self._sh_basis,
-                sync_callback=self._synchronize_visualizations,
             )
             self._add_visualization(sh3d)
 

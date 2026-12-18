@@ -538,7 +538,8 @@ class Image3D(Visualization):
         """Draw the ImGui controls for opacity, slices, colormap, and voxel info.
 
         Renders toggles for slice synchronization and RGB mode, an opacity
-        slider, per-axis slice position sliders, an intensity percentile
+        slider, per-axis slice position sliders (hidden while synchronized, as
+        the global slice controls drive them), an intensity percentile
         slider, a directional-volume slider (for non-RGB 4D data), a
         colormap dropdown, picked voxel/intensity text, and an interpolation
         switch. Committed changes queue scene updates via
@@ -573,46 +574,42 @@ class Image3D(Visualization):
 
         imgui.spacing()
 
-        axis_labels = ("X", "Y", "Z")
-        slider_bounds = slice_slider_bounds(self.dwi.shape[:3], affine=self.affine)
-        slider_state = slice_slider_values_from_state(self.state, affine=self.affine)
-        slicers = []
-        for axis, label in enumerate(axis_labels):
-            min_bound, max_bound = slider_bounds[axis]
-            slicers.append(
-                (
-                    thin_slider,
-                    (label, slider_state[axis], min_bound, max_bound),
-                    {
-                        "value_type": "float",
-                        "text_format": ".0f",
-                        "step": 1,
-                        "show_toggle": True,
-                        "toggle": self._slice_visibility[axis],
-                    },
-                )
+        if not self._synchronize:
+            axis_labels = ("X", "Y", "Z")
+            slider_bounds = slice_slider_bounds(self.dwi.shape[:3], affine=self.affine)
+            slider_state = slice_slider_values_from_state(
+                self.state, affine=self.affine
             )
-        render_data = render_group("Slice", slicers)
-        visibility = self._slice_visibility.copy()
-        for idx, (changed, new, toggle) in enumerate(render_data):
-            if changed:
-                slider_state[idx] = round(new)
-                self.state = slice_state_from_slider_values(
-                    slider_state, affine=self.affine
-                )
-                self.apply_scene_op(self._apply_slice_position)
-                if self._synchronize and self._sync_callabck is not None:
-                    self._sync_callabck(
-                        self,
-                        np.asarray([*self.state, self._volume_idx])
-                        if self._has_directions
-                        else self.state,
+            slicers = []
+            for axis, label in enumerate(axis_labels):
+                min_bound, max_bound = slider_bounds[axis]
+                slicers.append(
+                    (
+                        thin_slider,
+                        (label, slider_state[axis], min_bound, max_bound),
+                        {
+                            "value_type": "float",
+                            "text_format": ".0f",
+                            "step": 1,
+                            "show_toggle": True,
+                            "toggle": self._slice_visibility[axis],
+                        },
                     )
-            visibility[idx] = toggle
-        if visibility != self._slice_visibility:
-            self.set_slice_visibility(visibility)
+                )
+            render_data = render_group("Slice", slicers)
+            visibility = self._slice_visibility.copy()
+            for idx, (changed, new, toggle) in enumerate(render_data):
+                if changed:
+                    slider_state[idx] = round(new)
+                    self.state = slice_state_from_slider_values(
+                        slider_state, affine=self.affine
+                    )
+                    self.apply_scene_op(self._apply_slice_position)
+                visibility[idx] = toggle
+            if visibility != self._slice_visibility:
+                self.set_slice_visibility(visibility)
 
-        imgui.spacing()
+            imgui.spacing()
         volume_for_range = (
             self.dwi[..., self._volume_idx] if self._has_directions else self.dwi
         )
