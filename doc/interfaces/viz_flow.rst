@@ -132,7 +132,8 @@ Skyline reads ``.nii`` and ``.nii.gz`` images. Each image has these controls:
 
 * *Synchronize Slices* links the image to the Global Slices.
 * *Opacity* and the *Slice* sliders for the X, Y and Z planes, each with a
-  visibility toggle.
+  visibility toggle. The *Slice* sliders appear only while *Synchronize Slices*
+  is off.
 * *Intensities* sets the displayed intensity range by percentiles.
 * *Colormap* picks one of Gray, Inferno, Magma, Plasma, Viridis, Cool, Hot,
   Bone, Copper, Pink, Spring, Summer, Autumn, Winter, Jet, Cividis, Distinct
@@ -320,7 +321,8 @@ DIPY), ``tournier07`` (MRtrix 0.2) or ``tournier19`` (MRtrix3). ::
   dipy_skyline --odfs wm_fod.nii.gz --sh_basis tournier19
 
 Peaks and ODFs have *Synchronize Slices*, *Scale*, *Opacity* and *Slice*
-controls, so you can step through them together with an image such as FA.
+controls (*Slice* appears only while *Synchronize Slices* is off), so you can
+step through them together with an image such as FA.
 
 
 -----------------------
