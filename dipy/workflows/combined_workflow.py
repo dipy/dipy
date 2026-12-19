@@ -44,6 +44,7 @@ import webbrowser
 import numpy as np
 
 from dipy.align.imaffine import AffineMap
+from dipy.align.reslice import isotropic_voxel_size
 from dipy.data import fetch_30_bundle_atlas_hcp842
 from dipy.desktop.constants import MAX_FILES
 from dipy.desktop.environment import missing_viz_requirements, open_in_skyline
@@ -69,7 +70,13 @@ from dipy.utils.optpkg import optional_package
 from dipy.workflows import interactive, report, templates
 from dipy.workflows.cli import cli_flows
 from dipy.workflows.multi_io import _resolve_path_or_pattern, connect_output_paths
-from dipy.workflows.qc import qc_result, run_stage_qc
+from dipy.workflows.qc import apply_rules, qc_result, run_stage_qc
+from dipy.workflows.qc_rules import (
+    config_rule_errors,
+    format_rule,
+    rule_overrides,
+    stage_rules,
+)
 from dipy.workflows.stage_isolation import execute_stage_isolated
 from dipy.workflows.utils import resolve_phase_encoding_axis, sidecar_metadata
 from dipy.workflows.workflow import Workflow
@@ -281,7 +288,9 @@ def format_toml_config(config):
     Top-level dictionaries become ``[table]`` sections, ``[General]`` and
     ``[io]`` first, and lists of dictionaries become arrays of tables, such
     as the ``[[pipeline]]`` sections whose ``name`` and ``cli`` are written
-    first. Nested dictionaries are written as inline tables, so that the
+    first. A dictionary inside a top-level table becomes a ``[table.key]``
+    sub-table, such as ``[qc_rules.dipy_track]``; deeper ones, and those
+    inside arrays of tables, are written as inline tables, so that the
     output always parses back to ``config``, ``None`` values aside.
 
     Parameters
@@ -320,9 +329,16 @@ def format_toml_config(config):
         lines.append("")
 
     for key in tables:
-        lines.append(f"[{_toml_key(key=key)}]")
-        lines.extend(_toml_entries(table=config[key]))
-        lines.append("")
+        entries = {k: v for k, v in config[key].items() if not isinstance(v, dict)}
+        if entries or not config[key]:
+            lines.append(f"[{_toml_key(key=key)}]")
+            lines.extend(_toml_entries(table=entries))
+            lines.append("")
+        for sub, table in config[key].items():
+            if isinstance(table, dict):
+                lines.append(f"[{_toml_key(key=key)}.{_toml_key(key=sub)}]")
+                lines.extend(_toml_entries(table=table))
+                lines.append("")
 
     for key in arrays:
         for item in config[key]:
@@ -1152,7 +1168,16 @@ def resolve_output_conflicts(*, config, conflicts):
 # that DIPY's OpenMP extensions load in this process.
 _ISOLATED_STAGE_CLIS = frozenset(["dipy_brain_mask"])
 
-_STAGE_KEYS = ("name", "cli", "inputs", "params", "optional", "fallback", "unless")
+_STAGE_KEYS = (
+    "name",
+    "cli",
+    "inputs",
+    "params",
+    "optional",
+    "fallback",
+    "unless",
+    "qc_rules",
+)
 
 
 def _stage_run_params(*, resolved_config):
@@ -1204,10 +1229,14 @@ def _write_stage_qc(
     io_config,
     stage_names,
     pipeline_name,
+    config_rules=None,
     run_id=None,
     error=None,
 ):
-    """Run the QC of a stage and write its page, never raising.
+    """Run the QC of a stage, check its hard rules and write its page.
+
+    Never raises: a QC or a page that cannot be written is logged, and a QC
+    or rule check that fails breaks the ``qc_completed`` rule.
 
     Parameters
     ----------
@@ -1223,11 +1252,18 @@ def _write_stage_qc(
         All stage names in execution order.
     pipeline_name : str
         Pipeline name shown in the page header.
+    config_rules : dict, optional
+        The ``qc_rules`` table of the configuration, ``cli -> {rule: limit}``.
     run_id : str, optional
         Identifier of the current pipeline invocation, stored in the stage
         record so that the index ignores records left by earlier runs.
     error : str, optional
         Traceback of a failed stage; the page then reports a FAIL.
+
+    Returns
+    -------
+    dict
+        QC result, with the hard rule checks under ``rules`` and ``broken``.
     """
     name = record["name"]
     index = stage_names.index(name) + 1
@@ -1238,6 +1274,8 @@ def _write_stage_qc(
         )
         if error is not None:
             qc = qc_result(error=error, status="FAIL")
+        elif record.get("skipped") == "blocked":
+            qc = qc_result(status="INFO", summary=record["reason"])
         elif record.get("skipped") == "restart" and previous is not None:
             qc = previous["qc"]
         elif record.get("skipped") == "optional":
@@ -1256,6 +1294,27 @@ def _write_stage_qc(
                 inputs=inputs,
                 io_config=io_config,
             )
+    except Exception:
+        logger.warning(f"QC of stage '{name}' failed:\n{traceback.format_exc()}")
+        qc = qc_result(error=traceback.format_exc(), status="ERROR")
+    if error is None and record.get("skipped") not in ("blocked", "optional"):
+        rules = stage_rules(
+            cli=record.get("cli", ""),
+            config_rules=config_rules,
+            stage_rules=stage_map[name].get("qc_rules"),
+        )
+        try:
+            qc = apply_rules(qc=qc, rules=rules)
+        except Exception:
+            logger.warning(
+                f"Could not check the QC rules of stage '{name}':\n"
+                f"{traceback.format_exc()}"
+            )
+            qc = apply_rules(
+                qc=qc_result(error=traceback.format_exc(), status="ERROR"),
+                rules=rules,
+            )
+    try:
         page = report.write_stage_report(
             reports_dir=reports_dir,
             stage_names=stage_names,
@@ -1277,6 +1336,7 @@ def _write_stage_qc(
             f"Could not write the QC report of stage '{name}':\n"
             f"{traceback.format_exc()}"
         )
+    return qc
 
 
 def _written_outputs(*, stage_name, outputs):
@@ -1658,18 +1718,137 @@ def _protected_files(*, run_params, io_config):
     return protected
 
 
+# Sizes of the pipeline outputs, fitted on full_pipeline runs of 9 subjects
+# (GE 3T, 21 volumes, 0.86 to 1 mm in-plane, 1.25 to 1.5 mm after reslicing).
+# gzip keeps about 35 % of integer images and 58 % of float images.
+_GZIP_RATIO = {"i": 0.35, "u": 0.35, "f": 0.58}
+# A brain occupies about 1.45 L, the volume of the diffusion maps that are
+# zero outside the brain mask.
+_BRAIN_VOLUME_MM3 = 1.45e6
+# Bytes of one compressed brain-masked float32 map per voxel of the grid.
+_MASKED_MAP_BYTES = 0.7
+# Bytes per voxel of the grid of a PAM5 file, by reconstruction.
+_PAM_BYTES = {"dipy_fit_force": 540, "dipy_fit_dti": 40}
+_PAM_BYTES_DEFAULT = 300
+# Bytes of tractogram per seed and per mm of step size: streamlines that
+# survive the stopping criterion, times their number of points.
+_TRACTOGRAM_BYTES_PER_SEED_MM = 500
+# Share of a whole-brain tractogram that bundle recognition keeps.
+_BUNDLE_SHARE = 0.3
+_REPORT_BYTES = 1_500_000
+
+# Kind of an output, by CLI and output parameter: ``dwi`` (a 4D copy of the
+# diffusion data), ``volume`` (a 3D image covering the whole field of view),
+# ``map`` (a brain-masked 3D map; the number is its components), ``mask``,
+# ``pam``, ``tractogram``, ``bundles`` or ``none``.
+_OUTPUT_KINDS = {
+    "dipy_denoise": {"out_denoised": "dwi"},
+    "dipy_gibbs_ringing": {"out_unring": "dwi"},
+    "dipy_correct_motion": {"out_moved": "dwi"},
+    "dipy_correct_biasfield": {"out_corrected": "dwi", "out_bias_field": "volume"},
+    "dipy_correct_synb0_syn": {"out_corrected": "dwi", "out_field": "volume"},
+    "dipy_reslice": {"out_resliced": "dwi"},
+    "dipy_extract_b0": {"out_b0": "volume"},
+    "dipy_brain_mask": {"out_mask": "mask", "out_masked": "volume"},
+    "dipy_median_otsu": {"out_mask": "mask", "out_masked": "dwi"},
+    "dipy_align_affine": {"out_moved": "volume"},
+    "dipy_fit_force": {"out_predicted_signal": "dwi", "out_pam": "pam"},
+    "dipy_track": {"out_tractogram": "tractogram"},
+    "dipy_slr": {"out_moved": "tractogram"},
+    "dipy_recobundles": {"out_recognized_transf": "bundles"},
+    "dipy_labelsbundles": {"out_bundle": "bundles"},
+}
+_MAP_COMPONENTS = {
+    "out_tensor": 12,
+    "out_evec": 9,
+    "out_eval": 3,
+    "out_peaks_dir": 3,
+    "out_rgb": 1,
+    "out_peaks_indices": 0,
+    "out_sphere": 0,
+}
+# On-disk item size of the float outputs of the workflows that do not keep
+# the input data type. Everything else is written as float32.
+_FLOAT64_CLIS = (
+    "dipy_correct_motion",
+    "dipy_correct_biasfield",
+    "dipy_extract_b0",
+    "dipy_align_affine",
+)
+
+
+def _dwi_geometry(*, dwi_path):
+    """Grid, voxel size, volume count and data type of the DWI header."""
+    _, _, img = load_nifti(dwi_path, return_img=True, as_ndarray=False)
+    shape = img.shape
+    return (
+        tuple(int(n) for n in shape[:3]),
+        np.asarray(img.header.get_zooms()[:3], dtype=float),
+        int(shape[3]) if len(shape) > 3 else 1,
+        np.dtype(img.header.get_data_dtype()),
+    )
+
+
+def _resliced_grid(*, shape, zooms, stage):
+    """Grid and voxel size after a ``dipy_reslice`` stage."""
+    new = stage.get("new_vox_size")
+    if new is None and stage.get("vox_factor"):
+        new = zooms * float(stage["vox_factor"])
+    elif new is None:
+        new = [isotropic_voxel_size(tuple(zooms))] * 3
+    new = np.broadcast_to(np.asarray(new, dtype=float), (3,))
+    grid = np.ceil(np.asarray(shape) * zooms / new).astype(int)
+    return tuple(int(n) for n in grid), new
+
+
+def _output_bytes(*, kind, cli, grid, zooms, n_vols, dtype, tracking):
+    """Compressed size of one output of a given kind on a given grid."""
+    n_vox = int(np.prod(grid))
+    keeps_dtype = cli in ("dipy_denoise", "dipy_gibbs_ringing")
+    if kind == "dwi":
+        out = (
+            dtype
+            if keeps_dtype
+            else np.dtype(np.float64 if cli in _FLOAT64_CLIS else np.float32)
+        )
+        return int(n_vox * n_vols * out.itemsize * _GZIP_RATIO.get(out.kind, 0.58))
+    if kind == "volume":
+        itemsize = 8 if cli in _FLOAT64_CLIS else 4
+        return int(n_vox * itemsize * _GZIP_RATIO["f"])
+    if kind == "mask":
+        return n_vox // 25
+    if kind == "pam":
+        return n_vox * _PAM_BYTES.get(cli, _PAM_BYTES_DEFAULT)
+    if kind in ("tractogram", "bundles"):
+        brain = min(n_vox, _BRAIN_VOLUME_MM3 / float(np.prod(zooms)))
+        seeds = brain * int(tracking.get("seed_density", 1)) ** 3
+        size = (
+            seeds
+            * _TRACTOGRAM_BYTES_PER_SEED_MM
+            / float(tracking.get("step_size", 0.5))
+        )
+        return int(size * (_BUNDLE_SHARE if kind == "bundles" else 1))
+    if isinstance(kind, (int, float)):
+        return int(n_vox * _MASKED_MAP_BYTES * kind)
+    return 0
+
+
 def estimate_pipeline_disk_usage(*, pipeline_stages, io_config):
     """Estimate total disk space required by pipeline output files.
 
-    Uses a header-only load of the DWI file (no data read into memory) to
-    determine voxel dimensions and dtype.  For each output parameter in each
-    stage a size multiplier is applied depending on the parameter name or the
-    default filename extension.
+    A header-only load of the DWI file gives the grid, the number of volumes
+    and the data type, and the grid is updated after a ``dipy_reslice``
+    stage. Each output is then sized after its kind: a 4D copy of the
+    diffusion data, a whole field-of-view volume, a brain-masked map, a PAM5
+    file, a whole-brain tractogram (from the seed count and the step size of
+    the tracking stage) or a set of bundles. The constants are fitted on
+    real runs and land within about 25 % of the disk use of those runs.
 
     Parameters
     ----------
     pipeline_stages : list
-        List of stage configurations from [[pipeline]] sections.
+        List of stage configurations from [[pipeline]] sections, in
+        execution order.
     io_config : dict
         IO configuration dictionary with at least ``dwi`` and ``out_dir``.
 
@@ -1678,88 +1857,65 @@ def estimate_pipeline_disk_usage(*, pipeline_stages, io_config):
     tuple
         ``(total_bytes, itemized)`` where *total_bytes* is the integer sum of
         all estimated output sizes and *itemized* is a list of
-        ``(stage_name, filename, bytes)`` tuples — one per output parameter.
+        ``(stage_name, filename, bytes)`` tuples — one per output parameter,
+        plus one for the QC reports.
     """
-    # Multipliers in units of "one compressed 3-D volume"
-    _PARAM_MULTIPLIERS = {
-        "out_denoised": None,  # → n_vols
-        "out_tensor": 6,
-        "out_evec": 9,
-        "out_eval": 3,
-        "out_shm": None,  # → n_vols
-        "out_peaks_dir": 15,
-        "out_peaks_values": 5,
-        "out_peaks_indices": 5,
-    }
-    _EXT_MULTIPLIERS = {
-        "pam5": 10,
-        "trk": 20,
-        "trx": 20,
-        "txt": 0,
-        "mat": 0,
-        "npz": 0,
-    }
-
     dwi_path = io_config.get("dwi", "")
-    single_3d_bytes = 0
-    n_vols = 1
-
-    if dwi_path and os.path.exists(dwi_path):
-        try:
-            _, _, img = load_nifti(dwi_path, return_img=True, as_ndarray=False)
-            shape = img.shape
-            itemsize = np.dtype(img.header.get_data_dtype()).itemsize
-            x, y, z = shape[0], shape[1], shape[2]
-            n_vols = int(shape[3]) if len(shape) > 3 else 1
-            # 0.30 ≈ typical gzip compression ratio for brain MRI
-            single_3d_bytes = int(x * y * z * itemsize * 0.30)
-        except Exception as exc:
-            logger.debug(f"Could not read DWI header for disk estimation: {exc}")
+    if not (dwi_path and os.path.exists(dwi_path)):
+        return 0, []
+    try:
+        grid, zooms, n_vols, dtype = _dwi_geometry(dwi_path=dwi_path)
+    except Exception as exc:
+        logger.debug(f"Could not read DWI header for disk estimation: {exc}")
+        return 0, []
+    tracking = next((s for s in pipeline_stages if s.get("cli") == "dipy_track"), {})
 
     itemized = []
-    total_bytes = 0
-
     for stage in pipeline_stages:
         stage_name = stage.get("name", "unknown")
         cli_name = stage.get("cli")
-
         if not cli_name or cli_name not in cli_flows:
             continue
-
         try:
             module_name, class_name = cli_flows[cli_name]
-            module = importlib.import_module(module_name)
-            workflow_class = getattr(module, class_name)
+            workflow_class = getattr(importlib.import_module(module_name), class_name)
             sig = inspect.signature(workflow_class.run)
         except Exception as exc:
             logger.debug(f"Could not introspect {cli_name} for disk estimation: {exc}")
             continue
+        if cli_name == "dipy_reslice":
+            grid, zooms = _resliced_grid(shape=grid, zooms=zooms, stage=stage)
 
+        kinds = _OUTPUT_KINDS.get(cli_name, {})
         for param_name, param in sig.parameters.items():
             if not param_name.startswith("out_") or param_name == "out_dir":
                 continue
-
-            # Resolve default filename
             if param.default is inspect.Parameter.empty:
-                base = param_name.replace("out_", "", 1)
-                filename = f"{base}.nii.gz"
+                filename = f"{param_name.replace('out_', '', 1)}.nii.gz"
             else:
-                filename = str(param.default)
-
-            # Choose multiplier: param name → extension → default (1 scalar vol)
-            if param_name in _PARAM_MULTIPLIERS:
-                mult = _PARAM_MULTIPLIERS[param_name]
-                if mult is None:
-                    mult = n_vols
-            else:
-                ext = filename.split(".", 1)[1].lower() if "." in filename else "nii.gz"
-                mult = _EXT_MULTIPLIERS.get(ext, 1)
-
-            item_bytes = mult * single_3d_bytes
-            total_bytes += item_bytes
+                filename = str(stage.get(param_name, param.default))
+            kind = kinds.get(param_name)
+            if kind is None:
+                kind = (
+                    _MAP_COMPONENTS.get(param_name, 1)
+                    if filename.endswith((".nii", ".nii.gz"))
+                    else "pam"
+                    if filename.endswith(".pam5")
+                    else "none"
+                )
+            item_bytes = _output_bytes(
+                kind=kind,
+                cli=cli_name,
+                grid=grid,
+                zooms=zooms,
+                n_vols=n_vols,
+                dtype=dtype,
+                tracking=tracking,
+            )
             itemized.append((stage_name, filename, item_bytes))
 
-    return total_bytes, itemized
+    itemized.append(("reports", "reports/", _REPORT_BYTES * len(pipeline_stages)))
+    return sum(b for _, _, b in itemized), itemized
 
 
 def check_start_stage(*, start, stage_names):
@@ -2031,6 +2187,89 @@ def _user_mask_on_grid(
     return out_file
 
 
+def _stages_missing_outputs(*, pipeline_stages, execution_order, start, discovered):
+    """Stages before ``start`` that must run again: a later stage reads an
+    output of theirs that is not on disk.
+
+    Parameters
+    ----------
+    pipeline_stages : list of dict
+        Stage configurations from the ``[[pipeline]]`` sections.
+    execution_order : list of str
+        Stage names in execution order.
+    start : str
+        Name of the stage the run starts from.
+    discovered : dict
+        Mapping of each stage before ``start`` to the outputs found on disk,
+        see :func:`discover_stage_outputs`.
+
+    Returns
+    -------
+    list of str
+        Names of the stages to run again, in execution order.
+    """
+    start_idx = execution_order.index(start)
+    refs = {s["name"]: _stage_references(stage=s) for s in pipeline_stages}
+    readers = set(execution_order[start_idx:])
+    rerun = []
+    for name in reversed(execution_order[:start_idx]):
+        needed = {
+            ref.split(".", 1)[1]
+            for reader in readers
+            for ref in refs[reader]
+            if ref.split(".", 1)[0] == name
+        }
+        if needed - discovered.get(name, {}).keys():
+            rerun.append(name)
+            readers.add(name)
+    return rerun[::-1]
+
+
+def _check_gates(*, pipeline_stages, execution_order):
+    """Input checks each stage waits on, through the inputs they both read.
+
+    An input check reads only ``[io]`` inputs and runs a workflow without
+    output parameters, such as ``dipy_info``. No stage references it, so its
+    broken hard QC rules would stop nothing: it gates instead every later
+    stage reading one of its inputs.
+
+    Parameters
+    ----------
+    pipeline_stages : list of dict
+        Stage configurations from the ``[[pipeline]]`` sections.
+    execution_order : list of str
+        Stage names in execution order.
+
+    Returns
+    -------
+    dict
+        Mapping of stage name to the set of input checks gating it.
+    """
+    position = {name: i for i, name in enumerate(execution_order)}
+    refs = {s["name"]: _stage_references(stage=s) for s in pipeline_stages}
+    checks = []
+    for stage in pipeline_stages:
+        try:
+            outputs = introspect_workflow_outputs(stage.get("cli", ""))
+        except (ValueError, ImportError):
+            continue
+        name = stage["name"]
+        reads_io_only = all(ref.startswith("io.") for ref in refs[name])
+        if not outputs and reads_io_only and name in position:
+            checks.append(name)
+
+    gates = defaultdict(set)
+    for check in checks:
+        for name, stage_refs in refs.items():
+            if (
+                name in position
+                and position[name] > position[check]
+                and stage_refs & refs[check]
+            ):
+                gates[name].add(check)
+    return gates
+
+
 def _stage_params_fingerprint(
     *, stage_config, resolved_outputs, io_config, known_stages
 ):
@@ -2097,6 +2336,7 @@ def execute_semantic_pipeline(
     dry_run=False,
     force=False,
     overwrite_config=False,
+    continue_on_error=False,
 ):
     """Execute pipeline using semantic DAG-based approach.
 
@@ -2123,18 +2363,25 @@ def execute_semantic_pipeline(
         be updated when output conflicts are resolved. A configuration of
         the user is never modified: the resolved one is written to the
         output directory instead, and the report links to it.
+    continue_on_error : bool, optional
+        Compute the stages depending on a stage that broke a hard QC rule,
+        instead of marking them as not computed.
 
     Returns
     -------
     dict
         Execution information with the keys ``stages``, ``total_time``,
         ``dag_visualization``, ``execution_order``, ``optional_skips``
-        (skipped optional stage name to reason), ``report`` and ``dry_run``.
+        (skipped optional stage name to reason), ``qc_stops`` (name of each
+        stage that broke a hard QC rule to the broken rules), ``blocked``
+        (name of each stage not computed to the stage that broke a rule),
+        ``report`` and ``dry_run``.
 
     Raises
     ------
     PipelineError
-        If the configuration has no stage or is invalid, ``start`` names no
+        If the configuration has no stage or is invalid, its hard QC rules
+        are unknown or ill-typed, ``start`` names no
         stage, the execution order cannot be computed, a required stage
         depends on a skipped optional stage, the output directory lacks free
         space, or a stage fails.
@@ -2161,6 +2408,21 @@ def execute_semantic_pipeline(
             f"Pipeline configuration validation failed: {'; '.join(validation_errors)}"
         )
 
+    rule_problems = config_rule_errors(config=config)
+    if rule_problems:
+        for problem in rule_problems:
+            logger.error(f"  ✗ {problem}")
+        raise PipelineError(f"Invalid QC rules: {'; '.join(rule_problems)}")
+    overrides = rule_overrides(config=config)
+    if overrides:
+        logger.warning(
+            "The configuration sets these QC rules to another limit than the "
+            "default; delete a line to follow the default, which may have "
+            "changed since the configuration was written:"
+        )
+        for override in overrides:
+            logger.warning(f"  • {override}")
+
     logger.info("✓ Pipeline configuration validated successfully")
 
     dependencies = build_dependency_graph(pipeline_stages)
@@ -2179,6 +2441,9 @@ def execute_semantic_pipeline(
         pipeline_stages=pipeline_stages,
         execution_order=execution_order,
         io_config=io_config,
+    )
+    gates = _check_gates(
+        pipeline_stages=pipeline_stages, execution_order=execution_order
     )
     for stage_name, reason in optional_skips.items():
         logger.info(f"Skipping optional stage '{stage_name}': {reason}")
@@ -2238,8 +2503,8 @@ def execute_semantic_pipeline(
     if disk_itemized:
         logger.info("=" * 60)
         logger.info(
-            "Estimated disk usage (upper bound: every output a stage can write, "
-            "optional ones included):"
+            "Estimated disk usage (every output a stage can write, optional ones "
+            "included; the tractograms dominate and vary between subjects):"
         )
         col1 = max(len(s) for s, _, _ in disk_itemized)
         col2 = max(len(f) for _, f, _ in disk_itemized)
@@ -2281,6 +2546,8 @@ def execute_semantic_pipeline(
             "dag_visualization": dag_viz,
             "execution_order": list(execution_order),
             "optional_skips": optional_skips,
+            "qc_stops": {},
+            "blocked": {},
             "report": None,
             "dry_run": True,
         }
@@ -2308,8 +2575,27 @@ def execute_semantic_pipeline(
         io_config=io_config,
         stage_names=full_execution_order,
         pipeline_name=config.get("General", {}).get("name", "Pipeline"),
+        config_rules=config.get("qc_rules", {}),
         run_id=run_id,
     )
+    qc_stops, blocked = {}, {}
+
+    def note_rules(*, stage_name, qc):
+        """Record the hard QC rules a stage broke and log them."""
+        if not (qc and qc.get("broken")):
+            return
+        qc_stops[stage_name] = [format_rule(result=r) for r in qc["broken"]]
+        log = logger.warning if continue_on_error else logger.error
+        log(f"Stage '{stage_name}' broke hard QC rule(s):")
+        for line in qc_stops[stage_name]:
+            log(f"  ✗ {line}")
+        log(
+            "Stages depending on it are computed anyway (--continue_on_error)."
+            if continue_on_error
+            else "Stages depending on it will not be computed. Check its "
+            "report, change the rule under [qc_rules], or rerun with "
+            "--continue_on_error."
+        )
 
     def skip_optional(*, stage_name):
         """Record a skipped optional stage, its fallback standing for its outputs."""
@@ -2335,8 +2621,28 @@ def execute_semantic_pipeline(
 
     if start:
         start_idx = execution_order.index(start)
-        skipped_stages = execution_order[:start_idx]
+        discovered_outputs = {
+            name: discover_stage_outputs(
+                stage_name=name,
+                stage_config=stage_map[name],
+                io_config=io_config,
+                record=stage_state.get(name, {}),
+            )
+            for name in execution_order[:start_idx]
+        }
+        rerun = _stages_missing_outputs(
+            pipeline_stages=pipeline_stages,
+            execution_order=execution_order,
+            start=start,
+            discovered=discovered_outputs,
+        )
+        skipped_stages = [s for s in execution_order[:start_idx] if s not in rerun]
 
+        if rerun:
+            logger.warning(
+                f"Running again before '{start}', since later stages read "
+                f"their missing outputs: {' → '.join(rerun)}"
+            )
         if skipped_stages:
             logger.info("=" * 60)
             logger.info(f"Resuming from stage '{start}'")
@@ -2349,12 +2655,7 @@ def execute_semantic_pipeline(
                     continue
                 stage_config = stage_map[skipped_stage]
                 record = stage_state.get(skipped_stage, {})
-                discovered = discover_stage_outputs(
-                    stage_name=skipped_stage,
-                    stage_config=stage_config,
-                    io_config=io_config,
-                    record=record,
-                )
+                discovered = discovered_outputs[skipped_stage]
                 if record.get("invalid"):
                     logger.warning(
                         f"The outputs of skipped stage '{skipped_stage}' are out "
@@ -2384,9 +2685,11 @@ def execute_semantic_pipeline(
                         "skipped": "restart",
                     }
                 )
-                write_qc(record=stages_info[-1])
+                note_rules(
+                    stage_name=skipped_stage, qc=write_qc(record=stages_info[-1])
+                )
 
-        execution_order = execution_order[start_idx:]
+        execution_order = rerun + execution_order[start_idx:]
         logger.info(f"Executing stages: {' → '.join(execution_order)}")
         logger.info("")
 
@@ -2456,6 +2759,44 @@ def execute_semantic_pipeline(
                     "skipped": "user_mask",
                 }
             )
+            note_rules(stage_name=stage_name, qc=write_qc(record=stages_info[-1]))
+            continue
+
+        origins = sorted(
+            {
+                blocked.get(upstream, upstream)
+                for upstream in dependencies.get(stage_name, set())
+                | gates.get(stage_name, set())
+                if upstream in blocked
+                or (upstream in qc_stops and not continue_on_error)
+            }
+        )
+        if origins:
+            blocked[stage_name] = origins[0]
+            reason = (
+                f"Not computed: stage '{origins[0]}' broke its hard QC rule(s) "
+                f"({'; '.join(qc_stops[origins[0]])}). Check its report, or "
+                "force it with the flag --continue_on_error."
+            )
+            logger.warning(f"Stage '{stage_name}' {reason[0].lower()}{reason[1:]}")
+            resolved_outputs.pop(stage_name, None)
+            stage_state[stage_name] = {
+                **stage_state.get(stage_name, {}),
+                "invalid": True,
+            }
+            _save_stage_state(out_dir=out_dir, stage_state=stage_state)
+            stages_info.append(
+                {
+                    "name": stage_name,
+                    "cli": stage_config.get("cli"),
+                    "duration": 0.0,
+                    "success": False,
+                    "outputs": {},
+                    "skipped": "blocked",
+                    "reason": reason,
+                    "blocked_by": origins[0],
+                }
+            )
             write_qc(record=stages_info[-1])
             continue
 
@@ -2501,7 +2842,7 @@ def execute_semantic_pipeline(
                     }
                 )
                 logger.info(f"Stage '{stage_name}' outputs already exist, skipping.")
-                write_qc(record=stages_info[-1])
+                note_rules(stage_name=stage_name, qc=write_qc(record=stages_info[-1]))
                 continue
         elif not force and rerun_upstream:
             logger.info(
@@ -2557,7 +2898,7 @@ def execute_semantic_pipeline(
                     "outputs": outputs,
                 }
             )
-            write_qc(record=stages_info[-1])
+            note_rules(stage_name=stage_name, qc=write_qc(record=stages_info[-1]))
             timing_cache[stage_name] = stage_duration
             _save_timing_cache(
                 out_dir=out_dir, fingerprint=fingerprint, timing_data=timing_cache
@@ -2588,7 +2929,18 @@ def execute_semantic_pipeline(
     )
 
     logger.info("=" * 60)
-    logger.info("Pipeline Completed Successfully!")
+    if not qc_stops:
+        logger.info("Pipeline Completed Successfully!")
+    elif blocked:
+        logger.error(
+            f"Pipeline stopped by hard QC rules at stage(s) {', '.join(qc_stops)}; "
+            f"not computed: {', '.join(blocked)}"
+        )
+    else:
+        logger.warning(
+            f"Pipeline completed, but stage(s) {', '.join(qc_stops)} broke hard "
+            "QC rules"
+        )
     logger.info("=" * 60)
 
     execution_info = {
@@ -2597,6 +2949,8 @@ def execute_semantic_pipeline(
         "dag_visualization": dag_viz,
         "execution_order": full_execution_order,
         "optional_skips": optional_skips,
+        "qc_stops": qc_stops,
+        "blocked": blocked,
         "report": None,
         "dry_run": False,
     }
@@ -2626,6 +2980,38 @@ def execute_semantic_pipeline(
     return execution_info
 
 
+def _raise_on_qc_stops(*, execution_info, continue_on_error, label=None):
+    """Fail a run whose stages broke hard QC rules.
+
+    Parameters
+    ----------
+    execution_info : dict or None
+        Result of ``execute_semantic_pipeline``.
+    continue_on_error : bool
+        Whether the run computed the stages depending on a stage that broke
+        a rule; it then does not fail.
+    label : str, optional
+        Acquisition label prefixed to the message.
+
+    Raises
+    ------
+    PipelineError
+        If a stage broke a hard QC rule and ``continue_on_error`` is False.
+    """
+    stops = (execution_info or {}).get("qc_stops") or {}
+    if not stops or continue_on_error:
+        return
+    first = next(iter(stops))
+    blocked = (execution_info or {}).get("blocked") or {}
+    raise PipelineError(
+        f"{label + ': ' if label else ''}stage(s) {', '.join(stops)} broke hard "
+        "QC rules"
+        + (f"; not computed: {', '.join(blocked)}" if blocked else "")
+        + ". Open the report to check them, or rerun with --continue_on_error.",
+        stage=first,
+    )
+
+
 _ANALYSIS_LEVELS = ("participant", "group")
 
 _BIDS_DERIVATIVE_MAP = {
@@ -2639,11 +3025,38 @@ _BIDS_DERIVATIVE_MAP = {
 }
 
 
+def _gradient_kind(*, path):
+    """Whether a file holds b-values or b-vectors, from its name.
+
+    Parameters
+    ----------
+    path : Path
+        File path.
+
+    Returns
+    -------
+    str or None
+        ``"bvals"``, ``"bvecs"`` or None. Besides the ``.bval(s)`` and
+        ``.bvec(s)`` extensions, names without extension or with ``.txt``
+        ending in ``bval(s)`` or ``bvec(s)`` count, such as the ``bval`` of
+        TractoFlow or the ``bvals`` of HCP.
+    """
+    suffix = path.suffix.lower()
+    for kind in ("bval", "bvec"):
+        names = (kind, f"{kind}s")
+        if suffix.lstrip(".") in names:
+            return f"{kind}s"
+        if suffix in ("", ".txt") and path.stem.lower().endswith(names):
+            return f"{kind}s"
+    return None
+
+
 def _classify_inputs(*, input_files, bids_mode):
     """Sort the positional arguments of ``dipy_auto`` by kind.
 
     Recognised by extension: ``.toml`` configurations, DWI NIfTI files,
-    b-value and b-vector files and HTML reports. A directory holding a
+    b-value and b-vector files (also ``bval(s)`` and ``bvec(s)`` names
+    without extension) and HTML reports. A directory holding a
     ``dataset_description.json`` or a ``sub-*`` entry is a BIDS dataset
     root; in BIDS mode a second directory is the output directory and the
     literal ``participant`` or ``group`` is the analysis level.
@@ -2684,9 +3097,9 @@ def _classify_inputs(*, input_files, bids_mode):
             found["config_file"] = entry
         elif full_suffix in (".nii.gz", ".nii"):
             found["dwi"] = entry
-        elif path.suffix.lower() in (".bval", ".bvals"):
+        elif _gradient_kind(path=path) == "bvals":
             found["bvals"] = entry
-        elif path.suffix.lower() in (".bvec", ".bvecs"):
+        elif _gradient_kind(path=path) == "bvecs":
             found["bvecs"] = entry
         elif name_lower in _ANALYSIS_LEVELS and not path.exists():
             found["analysis_level"] = name_lower
@@ -3584,6 +3997,7 @@ class AutoFlow(Workflow):
         acquisition_label=None,
         run_label=None,
         stop_on_error=False,
+        continue_on_error=False,
         atlas_tractogram=None,
         bundle_atlas_dir=None,
         interactive_mode=False,
@@ -3637,6 +4051,10 @@ class AutoFlow(Workflow):
         stop_on_error : bool, optional
             Stop a BIDS batch at the first acquisition that fails instead of
             reporting it and carrying on.
+        continue_on_error : bool, optional
+            Compute the stages that depend on a stage breaking a hard QC
+            rule (the ``[qc_rules]`` of the configuration). Without it,
+            they are marked as not computed and the run exits with an error.
         atlas_tractogram : str, optional
             Path to atlas tractogram for registration (dipy_slr).
             If not provided and dipy_slr is in the pipeline, will auto-download
@@ -3777,6 +4195,7 @@ class AutoFlow(Workflow):
                 start=start,
                 dry_run=dry_run,
                 stop_on_error=stop_on_error,
+                continue_on_error=continue_on_error,
                 out_report=out_report,
                 timestamp=timestamp,
             )
@@ -3798,6 +4217,7 @@ class AutoFlow(Workflow):
             out_dir=os.path.abspath(out_dir) if out_dir else "",
             out_report=out_report,
             timestamp=timestamp,
+            continue_on_error=continue_on_error,
         )
 
     def _load_pipeline_config(
@@ -3934,6 +4354,7 @@ class AutoFlow(Workflow):
         out_dir,
         out_report,
         timestamp,
+        continue_on_error=False,
     ):
         """Run one pipeline on one set of input files.
 
@@ -3962,6 +4383,9 @@ class AutoFlow(Workflow):
             Name of the report file inside ``out_dir``.
         timestamp : str
             Timestamp prefixed to the generated artifacts.
+        continue_on_error : bool, optional
+            Compute the stages depending on a stage that broke a hard QC
+            rule. Without it the run exits with an error when a rule breaks.
         """
         config, pipeline_name = self._load_pipeline_config(
             config_file=config_file,
@@ -4028,7 +4452,7 @@ class AutoFlow(Workflow):
                 logger.info(f"  Dry run: {dry_run}")
                 logger.info("")
 
-                execute_semantic_pipeline(
+                execution_info = execute_semantic_pipeline(
                     config=config,
                     io_config=io_config,
                     config_file_path=config_file,
@@ -4039,6 +4463,11 @@ class AutoFlow(Workflow):
                     dry_run=dry_run,
                     force=self._force_overwrite,
                     overwrite_config=generated_config,
+                    continue_on_error=continue_on_error,
+                )
+                _raise_on_qc_stops(
+                    execution_info=execution_info,
+                    continue_on_error=continue_on_error,
                 )
             except PipelineError as e:
                 logger.error(str(e))
@@ -4062,6 +4491,7 @@ class AutoFlow(Workflow):
         stop_on_error,
         out_report,
         timestamp,
+        continue_on_error=False,
     ):
         """Run one pipeline on every diffusion acquisition of a BIDS dataset.
 
@@ -4094,6 +4524,10 @@ sequence of str or None
             Name of the report file inside each run directory.
         timestamp : str
             Timestamp shared by every artifact of the batch.
+        continue_on_error : bool, optional
+            Compute the stages depending on a stage that broke a hard QC
+            rule. Without it an acquisition breaking a rule is reported as
+            failed.
 
         Returns
         -------
@@ -4192,6 +4626,7 @@ sequence of str or None
                     dry_run=dry_run,
                     out_report=out_report,
                     timestamp=timestamp,
+                    continue_on_error=continue_on_error,
                 )
                 results.append(result)
 
@@ -4241,6 +4676,7 @@ sequence of str or None
         dry_run,
         out_report,
         timestamp,
+        continue_on_error=False,
     ):
         """Run the pipeline on one diffusion acquisition of a BIDS dataset.
 
@@ -4266,6 +4702,10 @@ sequence of str or None
             Name of the report file inside the run directory.
         timestamp : str
             Timestamp shared by every artifact of the batch.
+        continue_on_error : bool, optional
+            Compute the stages depending on a stage that broke a hard QC
+            rule. Without it the acquisition is reported as failed when a
+            rule breaks.
 
         Returns
         -------
@@ -4361,6 +4801,7 @@ sequence of str or None
                     dry_run=dry_run,
                     force=self._force_overwrite,
                     overwrite_config=True,
+                    continue_on_error=continue_on_error,
                 )
 
                 record["report"] = (execution_info or {}).get("report")
@@ -4378,6 +4819,11 @@ sequence of str or None
                             stage="bids_export",
                         ) from e
 
+                _raise_on_qc_stops(
+                    execution_info=execution_info,
+                    continue_on_error=continue_on_error,
+                    label=run.label,
+                )
                 record["status"] = "completed"
         except PipelineError as e:
             logger.error(str(e))

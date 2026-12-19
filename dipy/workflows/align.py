@@ -1104,7 +1104,7 @@ class MotionCorrectionFlow(Workflow):
             with open(oafffine, "w") as outfile:
                 outfile.write(f"# Array shape: {reg_affines.shape}\n")
                 for affine_slice in reg_affines:
-                    np.savetxt(outfile, affine_slice, fmt="%-7.2f")
+                    np.savetxt(outfile, affine_slice, fmt="%-12.6f")
                     outfile.write("# New slice\n")
             np.savetxt(obvecs, reoriented_gtab.bvecs.T, fmt="%.8f")
             logger.info(f"Reoriented b-vectors saved as {obvecs}")

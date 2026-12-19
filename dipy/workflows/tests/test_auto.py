@@ -189,6 +189,7 @@ def test_auto_config_file_left_untouched_by_conflicts():
         AutoFlow().run(
             [config_file, paths["dwi"], paths["bvals"], paths["bvecs"]],
             out_dir=out_dir,
+            continue_on_error=True,
         )
 
         npt.assert_equal(Path(config_file).read_text(encoding="utf-8"), text)
@@ -206,6 +207,47 @@ def test_auto_config_file_left_untouched_by_conflicts():
         npt.assert_equal(
             resolved in Path(out_dir, reports[0]).read_text(encoding="utf-8"), True
         )
+
+
+_BROKEN_RULE_CONFIG = (
+    "[[pipeline]]\nname = 'denoise'\ncli = 'dipy_denoise_nlmeans'\n"
+    "input_files = '${io.dwi}'\n"
+    "qc_rules = { min_ssim = 1.5, min_snr_ratio = false }\n"
+    "\n[[pipeline]]\nname = 'mask'\ncli = 'dipy_mask'\n"
+    "input_files = '${denoise.out_denoised}'\nlb = 15\n"
+)
+
+
+def test_auto_exits_when_a_hard_qc_rule_breaks(tmp_path):
+    paths = _phantom(str(tmp_path))
+    config_file = tmp_path / "rules.toml"
+    config_file.write_text(_BROKEN_RULE_CONFIG, encoding="utf-8")
+    args = [str(config_file), paths["dwi"], paths["bvals"], paths["bvecs"]]
+
+    out_dir = tmp_path / "stopped"
+    with pytest.raises(SystemExit) as stop:
+        AutoFlow().run(args, out_dir=str(out_dir))
+    npt.assert_equal(stop.value.code, 1)
+    npt.assert_equal((out_dir / "mask.nii.gz").exists(), False)
+
+    out_dir = tmp_path / "continued"
+    AutoFlow().run(args, out_dir=str(out_dir), continue_on_error=True)
+    npt.assert_equal((out_dir / "mask.nii.gz").exists(), True)
+
+
+def test_auto_bids_hard_qc_rule_fails_the_run(tmp_path):
+    root = _phantom_bids_tree(tmp_path / "ds")
+    deriv = tmp_path / "deriv"
+    config_file = tmp_path / "rules.toml"
+    config_file.write_text(_BROKEN_RULE_CONFIG, encoding="utf-8")
+
+    with pytest.raises(SystemExit):
+        AutoFlow().run([str(config_file), root, str(deriv)], bids=True)
+
+    run = _summary(str(deriv))["runs"][0]
+    npt.assert_equal(run["status"], "failed")
+    npt.assert_equal(run["failed_stage"], "denoise")
+    npt.assert_equal(Path(run["out_dir"], "mask.nii.gz").exists(), False)
 
 
 def test_auto_uses_the_configured_output_directory():
@@ -559,7 +601,7 @@ def test_auto_bids_keeps_outputs_named_like_their_derivative():
             encoding="utf-8",
         )
 
-        AutoFlow().run([config_file, root, deriv], bids=True)
+        AutoFlow().run([config_file, root, deriv], bids=True, continue_on_error=True)
 
         run = _summary(deriv)["runs"][0]
         npt.assert_equal(run["status"], "completed")
@@ -701,7 +743,10 @@ def test_auto_bids_smoke():
         deriv = os.path.join(tmp, "deriv")
 
         AutoFlow().run(
-            [root, deriv, "participant"], bids=True, pipeline_type="dti_only"
+            [root, deriv, "participant"],
+            bids=True,
+            pipeline_type="dti_only",
+            continue_on_error=True,
         )
 
         summary = _summary(deriv)

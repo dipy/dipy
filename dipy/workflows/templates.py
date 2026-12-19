@@ -5,15 +5,50 @@ specification with [[pipeline]] sections and automatic DAG-based wiring.
 """
 
 import logging
+import re
+
+from dipy.workflows.qc_rules import format_rules_toml
+
+
+def _with_rules(text):
+    """Append the default hard QC rules of its stages to a template.
+
+    Parameters
+    ----------
+    text : str
+        TOML template with ``[[pipeline]]`` sections.
+
+    Returns
+    -------
+    str
+        The template followed by one commented-out ``[qc_rules.<cli>]``
+        table per CLI of its stages that has hard rules.
+    """
+    clis = re.findall(r'^cli = "([^"]+)"', text, flags=re.MULTILINE)
+    return (
+        text
+        + """
+# Hard QC rules. When a stage breaks one, the stages that depend on it are
+# not computed; run with --continue_on_error to compute them anyway.
+# min_<x> / max_<x> bound a measure, <x> = true requires a check to pass,
+# required_<x> lists names that must be found; false turns a rule off.
+# The defaults below are commented out: uncomment a table header and the
+# lines to change, the other rules follow the defaults of the DIPY that runs.
+# A stage can override them with its own table: qc_rules = { min_ssim = 0.7 }
+"""
+        + format_rules_toml(clis=clis)
+        + "\n"
+    )
+
 
 # =============================================================================
 # Preprocessing Pipeline - Complete preprocessing chain
 # =============================================================================
 
-PREPROCESSING_PIPELINE = """
+PREPROCESSING_PIPELINE = _with_rules("""
 [General]
 name = "preprocessing_pipeline"
-description = "Full preprocessing: denoise → Gibbs → motion → distortion → bias → reslice → mask"
+description = "Full preprocessing: data info → denoise → Gibbs → motion → distortion → bias → reslice → mask"
 version = "1.0.0"
 author = "DIPY Developers"
 
@@ -30,6 +65,13 @@ effective_echo_spacing = ""
 echo_time = ""
 repetition_time = ""
 out_dir = "."
+
+# Header, gradient scheme and acquisition parameters of the input data,
+# kept in the report before anything touches the data.
+[[pipeline]]
+name = "data_info"
+cli = "dipy_info"
+input_files = ["${io.dwi}", "${io.bvals}", "${io.bvecs}"]
 
 # Same chain, in the same order, as the preprocessing of the full pipeline;
 # see the comments there for the constraints that fix this order.
@@ -97,13 +139,6 @@ input_files = "${bias_correction.out_corrected}"
 order = "lanczos2"
 
 [[pipeline]]
-name = "b0_extraction"
-cli = "dipy_extract_b0"
-input_files = "${reslice.out_resliced}"
-bvalues_files = "${io.bvals}"
-b0_threshold = 50
-
-[[pipeline]]
 name = "brain_mask"
 cli = "dipy_brain_mask"
 input_files = "${reslice.out_resliced}"
@@ -112,13 +147,20 @@ median_radius = 2
 numpass = 5
 finalize_mask = true
 save_masked = true
-"""
+
+[[pipeline]]
+name = "b0_extraction"
+cli = "dipy_extract_b0"
+input_files = "${brain_mask.out_masked}"
+bvalues_files = "${io.bvals}"
+b0_threshold = 50
+""")
 
 # =============================================================================
 # DTI Pipeline - DTI reconstruction
 # =============================================================================
 
-DTI_ONLY_PIPELINE = """
+DTI_ONLY_PIPELINE = _with_rules("""
 [General]
 name = "dti_pipeline"
 description = "Preprocessing + DTI reconstruction with tensor metrics"
@@ -138,6 +180,13 @@ effective_echo_spacing = ""
 echo_time = ""
 repetition_time = ""
 out_dir = "."
+
+# Header, gradient scheme and acquisition parameters of the input data,
+# kept in the report before anything touches the data.
+[[pipeline]]
+name = "data_info"
+cli = "dipy_info"
+input_files = ["${io.dwi}", "${io.bvals}", "${io.bvecs}"]
 
 [[pipeline]]
 name = "denoise"
@@ -162,13 +211,13 @@ bvectors_files = "${io.bvecs}"
 mask_files = "${brain_mask.out_mask}"
 fit_method = "WLS"
 b0_threshold = 50
-"""
+""")
 
 # =============================================================================
 # Tractography Pipeline - Preprocessing + reconstruction + tracking
 # =============================================================================
 
-TRACTOGRAPHY_PIPELINE = """
+TRACTOGRAPHY_PIPELINE = _with_rules("""
 [General]
 name = "tractography_pipeline"
 description = "Preprocessing + reconstruction + fiber tracking"
@@ -190,6 +239,13 @@ repetition_time = ""
 out_dir = "."
 
 # Preprocessing
+# Header, gradient scheme and acquisition parameters of the input data,
+# kept in the report before anything touches the data.
+[[pipeline]]
+name = "data_info"
+cli = "dipy_info"
+input_files = ["${io.dwi}", "${io.bvals}", "${io.bvecs}"]
+
 [[pipeline]]
 name = "denoise"
 cli = "dipy_denoise"
@@ -234,15 +290,16 @@ cli = "dipy_track"
 pam_files = "${csd_fit.out_pam}"
 stopping_files = "${dti_fit.out_fa}"
 seeding_files = "${brain_mask.out_mask}"
+tracking_method = "eudx"
 seed_density = 2
 step_size = 0.5
-"""
+""")
 
 # =============================================================================
 # Full Pipeline - Complete analysis
 # =============================================================================
 
-FULL_PIPELINE = """
+FULL_PIPELINE = _with_rules("""
 [General]
 name = "full_pipeline"
 description = "Full pipeline: preprocessing with motion correction + T1 registration + reconstruction + tracking + SLR + bundles"
@@ -264,6 +321,13 @@ repetition_time = ""
 out_dir = "."
 atlas_tractogram = ""
 bundle_atlas_dir = ""
+
+# Header, gradient scheme and acquisition parameters of the input data,
+# kept in the report before anything touches the data.
+[[pipeline]]
+name = "data_info"
+cli = "dipy_info"
+input_files = ["${io.dwi}", "${io.bvals}", "${io.bvecs}"]
 
 # Full preprocessing chain.
 #
@@ -350,13 +414,6 @@ input_files = "${bias_correction.out_corrected}"
 order = "lanczos2"
 
 [[pipeline]]
-name = "b0_extraction"
-cli = "dipy_extract_b0"
-input_files = "${reslice.out_resliced}"
-bvalues_files = "${io.bvals}"
-b0_threshold = 50
-
-[[pipeline]]
 name = "brain_mask"
 cli = "dipy_brain_mask"
 input_files = "${reslice.out_resliced}"
@@ -366,12 +423,32 @@ numpass = 5
 finalize_mask = true
 save_masked = true
 
+# Read from the skull-stripped DWI: the b0 is the static image of the T1
+# registration, which has to see brain only on both sides. Skull and scalp
+# are bright on the T1 and dark on the b0, and would pull the alignment.
+[[pipeline]]
+name = "b0_extraction"
+cli = "dipy_extract_b0"
+input_files = "${brain_mask.out_masked}"
+bvalues_files = "${io.bvals}"
+b0_threshold = 50
+
 # T1 to diffusion space, skipped when no T1 image is given.
+[[pipeline]]
+name = "t1_brain_mask"
+cli = "dipy_brain_mask"
+input_files = "${io.t1w}"
+finalize_mask = true
+save_masked = true
+out_mask = "t1w_brain_mask.nii.gz"
+out_masked = "t1w_brain.nii.gz"
+optional = true
+
 [[pipeline]]
 name = "t1_registration"
 cli = "dipy_align_affine"
 static_image_files = "${b0_extraction.out_b0}"
-moving_image_files = "${io.t1w}"
+moving_image_files = "${t1_brain_mask.out_masked}"
 transform = "rigid"
 out_moved = "t1w_dwispace.nii.gz"
 out_affine = "t1w_to_dwi_affine.txt"
@@ -407,6 +484,7 @@ cli = "dipy_track"
 pam_files = "${force_fit.out_pam}"
 stopping_files = "${force_fit.out_fa}"
 seeding_files = "${brain_mask.out_mask}"
+tracking_method = "eudx"
 seed_density = 2
 
 # Registration (SLR)
@@ -442,9 +520,10 @@ cli = "dipy_buan_profiles"
 model_bundle_folder = "${io.bundle_atlas_dir}"
 subject_folder = "${io.out_dir}"
 metric_folder= "${dti_fit.out_dir}"
+metric_names = ["fa", "md", "s0"]
 orig_bundle_folder= "${label_bundles.out_dir}"
 out_dir = "${io.out_dir}/buan_profiles"
-"""
+""")
 
 # =============================================================================
 # Pipeline Dictionary and Helper Functions
@@ -453,8 +532,8 @@ out_dir = "${io.out_dir}/buan_profiles"
 PREDEFINED_PIPELINES = {
     "preprocessing": {
         "description": (
-            "Full preprocessing: denoise → Gibbs → motion → distortion → bias → "
-            "reslice → mask"
+            "Full preprocessing: data info → denoise → Gibbs → motion → distortion"
+            " → bias → reslice → mask"
         ),
         "config": PREPROCESSING_PIPELINE,
     },

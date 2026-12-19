@@ -110,6 +110,64 @@ def select_denoising_method(
     return "patch2self", reason
 
 
+def choose_denoising_method(
+    *,
+    data,
+    bvals,
+    b0_threshold=50,
+    method="auto",
+    min_volumes=10,
+    min_directions=30,
+    min_snr=5.0,
+):
+    """Denoising method ``dipy_denoise`` applies to a dataset.
+
+    Parameters
+    ----------
+    data : ndarray
+        3D or 4D data to denoise.
+    bvals : ndarray or None
+        b-values, one per volume. ``None`` treats every volume as
+        diffusion-weighted and rules out Patch2Self.
+    b0_threshold : float, optional
+        b-value at or below which a volume counts as a b0.
+    method : str, optional
+        Requested method. Anything but ``'auto'`` is returned as is.
+    min_volumes : int, optional
+        See :func:`select_denoising_method`.
+    min_directions : int, optional
+        See :func:`select_denoising_method`.
+    min_snr : float, optional
+        See :func:`select_denoising_method`.
+
+    Returns
+    -------
+    method : str
+        One of ``'patch2self'``, ``'mppca'`` or ``'nlmeans'``.
+    reason : str
+        Human readable justification of the choice.
+    """
+    method = method.lower()
+    if method != "auto":
+        return method, "requested in the configuration"
+    n_volumes = data.shape[3] if data.ndim == 4 else 1
+    b0s_mask = np.zeros(n_volumes, dtype=bool)
+    if bvals is not None:
+        b0s_mask = np.asarray(bvals) <= b0_threshold
+    snr = estimate_dwi_snr(data=data, b0s_mask=b0s_mask) if data.ndim == 4 else np.nan
+    chosen, reason = select_denoising_method(
+        n_volumes=n_volumes,
+        n_dwi=int((~b0s_mask).sum()),
+        snr=snr,
+        min_volumes=min_volumes,
+        min_directions=min_directions,
+        min_snr=min_snr,
+    )
+    if chosen == "patch2self" and bvals is None:
+        chosen, reason = "mppca", "no b-values file for 'patch2self'"
+    return chosen, reason
+
+
 class DenoiseFlow(Workflow):
     @classmethod
     def get_short_name(cls):
@@ -247,7 +305,6 @@ class DenoiseFlow(Workflow):
             n_volumes = data.shape[-1] if data.ndim == 4 else 1
 
             bvals = None
-            b0s_mask = np.zeros(n_volumes, dtype=bool)
             if bvalues_files is not None:
                 bvals, _ = read_bvals_bvecs(bvalues_files[idx], None)
                 if len(bvals) != n_volumes:
@@ -255,29 +312,23 @@ class DenoiseFlow(Workflow):
                         f"{len(bvals)} b-values for {n_volumes} volumes in {fpath}."
                     )
                     sys.exit(1)
-                b0s_mask = bvals <= b0_threshold
             mask = load_mask(mask_files, idx=idx, data=data)
 
-            chosen = method
-            if method == "auto":
-                snr = np.nan
-                if data.ndim == 4:
-                    if bvalues_files is None:
-                        logger.warning(
-                            "No b-values file given: treating every volume as "
-                            "diffusion-weighted for method selection."
-                        )
-                    snr = estimate_dwi_snr(data=data, b0s_mask=b0s_mask)
-                chosen, reason = select_denoising_method(
-                    n_volumes=n_volumes,
-                    n_dwi=int((~b0s_mask).sum()),
-                    snr=snr,
-                    min_volumes=min_volumes,
-                    min_directions=min_directions,
-                    min_snr=min_snr,
+            if method == "auto" and data.ndim == 4 and bvalues_files is None:
+                logger.warning(
+                    "No b-values file given: treating every volume as "
+                    "diffusion-weighted for method selection."
                 )
-                if chosen == "patch2self" and bvals is None:
-                    chosen, reason = "mppca", "no b-values file for 'patch2self'"
+            chosen, reason = choose_denoising_method(
+                data=data,
+                bvals=bvals,
+                b0_threshold=b0_threshold,
+                method=method,
+                min_volumes=min_volumes,
+                min_directions=min_directions,
+                min_snr=min_snr,
+            )
+            if method == "auto":
                 logger.info(f"Selected '{chosen}' denoising ({reason})")
             else:
                 logger.info(f"Using '{chosen}' denoising")
