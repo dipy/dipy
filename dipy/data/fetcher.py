@@ -2344,13 +2344,11 @@ def get_fnames(*, name="small_64D", include_optional=False):
         fbval = Path(folder) / "__DTI_AX_ep2d_2_5_iso_33d_20141015095334_4.bval"
         fbvec = Path(folder) / "__DTI_AX_ep2d_2_5_iso_33d_20141015095334_4.bvec"
         return fraw, fbval, fbvec, t1_name
-    if name == "target_tractrogram_hcp":
-        files, folder = fetch_target_tractogram_hcp()
-        return (
-            Path(folder) / "target_tractogram_hcp",
-            "hcp_tractogram",
-            "streamlines.trk",
-        )
+
+    if name == "target_tractogram_hcp":
+        _, folder = fetch_target_tractogram_hcp()
+        return Path(folder) / "hcp_tractogram" / "streamlines.trk"
+
     if name == "bundle_atlas_hcp842":
         files, folder = fetch_bundle_atlas_hcp842()
         return get_bundle_atlas_hcp842()
@@ -2509,6 +2507,8 @@ def get_fnames(*, name="small_64D", include_optional=False):
         pa_bval = Path(folder) / "sub-0001_ses-01_dir-PA_run-01_dwi.bval"
         pa_bvec = Path(folder) / "sub-0001_ses-01_dir-PA_run-01_dwi.bvec"
         return ap_nii, ap_bval, ap_bvec, pa_nii, pa_bval, pa_bvec
+
+    raise ValueError(f"Unknown dataset name: {name!r}")
 
 
 def read_qtdMRI_test_retest_2subjects():
