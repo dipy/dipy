@@ -466,3 +466,14 @@ def test_fetch_qtab_dwi_and_get_fnames(tmp_path, monkeypatch):
         tmp_path / "sub-0001_ses-01_dir-PA_run-01_dwi.bval",
         tmp_path / "sub-0001_ses-01_dir-PA_run-01_dwi.bvec",
     )
+
+
+def test_get_fnames_target_tractogram_hcp(tmp_path, monkeypatch):
+    monkeypatch.setattr(fetcher, "fetch_target_tractogram_hcp", lambda: ({}, tmp_path))
+    fname = get_fnames(name="target_tractogram_hcp")
+    assert fname == tmp_path / "hcp_tractogram" / "streamlines.trk"
+
+
+def test_get_fnames_unknown_name_raises():
+    with pytest.raises(ValueError, match="Unknown dataset name"):
+        get_fnames(name="not_a_real_dataset")
