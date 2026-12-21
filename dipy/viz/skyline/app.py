@@ -1284,6 +1284,7 @@ class Skyline:
                 idx,
                 render_callback=self.request_refresh,
                 sync_callabck=self._synchronize_visualizations,
+                pick_callback=self._synchronize_picked_voxel,
                 rgb=self._rgb,
             )
             self._add_visualization(image3d)
@@ -1590,6 +1591,21 @@ class Skyline:
             return
         self._synchronize_visualizations_from_source(source_viz, new_state)
         self.active_image and self._arrange_image_actors()
+
+    def _synchronize_picked_voxel(self, source_viz, world_point):
+        """Show a voxel picked in ``source_viz`` in every other image.
+
+        Parameters
+        ----------
+        source_viz : Image3D
+            Image the voxel was picked in.
+        world_point : array-like
+            Picked point in world coordinates.
+        """
+        for image in self._image_visualizations:
+            if image is not source_viz:
+                image.update_pick(world_point)
+        self.request_refresh()
 
     def _update_background_color(self, new_color):
         """Apply or defer a background color change from the UI.
