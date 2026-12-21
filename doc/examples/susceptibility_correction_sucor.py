@@ -242,26 +242,8 @@ print(
 )
 
 ###############################################################################
-# Functional MRI and the command line
-# ===================================
-#
-# In fMRI, the field is usually estimated from a spin-echo fieldmap pair and
-# applied to a BOLD series acquired with one PE polarity. Use
-# :func:`dipy.align.sucor.sucor_bold`, which handles PE polarity (including
-# inter-arm motion for ``'minus'`` BOLD), readout-time rescaling, and
-# gradient-echo Jacobian handling in one call::
-#
-#     from dipy.align.sucor import sucor_bold
-#
-#     bold_corrected, field = sucor_bold(
-#         bold,
-#         fmap_ap,
-#         fmap_pa,
-#         voxel_size,
-#         pe_axis=1,
-#         bold_pe_direction="plus",
-#         field_scale=bold_readout / fmap_readout,
-#     )
+# Command line
+# ============
 #
 # Both the susceptibility correction and the ``--eddy`` mode are available on
 # the command line as ``dipy_correct_sucor`` (which also reads

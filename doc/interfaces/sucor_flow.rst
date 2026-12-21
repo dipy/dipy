@@ -155,7 +155,9 @@ Functional MRI
 ---------------
 
 In fMRI, the field is usually estimated from a spin-echo fieldmap pair and
-applied to a BOLD series acquired with one PE polarity, on the same grid.
+applied to a BOLD series acquired with one PE polarity, on the same grid. See
+:ref:`sphx_glr_examples_built_preprocessing_susceptibility_correction_sucor_fmri.py`
+for a Python walkthrough on BOLD5000 data (``dipy_fetch bold5000_fmri``).
 Give the fieldmap pair and the BOLD series. The PE polarity of the BOLD series
 (``plus`` if it matches the first input) is read from the sidecars, ``plus``
 without them, unless given::
