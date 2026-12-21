@@ -12,7 +12,7 @@ import zipfile
 
 import pytest
 
-from dipy.data import SPHERE_FILES, fetch_qtab_dwi, get_fnames
+from dipy.data import SPHERE_FILES, fetch_bold5000_fmri, fetch_qtab_dwi, get_fnames
 import dipy.data.fetcher as fetcher
 from dipy.data.fetcher import (
     DIPY_MIRROR_URL,
@@ -465,4 +465,40 @@ def test_fetch_qtab_dwi_and_get_fnames(tmp_path, monkeypatch):
         tmp_path / "sub-0001_ses-01_dir-PA_run-01_dwi.nii.gz",
         tmp_path / "sub-0001_ses-01_dir-PA_run-01_dwi.bval",
         tmp_path / "sub-0001_ses-01_dir-PA_run-01_dwi.bvec",
+    )
+
+
+def test_fetch_bold5000_fmri_and_get_fnames(tmp_path, monkeypatch):
+    assert "bold5000_fmri" in FetchFlow.get_fetcher_datanames()
+
+    captured = {}
+
+    def fake_fetch_data(files, folder, **kwargs):
+        captured["files"] = files
+        captured["folder"] = folder
+        captured["kwargs"] = kwargs
+
+    monkeypatch.setattr(fetcher, "fetch_data", fake_fetch_data)
+    files, folder = fetch_bold5000_fmri()
+
+    assert Path(folder).name == "bold5000_fmri"
+    assert len(files) == 6
+    for stem in (
+        "sub-CSI1_ses-01_acq-PA_epi",
+        "sub-CSI1_ses-01_acq-spinechopf68_dir-AP_epi",
+        "sub-CSI1_ses-01_acq-spinechopf68_dir-PA_epi",
+    ):
+        for ext in (".nii.gz", ".json"):
+            key = f"{stem}{ext}"
+            assert key in files
+            url, md5 = files[key]
+            assert url.startswith("https://s3.amazonaws.com/openneuro.org/ds001499/")
+            assert len(md5) == 32
+
+    monkeypatch.setattr(fetcher, "fetch_bold5000_fmri", lambda: (files, tmp_path))
+    fnames = get_fnames(name="bold5000_fmri")
+    assert fnames == (
+        tmp_path / "sub-CSI1_ses-01_acq-PA_epi.nii.gz",
+        tmp_path / "sub-CSI1_ses-01_acq-spinechopf68_dir-AP_epi.nii.gz",
+        tmp_path / "sub-CSI1_ses-01_acq-spinechopf68_dir-PA_epi.nii.gz",
     )
