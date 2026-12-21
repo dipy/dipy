@@ -3,6 +3,7 @@
 import nibabel as nib
 import numpy as np
 
+from dipy.core.geometry import polygon_mask
 from dipy.io.utils import has_rgb_dtype, is_rgb_compatible_data, unpack_rgb_array
 from dipy.utils.logging import logger
 from dipy.utils.optpkg import optional_package
@@ -122,6 +123,18 @@ def create_image_visualization(
         colormap=colormap,
         sync_callabck=sync_callabck,
     )
+
+
+def _lift(polygon, axis, position):
+    """Place a 2D polygon in voxel space on the plane ``axis == position``.
+
+    The polygon coordinates run along the two other axes in cyclic order, so
+    that their cross product points along ``+axis``.
+    """
+    points = np.empty((len(polygon), 3))
+    points[:, [(axis + 1) % 3, (axis + 2) % 3]] = polygon
+    points[:, axis] = position
+    return points
 
 
 class Image3D(Visualization):
@@ -250,6 +263,8 @@ class Image3D(Visualization):
         self.colormap = colormap
         self._picked_voxel = None
         self._picked_intensity = None
+        self._draw_callbacks = None
+        self._stroke = None
         self._slice_visibility = [True, True, True]
         self._synchronize = True
         self._sync_callabck = sync_callabck
@@ -270,6 +285,87 @@ class Image3D(Visualization):
         voxel = info["index"]
         self._picked_voxel = voxel
         self._picked_intensity = self.active_volume[voxel]
+
+    def start_roi_drawing(self, on_preview, on_done):
+        """Turn left-button strokes on a slice into ROIs.
+
+        Parameters
+        ----------
+        on_preview : callable
+            Called with the world segment ``(2, 3)`` from the last stroke point
+            back to the first while the stroke is drawn, then with None once it
+            ends.
+        on_done : callable
+            Called as ``on_done(image, mask, outline)`` when a stroke ends.
+            ``mask`` is a uint8 volume marking the voxels of the slice inside
+            the closed stroke, ``outline`` the world polygon ``(N, 3)``.
+        """
+        self._draw_callbacks = (on_preview, on_done)
+
+    def stop_roi_drawing(self):
+        """Stop turning strokes into ROIs."""
+        self._draw_callbacks = None
+        self._stroke = None
+
+    def _draw_stroke(self, event):
+        """Collect pointer events of a stroke and finish it on release.
+
+        The pointer is not captured, so the events still bubble to the canvas,
+        where fury's drawing mode draws the stroke itself.
+
+        Parameters
+        ----------
+        event : PointerEvent
+            Pointer event of one slice plane; the plane is the event target.
+        """
+        if self._draw_callbacks is None:
+            return
+        if event.type == "pointer_up":
+            self.finish_roi_stroke()
+            return
+        if event.type == "pointer_down":
+            if event.button != 1:
+                return
+            axis = self._slicer.children.index(event.target)
+            self._stroke = (axis, event.pick_info["index"][axis], [])
+        elif self._stroke is None:
+            return
+        axis, index, points = self._stroke
+        on_preview = self._draw_callbacks[0]
+        affine = np.eye(4) if self.affine is None else self.affine
+        info = event.pick_info
+        if info.get("world_object") is event.target and "index" in info:
+            voxel = np.add(info["index"], info["voxel_coord"])
+            points.append(voxel[[(axis + 1) % 3, (axis + 2) % 3]])
+        if len(points) > 1:
+            closing = _lift(np.asarray([points[-1], points[0]]), axis, index)
+            on_preview(closing @ affine[:3, :3].T + affine[:3, 3])
+
+    def finish_roi_stroke(self):
+        """End the stroke in progress and report the ROI it closes, if any.
+
+        Does nothing when no stroke is in progress, so it can be called on every
+        pointer release, also when the pointer left the slice.
+        """
+        if self._stroke is None:
+            return
+        axis, index, points = self._stroke
+        on_preview, on_done = self._draw_callbacks
+        affine = np.eye(4) if self.affine is None else self.affine
+        self._stroke = None
+        on_preview(None)
+        polygon = np.asarray(points)
+        keep = np.any(polygon != np.roll(polygon, 1, axis=0), axis=1)
+        polygon = polygon[keep]
+        if len(polygon) < 3:
+            return
+        mask = np.zeros(self.dwi.shape[:3], dtype=np.uint8)
+        plane = np.moveaxis(mask, [(axis + 1) % 3, (axis + 2) % 3, axis], [0, 1, 2])
+        plane[..., index] = polygon_mask(polygon, plane.shape[:2])
+        if not mask.any():
+            return
+        outline = _lift(polygon, axis, index) @ affine[:3, :3].T + affine[:3, 3]
+        on_done(self, mask, outline)
 
     def _create_slicer_actor(self):
         """Create the volume-slicer actor for the active volume.
@@ -297,6 +393,10 @@ class Image3D(Visualization):
         else:
             self.state = np.clip(self.state, self.bounds[0], self.bounds[1])
         self._slicer.add_event_handler(self._pick_voxel, "pointer_down")
+        for plane in self._slicer.children:
+            plane.add_event_handler(
+                self._draw_stroke, "pointer_down", "pointer_move", "pointer_up"
+            )
         self._apply_slice_position()
         self._apply_slice_visibility()
         self.render()

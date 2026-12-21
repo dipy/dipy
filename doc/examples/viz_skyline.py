@@ -25,6 +25,8 @@ Skyline is DIPY's interactive visualization system that allows you to:
 - **Render ODF glyphs from spherical harmonics (SH) coefficients (new
   compared to Horizon)**
 - Display ROIs and brain surfaces (cortical meshes)
+- Draw free-hand ROIs on image slices with the pencil button of the sidebar
+  (hold the left mouse button and release to close the outline)
 - **Keep slices synchronized across images, peaks and ODFs (new compared to
   Horizon)**
 - Save offscreen snapshots of your visualizations

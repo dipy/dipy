@@ -674,3 +674,98 @@ def test_image3d_slice_slider_value_maps_to_world_state():
 
     npt.assert_allclose(image.state, (18.0, 22.0, 45.0))
     npt.assert_allclose(displayed_state, slider_state)
+
+
+SCALED_AFFINE = np.array(
+    [[2.0, 0, 0, 10], [0, 3.0, 0, 20], [0, 0, 4.0, 30], [0, 0, 0, 1]]
+)
+
+
+def _drawing_image(affine=AFFINE):
+    done, previews = [], []
+    image = Image3D("vol.nii.gz", _volume(), affine=affine)
+    image.start_roi_drawing(
+        on_preview=previews.append,
+        on_done=lambda *result: done.append(result),
+    )
+    return image, done, previews
+
+
+def test_image3d_stroke_yields_the_mask_and_outline(rectangle, draw_stroke):
+    image, done, previews = _drawing_image(SCALED_AFFINE)
+
+    draw_stroke(image, rectangle)
+
+    ((source, mask, outline),) = done
+    assert source is image
+    assert mask.shape == SHAPE
+    assert mask.sum() == 6
+    assert mask[2:5, 2:4, 4].all()
+    npt.assert_allclose(outline[:, 2], 30 + 4 * 4)
+    npt.assert_allclose(outline[:, 0], 10 + 2 * rectangle[:, 0])
+    assert previews[-1] is None
+
+
+@pytest.mark.parametrize("axis", [0, 1, 2])
+def test_image3d_stroke_fills_the_voxels_of_its_slice(axis, rectangle, draw_stroke):
+    image, done, _ = _drawing_image()
+    u_axis, v_axis = (axis + 1) % 3, (axis + 2) % 3
+    expected = np.zeros(SHAPE, dtype=bool)
+    for u in (2, 3, 4):
+        for v in (2, 3):
+            voxel = [0, 0, 0]
+            voxel[axis], voxel[u_axis], voxel[v_axis] = 3, u, v
+            expected[tuple(voxel)] = True
+
+    draw_stroke(image, rectangle, axis=axis, index=3)
+
+    npt.assert_array_equal(done[0][1], expected)
+
+
+def test_image3d_preview_is_the_segment_closing_the_stroke(rectangle, draw_stroke):
+    image, _, previews = _drawing_image(SCALED_AFFINE)
+
+    draw_stroke(image, rectangle)
+
+    assert previews[-1] is None
+    for preview, last in zip(previews[:-1], rectangle[1:]):
+        expected = [[*last, 4], [*rectangle[0], 4]]
+        npt.assert_allclose(preview, np.array(expected) * [2, 3, 4] + [10, 20, 30])
+
+
+def test_image3d_stroke_skips_points_off_the_slice(rectangle, draw_stroke):
+    image, done, _ = _drawing_image()
+
+    draw_stroke(image, [rectangle[0], None, *rectangle[1:]])
+
+    assert done[0][1].sum() == 6
+
+
+@pytest.mark.parametrize(
+    "points",
+    [
+        [[1.5, 1.5], [4.5, 1.5]],
+        [[1.0, 1.0], [2.0, 2.0], [3.0, 3.0]],
+        [[1.1, 1.1], [1.4, 1.1], [1.4, 1.4]],
+    ],
+    ids=["two", "line", "between_voxel_centres"],
+)
+def test_image3d_degenerate_stroke_makes_no_roi(points, draw_stroke):
+    image, done, previews = _drawing_image()
+
+    draw_stroke(image, points)
+
+    assert done == []
+    assert previews[-1] is None
+
+
+def test_image3d_ignores_strokes_unless_drawing_is_on(rectangle, draw_stroke):
+    image = Image3D("vol.nii.gz", _volume(), affine=AFFINE)
+    done = []
+
+    draw_stroke(image, rectangle)
+    image.start_roi_drawing(on_preview=lambda points: None, on_done=done.append)
+    image.stop_roi_drawing()
+    draw_stroke(image, rectangle)
+
+    assert done == []
