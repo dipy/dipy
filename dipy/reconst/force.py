@@ -776,7 +776,7 @@ class FORCEModel(ReconstModel):
         FORCE (FORward matching for Complex microstructure Estimation) model
         :footcite:p:`Shah2026`.
 
-        FORCE is a forward modeling paradigm that reframes how diffusion data
+        FORCE is a forward matching paradigm that reframes how diffusion data
         is analyzed. Instead of inverting the measured signal, FORCE simulates
         a large set of biologically plausible intra-voxel fiber configurations
         and tissue compositions. It then identifies the best-matching simulation
