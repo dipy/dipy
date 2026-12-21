@@ -49,6 +49,7 @@ from dipy.reconst.dti import (
     mode as get_mode,
     radial_diffusivity,
 )
+from dipy.reconst.force import MICRO_PARAMS, FORCEModel, force_peaks
 from dipy.reconst.forecast import ForecastModel
 from dipy.reconst.fwdti import FreeWaterTensorModel, common_fit_methods
 from dipy.reconst.gqi import GeneralizedQSamplingModel
@@ -72,9 +73,10 @@ from dipy.reconst.shm import (
     sph_harm_lookup,
 )
 from dipy.segment.tissue import TissueClassifierHMRF
-from dipy.sims.force import DEFAULT_FORCE_SEED
+from dipy.sims.force import DEFAULT_FORCE_SEED, get_default_diffusivity_config
 from dipy.utils.deprecator import deprecated_params, warning_for_keywords
 from dipy.utils.logging import logger
+from dipy.utils.optpkg import optional_package
 from dipy.workflows.workflow import Workflow
 
 
@@ -3667,10 +3669,6 @@ class ReconstForceFlow(Workflow):
         .. footbibliography::
 
         """
-        from dipy.reconst.force import MICRO_PARAMS, FORCEModel
-        from dipy.sims.force import get_default_diffusivity_config
-        from dipy.utils.optpkg import optional_package
-
         use_posterior = not use_exact
         save_metrics = save_metrics or []
 
@@ -3798,8 +3796,6 @@ class ReconstForceFlow(Workflow):
                 n_jobs=-1,
                 verbose=verbose,
             )
-            from dipy.io.peaks import save_pam
-            from dipy.reconst.force import force_peaks
 
             logger.info("Extracting peaks...")
             res_peaks = force_peaks(force_fit, mask=mask)
@@ -4117,7 +4113,6 @@ class ReconstOdffpFlow(Workflow):
         .. footbibliography::
 
         """
-        from dipy.utils.optpkg import optional_package
 
         def _as_interval(name, value):
             values = tuple(float(v) for v in value)
