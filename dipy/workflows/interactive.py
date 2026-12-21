@@ -209,7 +209,7 @@ RECONSTRUCTION_METHODS = {
     "force": ReconMethod(
         "force",
         "FORCE",
-        "FORward modeling for Complex microstructure Estimation ",
+        "FORward matching for Complex microstructure Estimation",
         2,
         "all data",
     ),
