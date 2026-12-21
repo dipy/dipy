@@ -1228,6 +1228,8 @@ def _correct_volume(c, raw_v, pred_v, sc0_d, b0):
         Rotation of its b-vector (``_bvec_rotation``).
     mean_eddy : float
         Mean absolute eddy displacement, in voxels.
+    motion : ndarray, shape (4, 4)
+        Voxel transform from the output grid to the raw volume.
     """
     pe, affine, prealign = c["pe_axis"], c["affine"], c["prealign"]
     susc, grad = _context_fields(c)
@@ -1249,8 +1251,9 @@ def _correct_volume(c, raw_v, pred_v, sc0_d, b0):
     else:
         A_vox = prealign  # None: identity
     R = np.eye(3) if A_vox is None else _bvec_rotation(A_vox, affine)
+    motion = np.eye(4) if A_vox is None else A_vox
     if b0:  # no diffusion gradient, no eddy field
-        return _joint_resample(raw_v, susc, grad, A_vox, pe), R, 0.0
+        return _joint_resample(raw_v, susc, grad, A_vox, pe), R, 0.0, motion
     sc = _joint_resample(
         raw_v, susc, grad, A_vox, pe
     )  # rigid+susceptibility for eddy fit
@@ -1262,7 +1265,7 @@ def _correct_volume(c, raw_v, pred_v, sc0_d, b0):
     corrected_v = _joint_resample(
         raw_v, susc, grad, A_vox, pe, eddy=eddy_vol, eddy_grad=eddy_grad
     )
-    return corrected_v, R, float(np.abs(eddy_field).mean())
+    return corrected_v, R, float(np.abs(eddy_field).mean()), motion
 
 
 def _correct_volume_in_worker(v, *, sh=_POOL, ctx=_VOL_CTX):
@@ -1287,13 +1290,15 @@ def _correct_volume_in_worker(v, *, sh=_POOL, ctx=_VOL_CTX):
         Gradient-vector rotation matrix for volume ``v``.
     mean_u : float
         Mean absolute eddy displacement in voxels.
+    motion : ndarray, shape (4, 4)
+        Voxel transform from the output grid to the raw volume.
     """
     sc0_d = None if sh["sc0_d"] is None else sh["sc0_d"][v]
-    corrected_v, R, mean_u = _correct_volume(
+    corrected_v, R, mean_u, motion = _correct_volume(
         ctx, sh["series"][..., v], sh["pred"][v], sc0_d, ctx["is_b0"][v]
     )
     sh["corrected"][..., v] = corrected_v  # cast to float32 on assignment
-    return v, R, mean_u
+    return v, R, mean_u, motion
 
 
 def eddy_correct_series(
@@ -1375,7 +1380,9 @@ def eddy_correct_series(
     info : dict
         ``iter_updates`` (mean absolute eddy displacement of every round),
         ``hyper`` (fitted Gaussian-process parameters), ``timing``,
-        ``n_workers`` and ``field_model``.
+        ``n_workers``, ``field_model`` and ``affines``, shape (N, 4, 4): the
+        world transform of each volume from the corrected grid to the raw
+        series in the last round, as ``motion_correction`` returns them.
 
     See Also
     --------
@@ -1514,7 +1521,9 @@ def eddy_correct_series(
                         _correct_volume_in_worker(v, sh=state, ctx=ctx) for v in volumes
                     ]
             upd = 0.0
-            for v, R, mean_u in res:
+            affines = np.empty((N, 4, 4))
+            for v, R, mean_u, motion in res:
+                affines[v] = affine @ motion @ np.linalg.inv(affine)
                 if np.linalg.norm(bvecs[:, v]) > 1e-6:
                     bvecs_rot[:, v] = R @ bvecs[:, v]
                 upd += mean_u
@@ -1542,6 +1551,7 @@ def eddy_correct_series(
             _POOL_LOCK.release()
         blocks.release()
     info["hyper"] = hyper
+    info["affines"] = affines
     return corrected, bvecs_rot, info
 
 

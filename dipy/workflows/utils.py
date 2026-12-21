@@ -182,7 +182,7 @@ def _header_pe_axis(*, nifti_path):
 
 
 def resolve_phase_encoding_axis(*, pe_axis, pe_direction, nifti_paths):
-    """Resolve the phase-encoding axis of an opposite-PE pair and its source.
+    """Resolve the phase-encoding axis of an image or an opposite-PE pair.
 
     Checks in order: ``pe_direction``, ``pe_axis``, the JSON sidecars of the
     images, and their NIfTI headers. Sidecars that give both images the same
@@ -195,7 +195,7 @@ def resolve_phase_encoding_axis(*, pe_axis, pe_direction, nifti_paths):
     pe_direction : str or None
         BIDS ``PhaseEncodingDirection`` given by the user.
     nifti_paths : sequence of str or Path
-        The images of one opposite-PE pair.
+        One image, or the two images of an opposite-PE pair.
 
     Returns
     -------
@@ -216,11 +216,12 @@ def resolve_phase_encoding_axis(*, pe_axis, pe_direction, nifti_paths):
     sidecar_pe_axis : Read the phase-encoding axis from a JSON sidecar.
     """
     names = " and ".join(str(p) for p in nifti_paths)
-    plus_dir, minus_dir = (
+    directions = [
         sidecar_metadata(nifti_path=p).get("PhaseEncodingDirection")
         for p in nifti_paths
-    )
-    if plus_dir and plus_dir == minus_dir:
+    ]
+    plus_dir = directions[0]
+    if len(directions) == 2 and plus_dir and plus_dir == directions[1]:
         raise ValueError(
             f"The sidecars of {names} give the same phase-encoding direction "
             f"{plus_dir!r}; SUCOR needs opposite polarities."

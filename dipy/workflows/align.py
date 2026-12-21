@@ -19,7 +19,7 @@ from dipy.align.sucor import (
     sucor,
     sucor_bold,
 )
-from dipy.align.sucor_eddy import eddy_correct_pair, mean_b0_pair
+from dipy.align.sucor_eddy import eddy_correct_pair, eddy_correct_series, mean_b0_pair
 from dipy.core.gradients import (
     gradient_table,
     mask_non_weighted_bvals,
@@ -2107,3 +2107,125 @@ class SUCORFlow(Workflow):
             f"Rotated b-vectors and b-values saved as {obvec_plus}, {obval_plus}, "
             f"{obvec_minus}, and {obval_minus}"
         )
+
+
+class EddyCorrectionFlow(Workflow):
+    """Eddy-current, motion and susceptibility correction of one DWI series."""
+
+    @classmethod
+    def get_short_name(cls):
+        """Short workflow name, ``'eddy'``."""
+        return "eddy"
+
+    def run(
+        self,
+        input_files,
+        bvalues_files,
+        bvectors_files,
+        *,
+        field_file=None,
+        field_units="mm",
+        pe_axis=None,
+        pe_direction=None,
+        eddy_iters=2,
+        num_processes=None,
+        out_dir="",
+        out_corrected="eddy_corrected.nii.gz",
+        out_bvecs="eddy_corrected.bvec",
+        out_bvals="eddy_corrected.bval",
+        out_affine="eddy_affine.txt",
+    ):
+        """Correct eddy currents, head motion and a susceptibility field.
+
+        Every volume is predicted from the others and corrected against its
+        prediction, for its eddy field, its rigid motion and the
+        susceptibility field together, in one interpolation
+        (:func:`dipy.align.sucor_eddy.eddy_correct_series`). The field can
+        come from ``dipy_correct_synb0_syn`` or ``dipy_correct_sucor``;
+        without one, only eddy currents and motion are corrected.
+
+        Parameters
+        ----------
+        input_files : string or Path
+            Path to the DWI series. This path may contain wildcards to
+            process multiple inputs at once.
+        bvalues_files : string or Path
+            Path to the b-values files.
+        bvectors_files : string or Path
+            Path to the b-vectors files.
+        field_file : string or Path, optional
+            Susceptibility field on the grid of the series: where each
+            corrected voxel reads the raw series, along the phase-encoding
+            axis, positive towards increasing voxel index.
+        field_units : string, optional
+            Units of ``field_file``: 'mm' (``dipy_correct_synb0_syn``) or
+            'voxels' (``dipy_correct_sucor``).
+        pe_axis : int, optional
+            Phase-encoding axis of the voxel array (0, 1 or 2). Without it
+            or ``pe_direction``, read from the BIDS JSON sidecar of the
+            series, then from its NIfTI header.
+        pe_direction : string, optional
+            Phase-encoding direction as BIDS writes it in
+            ``PhaseEncodingDirection``, such as 'j-'. Sets the axis in place
+            of ``pe_axis``.
+        eddy_iters : int, optional
+            Number of rounds in which every volume is predicted from the
+            others and corrected against its prediction.
+        num_processes : int, optional
+            Worker processes, one volume each. If None, as many as there are
+            usable CPUs.
+        out_dir : string or Path, optional
+            Output directory.
+        out_corrected : string, optional
+            Name of the corrected series.
+        out_bvecs : string, optional
+            Name of the b-vectors, rotated with their volume.
+        out_bvals : string, optional
+            Name of the b-values.
+        out_affine : string, optional
+            Name of the world transforms from the corrected grid to the raw
+            series, shape (4, 4, N), in the layout of ``dipy_correct_motion``.
+        """
+        if field_units not in ("mm", "voxels"):
+            raise ValueError(
+                f"field_units must be 'mm' or 'voxels', not {field_units!r}"
+            )
+        io_it = self.get_io_iterator()
+        for dwi, bval, bvec, ocorrected, obvecs, obvals, oaffine in io_it:
+            axis, source = resolve_phase_encoding_axis(
+                pe_axis=pe_axis, pe_direction=pe_direction, nifti_paths=[dwi]
+            )
+            logger.info(f"Phase-encoding axis {axis}, from {source}")
+            img = nib.load(dwi)
+            data = np.asarray(img.dataobj)
+            bvals, bvecs = read_bvals_bvecs(bval, bvec)
+            field = np.zeros(data.shape[:3])
+            if field_file:
+                field_img = nib.load(field_file)
+                _check_same_grid(img, field_img)
+                field = np.asarray(field_img.dataobj, dtype=np.float64)
+                if field_units == "mm":
+                    field = field / nib.affines.voxel_sizes(img.affine)[axis]
+
+            logger.info(f"Eddy-current and motion correction, {eddy_iters} rounds")
+            corrected, bvecs_rot, info = eddy_correct_series(
+                data,
+                bvals,
+                bvecs,
+                field,
+                axis,
+                affine=img.affine,
+                n_iter=eddy_iters,
+                num_processes=num_processes,
+                verbose=True,
+            )
+            save_nifti(ocorrected, corrected, img.affine)
+            np.savetxt(obvecs, bvecs_rot, fmt="%.8f")
+            np.savetxt(obvals, bvals[None], fmt="%g")
+            affines = np.moveaxis(info["affines"], 0, -1)
+            with open(oaffine, "w") as outfile:
+                outfile.write(f"# Array shape: {affines.shape}\n")
+                for affine_slice in affines:
+                    np.savetxt(outfile, affine_slice, fmt="%-12.6f")
+                    outfile.write("# New slice\n")
+            logger.info(f"Corrected series saved as {ocorrected}")
