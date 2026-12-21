@@ -3737,10 +3737,11 @@ def sucor(
 
     EPI images are displaced along the phase-encoding (PE) axis by the
     susceptibility-induced field, in opposite directions for opposite PE
-    polarities :footcite:p:`Chang1992`, :footcite:p:`Andersson2003`. The
-    displacement field is estimated from one PE+/PE- volume pair (the b0
-    pair in diffusion MRI, or a spin-echo fieldmap pair in fMRI), then
-    applied to every volume of the data with a mass-conserving pullback.
+    polarities :footcite:p:`Chang1992`, :footcite:p:`Andersson2003`. SUCOR
+    :footcite:p:`Chigurupati2026` estimates that displacement field from one
+    PE+/PE- volume pair (the b0 pair in diffusion MRI, or a spin-echo
+    fieldmap pair in fMRI), then applies it to every volume of the data with
+    a mass-conserving pullback.
 
     The field is kept invertible for both acquisitions,
     ``|du/dPE| <= 0.99``: it is projected onto that bound at the end of the
@@ -3903,7 +3904,8 @@ def sucor_bold(
     """Susceptibility distortion correction of an fMRI BOLD series.
 
     Estimates the displacement field from an opposite-PE spin-echo fieldmap
-    pair (``fmap_plus``, ``fmap_minus``) and applies it directly to ``bold``,
+    pair (``fmap_plus``, ``fmap_minus``) using SUCOR
+    :footcite:p:`Chigurupati2026` and applies it directly to ``bold``,
     handling readout-time rescaling, PE polarity (including the Stage-0 PE-
     frame field when ``bold_pe_direction='minus'``), and gradient-echo
     Jacobian handling in one call.
@@ -3965,6 +3967,10 @@ def sucor_bold(
     sucor : Estimate and apply a field to an opposite-PE EPI pair.
     apply_field : Apply a precomputed displacement field to additional data.
     rescale_field : Rescale a field for a different readout time.
+
+    References
+    ----------
+    .. footbibliography::
     """
     _check_interpolation(interpolation)
     if bold_pe_direction not in ("plus", "minus"):

@@ -12,12 +12,13 @@ the main magnetic field is inhomogeneous, most visibly near the sinuses and
 the ear canals. The displacement flips sign with the polarity of the PE
 gradient, so a pair of images acquired with opposite PE polarity
 ("blip-up"/"blip-down", for example AP and PA) determines the field
-:footcite:p:`Chang1992`, :footcite:p:`Andersson2003`. SUCOR estimates that
-field from one volume pair with column-wise optimal transport, an
-edge-preserving regularization and a refinement, after removing the rigid
-motion and the smooth intensity difference between the two acquisitions,
-and corrects the data with a mass-conserving pullback. The field is kept
-invertible for both acquisitions. See
+:footcite:p:`Chang1992`, :footcite:p:`Andersson2003`. SUCOR
+:footcite:p:`Chigurupati2026` estimates that field from one volume pair with
+column-wise optimal transport, an edge-preserving regularization and a
+refinement, after removing the rigid motion and the smooth intensity
+difference between the two acquisitions, and corrects the data with a
+mass-conserving pullback. The field is kept invertible for both acquisitions.
+See
 :ref:`sphx_glr_examples_built_preprocessing_susceptibility_correction_sucor.py`
 for a Python walkthrough on real data.
 
@@ -100,11 +101,13 @@ when the determinant of the image affine is positive. The volumes are corrected 
 Without an opposite-PE series
 -----------------------------
 
-``dipy_correct_eddy`` runs the same eddy-current and motion correction on a
-single series, with a susceptibility field estimated elsewhere, again in one
-interpolation. With a T1-weighted image, estimate the field with
-``dipy_correct_synb0_syn``, which saves it in mm along PE, then apply it with
-the eddy correction::
+``dipy_correct_eddy`` runs the same eddy-current and motion correction
+:footcite:p:`Chigurupati2026` on a single series, with a susceptibility field
+estimated elsewhere, again in one interpolation. With a T1-weighted image,
+estimate the field with ``dipy_correct_synb0_syn``
+:footcite:p:`Schilling2019`, :footcite:p:`Schilling2020`,
+:footcite:p:`Chigurupati2024`, which saves it in mm along PE, then apply it
+with the eddy correction::
 
     dipy_correct_synb0_syn dwi.nii.gz t1.nii.gz --pe_direction j- \
         --bvalues_files dwi.bval --out_dir synb0_output
