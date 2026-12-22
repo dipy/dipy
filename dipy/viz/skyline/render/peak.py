@@ -41,7 +41,6 @@ def create_peak_visualization(
     *,
     opacity=100,
     render_callback=None,
-    sync_callabck=None,
 ):
     """Create a peak visualization from loaded PAM data.
 
@@ -56,8 +55,6 @@ def create_peak_visualization(
         Initial opacity of the peak rendering, in percent ``[0, 100]``.
     render_callback : callable, optional
         Callback function to be called after rendering.
-    sync_callabck : callable, optional
-        Callback function to synchronize slice positions across visualizations.
 
     Returns
     -------
@@ -92,7 +89,6 @@ def create_peak_visualization(
         peak_values=peak_values,
         opacity=opacity,
         render_callback=render_callback,
-        sync_callabck=sync_callabck,
     )
 
 
@@ -116,8 +112,6 @@ class Peak3D(Visualization):
         slider is changed once in :meth:`render_widgets`.
     render_callback : callable, optional
         Callback used to request a render/update.
-    sync_callabck : callable, optional
-        Callback used to synchronize state across views.
     """
 
     def __init__(
@@ -129,7 +123,6 @@ class Peak3D(Visualization):
         peak_values=1.0,
         opacity=100,
         render_callback=None,
-        sync_callabck=None,
     ):
         """Initialize the peak-direction (PAM) vector-field slicer.
 
@@ -150,8 +143,6 @@ class Peak3D(Visualization):
             the Opacity slider is changed once in :meth:`render_widgets`.
         render_callback : callable, optional
             Callback used to request a render/update.
-        sync_callabck : callable, optional
-            Callback used to synchronize state across views.
         """
         self.peaks = peaks
         self.affine = affine
@@ -159,7 +150,6 @@ class Peak3D(Visualization):
         self._scale = 1.0
         self.opacity = opacity
         self._synchronize = True
-        self._sync_callabck = sync_callabck
         self._slice_visibility = [True, True, True]
         self._create_peak_actor()
         super().__init__(name, render_callback)
@@ -358,7 +348,10 @@ class Peak3D(Visualization):
             chunk.material.visibility = visibility
 
     def render_widgets(self):
-        """Draw the sync toggle, scale, opacity, and per-axis slice controls."""
+        """Draw the sync toggle, scale, opacity, and per-axis slice controls.
+
+        The slice controls are hidden while synchronized.
+        """
         changed, new = toggle_button(self._synchronize, label="Synchronize Slices")
         if changed:
             self._synchronize = new
@@ -391,6 +384,8 @@ class Peak3D(Visualization):
             self.apply_scene_op(self._set_opacity, self.opacity / 100.0)
 
         imgui.spacing()
+        if self._synchronize:
+            return
         axis_labels = ("X", "Y", "Z")
         slider_bounds = slice_slider_bounds(self.peaks.shape[:3], affine=self.affine)
         slider_state = slice_slider_values_from_state(self.state, affine=self.affine)
@@ -419,8 +414,6 @@ class Peak3D(Visualization):
                     slider_state, affine=self.affine
                 )
                 self.apply_scene_op(self._apply_cross_section_from_state)
-                if self._synchronize and self._sync_callabck is not None:
-                    self._sync_callabck(self, self.state)
             visibility[idx] = toggle
         if visibility != self._slice_visibility:
             self.set_slice_visibility(visibility)
