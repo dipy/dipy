@@ -1320,9 +1320,10 @@ def eddy_correct_series(
     """Eddy-current and motion correction of one diffusion series.
 
     Every volume is predicted from the others, corrected against its
-    prediction, and the two steps are repeated ``n_iter`` times. Each raw
-    volume is corrected for its eddy field, rigid motion and susceptibility
-    field in one composed interpolation with chain-rule Jacobian modulation.
+    prediction, and the two steps are repeated ``n_iter`` times
+    :footcite:p:`Chigurupati2026`. Each raw volume is corrected for its eddy
+    field, rigid motion and susceptibility field in one composed
+    interpolation with chain-rule Jacobian modulation.
 
     Parameters
     ----------
@@ -1388,6 +1389,10 @@ def eddy_correct_series(
     --------
     eddy_correct_pair : Correct an opposite-PE pair of diffusion series.
     dipy.align.sucor.sucor : Estimate the susceptibility displacement field.
+
+    References
+    ----------
+    .. footbibliography::
     """
     n_workers = num_processes
     series = np.asarray(series)  # volumes go to float64 one at a time
@@ -1611,11 +1616,11 @@ def eddy_correct_pair(
 ):
     """Eddy-current, motion and susceptibility correction of an opposite-PE pair.
 
-    Runs :func:`eddy_correct_series` on each series. The PE- series is
-    corrected with the field in its own frame, along the PE axis it was
-    acquired with, and the motion between the two acquisitions
-    (``minus_affine``) is part of the same interpolation, so both corrected
-    series are on the PE+ grid.
+    Runs :func:`eddy_correct_series` :footcite:p:`Chigurupati2026` on each
+    series. The PE- series is corrected with the field in its own frame,
+    along the PE axis it was acquired with, and the motion between the two
+    acquisitions (``minus_affine``) is part of the same interpolation, so
+    both corrected series are on the PE+ grid.
 
     Parameters
     ----------
@@ -1668,6 +1673,10 @@ def eddy_correct_pair(
     eddy_correct_series : Correct a single diffusion series given a field.
     mean_b0_pair : Compute mean b0 volumes for an opposite-PE pair.
     dipy.align.sucor.sucor : Estimate the susceptibility displacement field.
+
+    References
+    ----------
+    .. footbibliography::
     """
     plus_full, minus_full = np.asarray(data_plus), np.asarray(data_minus)
     field = np.asarray(field)

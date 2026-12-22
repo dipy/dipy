@@ -136,6 +136,8 @@ def test_every_cited_key_has_a_bibliography_entry(cli_name):
         ("dipy_fit_dti", "Batchelor", ""),
         ("dipy_fit_opdt", "Tristan-Vega", ""),
         ("dipy_fit_csa", "Aganj", "Tristan-Vega"),
+        ("dipy_correct_sucor", "Chigurupati", ""),
+        ("dipy_correct_eddy", "Chigurupati", ""),
     ],
 )
 def test_report_lists_references_of_the_stages_run(cli_name, present, absent):

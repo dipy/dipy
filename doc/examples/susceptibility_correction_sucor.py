@@ -13,15 +13,15 @@ polarity ("blip-up" and "blip-down", such as AP and PA) are distorted in
 opposite directions, and the field that explains both can be estimated from the
 pair :footcite:p:`Chang1992`, :footcite:p:`Andersson2003`.
 
-SUCOR estimates that field in closed form. Along every PE column, the two
-images are treated as 1-D mass distributions, and the displacement that maps
-both onto a common midpoint is given by optimal transport. The raw field is
-then regularized with an edge-preserving penalty, refined so that the two
-corrected images agree, and applied with a mass-conserving pullback, which
-moves signal back to where it belongs and undoes the pile-up. Before that,
-SUCOR removes the rigid head motion between the two acquisitions (which the
-shared-field model cannot represent) and the smooth intensity difference
-between them.
+SUCOR :footcite:p:`Chigurupati2026` estimates that field in closed form.
+Along every PE column, the two images are treated as 1-D mass distributions,
+and the displacement that maps both onto a common midpoint is given by optimal
+transport. The raw field is then regularized with an edge-preserving penalty,
+refined so that the two corrected images agree, and applied with a
+mass-conserving pullback, which moves signal back to where it belongs and
+undoes the pile-up. Before that, SUCOR removes the rigid head motion between
+the two acquisitions (which the shared-field model cannot represent) and the
+smooth intensity difference between them.
 
 Diffusion-weighted volumes also suffer from eddy-current distortions (driven by
 the diffusion gradients) and head motion across volumes.
