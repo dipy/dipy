@@ -57,6 +57,7 @@ from dipy.accel.parallel import available_ram
 from dipy.align import sucor_webgpu
 from dipy.align.sucor_kernels import (
     cdf_lines,
+    inverse_cdf_lines,
     ssd_grad,
     ssd_grad_motion,
     upsample_trilinear,
@@ -406,65 +407,11 @@ def _cdf_batch(rho):
     return cdf
 
 
-def _row_offsets(cdf_last):
-    """Compute strictly increasing row offsets for batched ``searchsorted``.
-
-    Parameters
-    ----------
-    cdf_last : ndarray, shape (N,)
-        Total mass (last CDF entry) of each PE line.
-
-    Returns
-    -------
-    ndarray, shape (N,), float64
-        Per-row offsets separating consecutive rows in the raveled CDF.
-    """
-    offsets = np.zeros(len(cdf_last), dtype=np.float64)
-    if len(cdf_last) > 1:
-        offsets[1:] = np.cumsum(cdf_last[:-1] + 1.0)
-    return offsets
-
-
-def _inverse_cdf_batch(cdf, masses, edges, eps, offsets):
-    """Evaluate the batched generalized inverse CDF via offset ``searchsorted``.
-
-    Parameters
-    ----------
-    cdf : ndarray, shape (N, n + 1)
-        Row-wise cumulative distribution functions.
-    masses : ndarray, shape (N, m)
-        Query cumulative masses per row.
-    edges : ndarray, shape (n + 1,)
-        Voxel-edge coordinates corresponding to columns of ``cdf``.
-    eps : float
-        Numerical floor avoiding division by zero in flat CDF segments.
-    offsets : ndarray, shape (N,)
-        Row offsets from :func:`_row_offsets`; passing the full-batch offsets
-        makes blocked execution bit-identical to unblocked execution.
-
-    Returns
-    -------
-    ndarray, shape (N, m), float64
-        Interpolated coordinate for each query mass.
-    """
-    N, n_plus_1 = cdf.shape
-    m = masses.shape[1]
-
-    masses = np.clip(masses, cdf[:, :1], cdf[:, -1:])
-
-    cdf_flat = (cdf + offsets[:, None]).ravel()
-    masses_flat = (masses + offsets[:, None]).ravel()
-
-    idx_r_flat = np.searchsorted(cdf_flat, masses_flat, side="right")
-    row_starts = (np.arange(N) * n_plus_1)[:, None]
-    idx_r = np.clip(idx_r_flat.reshape(N, m) - row_starts, 1, n_plus_1 - 1)
-    idx_l = idx_r - 1
-
-    rows = np.arange(N)[:, None]
-    m_l = cdf[rows, idx_l]
-    m_r = cdf[rows, idx_r]
-    w = (masses - m_l) / np.maximum(m_r - m_l, eps)
-    return edges[idx_l] + w * (edges[idx_r] - edges[idx_l])
+def _inverse_cdf_batch(cdf, masses, eps):
+    """Invert each PE line's CDF at the masses of an equal-mass CDF."""
+    out = np.empty_like(masses)
+    inverse_cdf_lines(cdf, masses, out, eps)
+    return out
 
 
 def _pushforward_batch(rho, mapped_edges, *, eps=1e-12):
@@ -775,10 +722,6 @@ def _column_ot(a_lines, b_lines, *, eps=1e-8, mass_floor_pct=1.0):
 def _column_ot_blocks(a_lines, b_lines, idx_v, ma_v, mb_v, mbar, line_conf, edges, eps):
     """Compute Stage-2 optimal-transport displacements on threaded line blocks.
 
-    Every operation is per line except the row offsets of
-    :func:`_inverse_cdf_batch`, which are computed across the entire batch
-    first so the result is independent of block boundaries and thread count.
-
     Parameters
     ----------
     a_lines, b_lines : ndarray, shape (N, n)
@@ -805,23 +748,15 @@ def _column_ot_blocks(a_lines, b_lines, idx_v, ma_v, mb_v, mbar, line_conf, edge
     cuts = _cuts(nv, nb)
     blocks = [slice(cuts[i], cuts[i + 1]) for i in range(nb) if cuts[i + 1] > cuts[i]]
 
-    def cdfs(sl):
+    def transport(sl):
         # both arms scaled to the line's mean mass, and their CDFs
         ra = a_lines[idx_v[sl]] * (mbar[sl] / np.maximum(ma_v[sl], eps))[:, None]
         rb = b_lines[idx_v[sl]] * (mbar[sl] / np.maximum(mb_v[sl], eps))[:, None]
-        return ra, rb, _cdf_batch(ra), _cdf_batch(rb)
+        fa, fb = _cdf_batch(ra), _cdf_batch(rb)
 
-    first = list(pool.map(cdfs, blocks))
-    off_a = _row_offsets(np.concatenate([f[2][:, -1] for f in first]))
-    off_b = _row_offsets(np.concatenate([f[3][:, -1] for f in first]))
-
-    def rest(k):
-        sl = blocks[k]
-        ra, rb, fa, fb = first[k]
-        oa, ob = off_a[sl], off_b[sl]
         # transport maps between the arms, and the density halfway along them
-        t_ab = _inverse_cdf_batch(fb, fa, edges, eps, ob)
-        t_ba = _inverse_cdf_batch(fa, fb, edges, eps, oa)
+        t_ab = _inverse_cdf_batch(fb, fa, eps)
+        t_ba = _inverse_cdf_batch(fa, fb, eps)
         edges_row = edges[None, :]
         rho_mid = 0.5 * (
             _pushforward_batch(ra, 0.5 * (edges_row + t_ab), eps=eps)
@@ -833,14 +768,14 @@ def _column_ot_blocks(a_lines, b_lines, idx_v, ma_v, mb_v, mbar, line_conf, edge
         # the field: half the difference of the maps from the midpoint to
         # each arm
         fm = _cdf_batch(rho_mid)
-        s_to_a = _inverse_cdf_batch(fa, fm, edges, eps, oa)
-        s_to_b = _inverse_cdf_batch(fb, fm, edges, eps, ob)
+        s_to_a = _inverse_cdf_batch(fa, fm, eps)
+        s_to_b = _inverse_cdf_batch(fb, fm, eps)
         u_edges = 0.5 * (s_to_a - s_to_b)
         u_centers = 0.5 * (u_edges[:, :-1] + u_edges[:, 1:])
         u_centers *= line_conf[idx_v[sl], None]
         return u_centers
 
-    return np.concatenate(list(pool.map(rest, range(len(blocks)))), axis=0)
+    return np.concatenate(list(pool.map(transport, blocks)), axis=0)
 
 
 # ============================================================================

@@ -2,8 +2,7 @@
 # cython: wraparound=False
 # cython: cdivision=True
 # cython: initializedcheck=False
-"""Line kernels of SUCOR's fluid refinement (Stages 0 and 4), and the
-resampling kernels of its eddy-current correction.
+"""Line kernels for SUCOR's transport, fluid refinement and eddy correction.
 
 Every kernel works on PE lines: rows of a C-contiguous (N, n) array, PE last.
 The lines are independent and the kernels release the GIL, so the caller runs
@@ -55,6 +54,41 @@ def cdf_lines(const real[:, ::1] img, real[:, ::1] cdf):
                 if v > 0:
                     acc += v
                 cdf[i, k + 1] = <real> acc
+
+
+def inverse_cdf_lines(const double[:, ::1] cdf, const double[:, ::1] masses,
+                      double[:, ::1] out, double eps):
+    """Invert each CDF independently on the unit-spaced voxel edges.
+
+    Parameters
+    ----------
+    cdf : array, shape (N, n + 1)
+        Cumulative masses at voxel edges, starting at zero.
+    masses : array, shape (N, n + 1)
+        Query CDF normalized to the same total mass per line.
+    out : array, shape (N, n + 1)
+        Output coordinates, with the first edge at -0.5.
+    eps : float
+        Denominator floor on flat segments.
+    """
+    cdef Py_ssize_t i, j, left, N = cdf.shape[0], n = cdf.shape[1] - 1
+    cdef double mass, width
+    _require(n >= 1 and masses.shape[0] == N and masses.shape[1] == n + 1
+             and out.shape[0] == N and out.shape[1] == n + 1,
+             "incompatible inverse CDF shapes")
+    with nogil:
+        for i in range(N):
+            left = 0
+            for j in range(n + 1):
+                mass = masses[i, j]
+                # The two totals agree by construction but can round apart.
+                if mass == masses[i, n] or mass > cdf[i, n]:
+                    mass = cdf[i, n]
+                # Advance through ties as in searchsorted(side="right").
+                while left < n - 1 and cdf[i, left + 1] <= mass:
+                    left += 1
+                width = max(cdf[i, left + 1] - cdf[i, left], eps)
+                out[i, j] = left - 0.5 + (mass - cdf[i, left]) / width
 
 
 cdef inline real _edge_displacement(const real* u, Py_ssize_t e,
