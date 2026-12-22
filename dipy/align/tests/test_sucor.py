@@ -256,15 +256,16 @@ def test_fold_projection_bounds_the_pe_gradient(rng=None):
     assert_allclose(cut.mean(-1), u.mean(-1), atol=1e-5)
 
 
-def test_column_ot_is_independent_of_line_order():
-    """A preceding line must not change how ties in an empty tail resolve."""
+def test_column_ot_empty_tails():
+    """Empty tails should respect both line reordering and PE reversal."""
     a = np.array([[1, 0, 0, 0, 0], [4, 4, 4, 4, 4], [1, 1, 0, 0, 0]], dtype=float)
     b = a.copy()
     b[-1] = [0, 1, 6, 0, 0]
     field, _, _ = sc._column_ot(a, b)
     reversed_field, _, _ = sc._column_ot(a[::-1], b[::-1])
     assert_array_equal(field, reversed_field[::-1])
-    assert_equal(field[-1, -1], 0.0)
+    flipped, _, _ = sc._column_ot(a[:, ::-1], b[:, ::-1])
+    assert_allclose(field, -flipped[:, ::-1], rtol=0, atol=1e-15)
 
 
 def test_column_ot_recovers_a_uniform_shift():

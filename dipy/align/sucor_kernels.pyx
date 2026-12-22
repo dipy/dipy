@@ -60,6 +60,9 @@ def inverse_cdf_lines(const double[:, ::1] cdf, const double[:, ::1] masses,
                       double[:, ::1] out, double eps):
     """Invert each CDF independently on the unit-spaced voxel edges.
 
+    Map zero and total mass to the first and last edges of the signal.
+    Interior ties use the right edge of the plateau.
+
     Parameters
     ----------
     cdf : array, shape (N, n + 1)
@@ -71,24 +74,28 @@ def inverse_cdf_lines(const double[:, ::1] cdf, const double[:, ::1] masses,
     eps : float
         Denominator floor on flat segments.
     """
-    cdef Py_ssize_t i, j, left, N = cdf.shape[0], n = cdf.shape[1] - 1
-    cdef double mass, width
+    cdef Py_ssize_t i, j, k, left, N = cdf.shape[0], n = cdf.shape[1] - 1
+    cdef double mass, total, width
     _require(n >= 1 and masses.shape[0] == N and masses.shape[1] == n + 1
              and out.shape[0] == N and out.shape[1] == n + 1,
              "incompatible inverse CDF shapes")
     with nogil:
         for i in range(N):
             left = 0
+            total = cdf[i, n]
             for j in range(n + 1):
                 mass = masses[i, j]
                 # The two totals agree by construction but can round apart.
-                if mass == masses[i, n] or mass > cdf[i, n]:
-                    mass = cdf[i, n]
-                # Advance through ties as in searchsorted(side="right").
+                if mass == masses[i, n] or mass >= total:
+                    break
                 while left < n - 1 and cdf[i, left + 1] <= mass:
                     left += 1
                 width = max(cdf[i, left + 1] - cdf[i, left], eps)
                 out[i, j] = left - 0.5 + (mass - cdf[i, left]) / width
+            while left < n and cdf[i, left] < total:
+                left += 1
+            for k in range(j, n + 1):
+                out[i, k] = left - 0.5
 
 
 cdef inline real _edge_displacement(const real* u, Py_ssize_t e,
