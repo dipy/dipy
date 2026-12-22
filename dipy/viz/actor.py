@@ -4,10 +4,10 @@ import numpy as np
 
 from dipy.data import get_sphere
 from dipy.reconst.shm import (
+    SH_BASIS_PARAMS,
     calculate_max_order,
-    real_sh_descoteaux,
-    real_sh_tournier,
     sf_to_sh,
+    sph_harm_lookup,
 )
 from dipy.utils.optpkg import optional_package
 from dipy.viz.skyline.io import _validate_sh_basis
@@ -23,13 +23,7 @@ else:
     PointerEvent = apply_transformation = fury
 
 
-_SH_BASIS_FUNCTIONS = {
-    "descoteaux07": (real_sh_descoteaux, False),
-    "descoteaux07_legacy": (real_sh_descoteaux, True),
-    "tournier07": (real_sh_tournier, True),
-    "tournier19": (real_sh_tournier, False),
-    "standard": (real_sh_tournier, False),
-}
+_SH_BASIS_PARAMS = {**SH_BASIS_PARAMS, "standard": ("tournier07", False)}
 
 
 def _sh_abs_max(sh_coeffs, basis_type):
@@ -49,9 +43,9 @@ def _sh_abs_max(sh_coeffs, basis_type):
     """
     full_basis = basis_type == "standard"
     sh_order_max = calculate_max_order(sh_coeffs.shape[-1], full_basis=full_basis)
-    basis_function, legacy = _SH_BASIS_FUNCTIONS[basis_type]
+    family, legacy = _SH_BASIS_PARAMS[basis_type]
     sphere = get_sphere(name="repulsion724")
-    basis_matrix, _, _ = basis_function(
+    basis_matrix, _, _ = sph_harm_lookup[family](
         sh_order_max,
         sphere.theta,
         sphere.phi,

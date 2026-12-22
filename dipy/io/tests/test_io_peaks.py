@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import h5py
 import numpy as np
 import numpy.testing as npt
 
@@ -26,7 +27,6 @@ def generate_default_pam(rng):
     pam.peak_values = np.zeros((10, 10, 10, 5))
     pam.peak_indices = np.zeros((10, 10, 10, 5))
     pam.shm_coeff = np.zeros((10, 10, 10, 45))
-    pam.sh_basis = "descoteaux07_legacy"
     pam.sphere = default_sphere
     pam.B = np.zeros((45, default_sphere.vertices.shape[0]))
     pam.total_weight = 0.5
@@ -187,10 +187,30 @@ def test_io_peaks_sh_basis(tmp_path):
     )
 
     pam.shm_coeff = None
+    pam.sh_basis = "tournier19"
     save_pam(tmp_path / "no_sh.pam5", pam)
     loaded = load_pam(tmp_path / "no_sh.pam5")
     npt.assert_equal(loaded.shm_coeff, None)
     npt.assert_equal(loaded.sh_basis, None)
+
+
+@set_random_number_generator()
+def test_io_peaks_version(tmp_path, rng=None):
+    fname = tmp_path / "test.pam5"
+    pam = generate_default_pam(rng)
+    save_pam(fname, pam)
+    with h5py.File(fname, "r+") as f:
+        npt.assert_equal(f.attrs["version"], "0.0.2")
+        f.attrs["version"] = "0.0.1"
+        del f["pam"]["sh_basis"]
+
+    loaded = load_pam(fname)
+    npt.assert_array_equal(loaded.peak_dirs, pam.peak_dirs)
+    npt.assert_equal(loaded.sh_basis, None)
+
+    with h5py.File(fname, "r+") as f:
+        f.attrs["version"] = "0.0.3"
+    npt.assert_raises(OSError, load_pam, fname)
 
 
 def test_io_niftis_to_pam(tmp_path):

@@ -11,7 +11,7 @@ from dipy.io.peaks import load_pam
 from dipy.io.streamline import load_tractogram
 from dipy.io.surface import load_gifti, load_pial
 from dipy.io.utils import create_nifti_header, split_filename_extension
-from dipy.reconst.shm import calculate_max_order
+from dipy.reconst.shm import SH_BASIS_PARAMS, calculate_max_order
 from dipy.utils.logging import logger
 
 mni_2009c = {
@@ -30,7 +30,7 @@ mni_2009c = {
 EMERGENCY_REF = create_nifti_header(
     mni_2009c["affine"], mni_2009c["dims"], mni_2009c["vox_size"]
 )
-SH_BASES = ("descoteaux07", "descoteaux07_legacy", "tournier07", "tournier19")
+SH_BASES = tuple(SH_BASIS_PARAMS)
 
 
 def _validate_sh_basis(sh_basis):

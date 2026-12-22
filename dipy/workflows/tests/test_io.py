@@ -107,6 +107,7 @@ def test_io_info(tmp_path, caplog):
         io_info_flow.run(pam_fname)
 
     npt.assert_equal("PAM5 version" in caplog.text, True)
+    npt.assert_equal("0.0.2" in caplog.text, True)
     npt.assert_equal("Volume dimensions" in caplog.text, True)
     npt.assert_equal("Peaks per voxel" in caplog.text, True)
     npt.assert_equal("Affine matrix" in caplog.text, True)
@@ -800,7 +801,6 @@ def generate_random_pam():
     pam.peak_values = np.zeros((15, 15, 15, 5))
     pam.peak_indices = np.zeros((15, 15, 15, 5))
     pam.shm_coeff = np.zeros((15, 15, 15, 45))
-    pam.sh_basis = "descoteaux07_legacy"
     pam.sphere = default_sphere
     pam.B = np.zeros((45, default_sphere.vertices.shape[0]))
     pam.total_weight = 0.5

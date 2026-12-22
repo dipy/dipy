@@ -7,6 +7,7 @@ from dipy.core.sphere import Sphere
 from dipy.direction.peaks import PeaksAndMetrics, reshape_peaks_for_visualization
 from dipy.io.image import save_nifti
 from dipy.reconst.dti import quantize_evecs
+from dipy.reconst.shm import SH_BASIS_NAMES
 from dipy.utils.logging import logger
 
 
@@ -54,7 +55,7 @@ def load_pam(fname, *, verbose=False):
 
     version = f.attrs["version"]
 
-    if version != "0.0.1":
+    if version not in ("0.0.1", "0.0.2"):
         raise OSError(f"Incorrect PAM5 file version {version}")
 
     peak_dirs = pamh["peak_dirs"][:]
@@ -147,7 +148,7 @@ def save_pam(fname, pam, *, affine=None, verbose=False):
     f = h5py.File(fname, "w")
 
     group = f.create_group("pam")
-    f.attrs["version"] = "0.0.1"
+    f.attrs["version"] = "0.0.2"
 
     version_string = f.attrs["version"]
 
@@ -155,7 +156,7 @@ def save_pam(fname, pam, *, affine=None, verbose=False):
     shm_coeff = pam.shm_coeff if hasattr(pam, "shm_coeff") else None
     sh_basis = getattr(pam, "sh_basis", None)
     if shm_coeff is not None and sh_basis is None:
-        sh_basis = "descoteaux07_legacy"
+        sh_basis = SH_BASIS_NAMES["descoteaux07", True]
     odf = pam.odf if hasattr(pam, "odf") else None
     vertices = None
     if hasattr(pam, "sphere") and pam.sphere is not None:
@@ -166,7 +167,7 @@ def save_pam(fname, pam, *, affine=None, verbose=False):
     _safe_save(group, pam.peak_values, "peak_values")
     _safe_save(group, pam.peak_indices, "peak_indices")
     _safe_save(group, shm_coeff, "shm_coeff")
-    if sh_basis is not None:
+    if shm_coeff is not None:
         group.create_dataset("sh_basis", data=sh_basis)
     _safe_save(group, vertices, "sphere_vertices")
     _safe_save(group, pam.B, "B")
@@ -299,7 +300,8 @@ def niftis_to_pam(
     shm_coeff : array, optional
         Spherical harmonics coefficients.
     sh_basis : str, optional
-        Name of the spherical harmonics basis of ``shm_coeff``.
+        Name of the SH basis of ``shm_coeff``, a key of
+        ``dipy.reconst.shm.SH_BASIS_PARAMS``.
     sphere : `Sphere` class instance, optional
         The sphere providing discrete directions for evaluation.
     gfa : ndarray, optional
@@ -379,7 +381,8 @@ def tensor_to_pam(
     shm_coeff : array, optional
         Spherical harmonics coefficients.
     sh_basis : str, optional
-        Name of the spherical harmonics basis of ``shm_coeff``.
+        Name of the SH basis of ``shm_coeff``, a key of
+        ``dipy.reconst.shm.SH_BASIS_PARAMS``.
     sphere : `Sphere` class instance, optional
         The sphere providing discrete directions for evaluation.
     gfa : ndarray, optional

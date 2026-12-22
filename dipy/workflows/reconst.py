@@ -69,7 +69,6 @@ from dipy.reconst.shm import (
     normalize_data,
     order_from_ncoef,
     sf_to_sh,
-    sh_basis_name,
     smooth_pinv,
     sph_harm_lookup,
 )
@@ -339,7 +338,6 @@ class ReconstMAPMRIFlow(Workflow):
                 peak_values,
                 peak_indices,
                 shm_coeff=sf_to_sh(odf, sphere, sh_order_max=sh_order_max),
-                sh_basis=sh_basis_name(None),
                 odf=odf,
                 sphere=sphere,
             )

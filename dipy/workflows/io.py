@@ -8,6 +8,7 @@ import shutil
 import sys
 import warnings
 
+import h5py
 import nibabel as nib
 import numpy as np
 import trx.trx_file_memmap as tmm
@@ -773,9 +774,11 @@ class IoInfoFlow(Workflow):
                     len(max([item.value for item in PamPropertyName], key=len)) + 2
                 )
                 pam = load_pam(input_path)
+                with h5py.File(input_path, "r") as f:
+                    pam_version = f.attrs["version"]
                 _print_pam_information(
                     pam,
-                    "0.0.1",
+                    pam_version,
                     max(pam_property_length, stats_property_length) + len(tab),
                     tab,
                 )

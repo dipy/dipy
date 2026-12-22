@@ -790,6 +790,18 @@ def test_peaks_shm_coeff():
     assert_array_almost_equal(pam.odf, odf2)
     assert_equal(pam.sh_basis, "tournier07")
 
+    pam = peaks_from_model(
+        model,
+        data[None, :],
+        sphere,
+        0.5,
+        45,
+        return_sh=True,
+        sh_basis_type="tournier07",
+        legacy=False,
+    )
+    assert_equal(pam.sh_basis, "tournier19")
+
 
 @set_random_number_generator()
 def test_reshape_peaks_for_visualization(rng=None):

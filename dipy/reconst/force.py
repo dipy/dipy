@@ -17,7 +17,7 @@ from dipy.reconst._force_search import (
 )
 from dipy.reconst.base import ReconstFit, ReconstModel
 from dipy.reconst.multi_voxel import MultiVoxelFit, multi_voxel_fit
-from dipy.reconst.shm import sf_to_sh, sh_basis_name, sh_to_sf_matrix
+from dipy.reconst.shm import sf_to_sh, sh_to_sf_matrix
 from dipy.sims._force_core import (
     DEFAULT_THREE_FIBER_MIN_ANGLE,
     DEFAULT_TWO_FIBER_MIN_ANGLE,
@@ -1757,5 +1757,5 @@ def force_peaks(fitted_object, *, mask=None, sh_order=8):
         res_sh,
         None,
         None,
-        sh_basis_name(None) if res_sh is not None else None,
+        None,
     )

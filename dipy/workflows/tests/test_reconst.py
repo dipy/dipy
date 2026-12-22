@@ -463,48 +463,7 @@ def test_reconst_force_basic(monkeypatch, tmp_path):
     bvals, _ = read_bvals_bvecs(bval_path, bvec_path)
     n_gradients = len(bvals)
 
-    _patch_generate(monkeypatch, _make_fake_simulations(n_gradients))
-
-    flow = ReconstForceFlow()
-    flow.run(
-        str(data_path),
-        str(bval_path),
-        str(bvec_path),
-        str(mask_path),
-        n_neighbors=5,
-        engine="serial",
-        out_dir=str(tmp_path),
-    )
-
-    for metric in [
-        "fa",
-        "md",
-        "rd",
-        "wm_fraction",
-        "gm_fraction",
-        "csf_fraction",
-        "num_fibers",
-        "dispersion",
-        "nd",
-        "uncertainty",
-        "ambiguity",
-    ]:
-        out_path = flow.last_generated_outputs[f"out_{metric}"]
-        assert out_path.exists(), f"Missing output: {metric}"
-        data_arr = load_nifti_data(out_path)
-        npt.assert_equal(data_arr.shape, volume.shape[:3])
-        assert np.isfinite(data_arr).all(), f"Non-finite values in {metric}"
-
-
-def test_reconst_force_pam_sh_basis(monkeypatch, tmp_path):
-    """ReconstForceFlow saves SH coefficients and their basis in the PAM5 file."""
-    data_path, bval_path, bvec_path = get_fnames(name="small_64D")
-    volume, affine = load_nifti(data_path)
-    mask_path = tmp_path / "mask.nii.gz"
-    save_nifti(mask_path, np.ones(volume.shape[:3], dtype=np.uint8), affine)
-
-    bvals, _ = read_bvals_bvecs(bval_path, bvec_path)
-    sims = _make_fake_simulations(len(bvals))
+    sims = _make_fake_simulations(n_gradients)
     rng = np.random.default_rng(7)
     sims["odfs"] = rng.random((100, len(default_sphere.vertices))).astype(np.float32)
     _patch_generate(monkeypatch, sims)
@@ -525,6 +484,25 @@ def test_reconst_force_pam_sh_basis(monkeypatch, tmp_path):
             engine="serial",
             out_dir=str(tmp_path),
         )
+
+    for metric in [
+        "fa",
+        "md",
+        "rd",
+        "wm_fraction",
+        "gm_fraction",
+        "csf_fraction",
+        "num_fibers",
+        "dispersion",
+        "nd",
+        "uncertainty",
+        "ambiguity",
+    ]:
+        out_path = flow.last_generated_outputs[f"out_{metric}"]
+        assert out_path.exists(), f"Missing output: {metric}"
+        data_arr = load_nifti_data(out_path)
+        npt.assert_equal(data_arr.shape, volume.shape[:3])
+        assert np.isfinite(data_arr).all(), f"Non-finite values in {metric}"
 
     pam = load_pam(flow.last_generated_outputs["out_pam"])
     npt.assert_equal(pam.shm_coeff.shape[:3], volume.shape[:3])

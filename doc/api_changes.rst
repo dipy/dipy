@@ -226,11 +226,10 @@ DIPY 1.13.0 changes
   in every volume; all their parameters are zero. They used to get the parameters
   of an arbitrary library entry, because a zero signal matches every entry equally.
 
-- ``dipy.direction.peaks.peaks_from_model``, ``dipy.reconst.force.force_peaks`` and
-  ``dipy.reconst.odffp.odffp_peaks`` set the ``sh_basis`` attribute of the returned
-  ``PeaksAndMetrics`` to the name of the basis of ``shm_coeff``. The new
-  ``dipy.reconst.shm.sh_basis_name`` returns that name from a ``basis_type`` and
-  ``legacy`` pair.
+- ``dipy.direction.peaks.peaks_from_model`` sets the ``sh_basis`` attribute of the
+  returned ``PeaksAndMetrics`` to the name of the basis of ``shm_coeff``. The new
+  ``dipy.reconst.shm.SH_BASIS_PARAMS`` maps each name to its ``basis_type`` and
+  ``legacy`` pair, and ``SH_BASIS_NAMES`` maps them back.
 
 **Core**
 
@@ -297,13 +296,14 @@ DIPY 1.13.0 changes
   the SH basis of ``shm_coeff`` (``descoteaux07``, ``descoteaux07_legacy``,
   ``tournier07`` or ``tournier19``). ``load_pam`` returns it as the ``sh_basis``
   attribute, ``None`` for files without the key. ``dipy.io.peaks.niftis_to_pam``
-  gains the ``sh_basis`` keyword. The ``dipy_fit_*`` ODF workflows (CSA, CSD, DSI,
+  and ``dipy.io.peaks.tensor_to_pam`` gain the ``sh_basis`` keyword. The ``dipy_fit_*`` ODF workflows (CSA, CSD, DSI,
   FORCE, FORECAST, GQI, MAP-MRI, MSMT-CSD, ODF-FP, OPDT, Q-ball, RUMBA, SDT, SFM)
   set it in their ``.pam5`` output. ``dipy_fit_dti``, ``dipy_fit_dki``,
   ``dipy_fit_fwdti`` and ``dipy_niftis_to_pam`` have no SH coefficients, so their
   ``.pam5`` files have neither ``shm_coeff`` nor ``sh_basis``. ``save_pam`` saves
   ``descoteaux07_legacy`` as ``sh_basis`` when ``shm_coeff`` is set but ``sh_basis``
-  is not.
+  is not. The PAM5 file version is now ``0.0.2``. ``load_pam`` still reads ``0.0.1``
+  files; earlier DIPY releases cannot read ``0.0.2`` files.
 
 **Workflows / CLI**
 

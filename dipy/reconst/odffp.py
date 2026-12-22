@@ -1189,6 +1189,6 @@ def odffp_peaks(fit, *, sh_order_max=8, normalize_peaks=False):
     peaks.gfa = gfa_array.reshape(lead).astype(np.float32)
     peaks.qa = qa.reshape(lead + (n_peaks,)).astype(np.float32)
     peaks.shm_coeff = shm_coeff
-    peaks.sh_basis = "descoteaux07_legacy"
+    peaks.sh_basis = None
     peaks.sphere = half_sphere
     return peaks

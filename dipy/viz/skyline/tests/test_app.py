@@ -113,7 +113,7 @@ def _sh_input(name="odf"):
     return (_sh_coeffs(), AFFINE, name)
 
 
-def _pam5_with_sh_coeffs(path, coeffs, sh_basis="descoteaux07"):
+def _pam5_with_sh_coeffs(path, coeffs):
     n_vertices = default_sphere.vertices.shape[0]
     pam = PeaksAndMetrics()
     pam.affine = AFFINE
@@ -122,7 +122,6 @@ def _pam5_with_sh_coeffs(path, coeffs, sh_basis="descoteaux07"):
     pam.peak_values = np.ones((2, 2, 2, 5), dtype=np.float32)
     pam.peak_indices = np.zeros((2, 2, 2, 5), dtype=np.int32)
     pam.shm_coeff = coeffs
-    pam.sh_basis = sh_basis
     pam.sphere = default_sphere
     pam.B = np.zeros((coeffs.shape[-1], n_vertices), dtype=np.float32)
     pam.total_weight = 0.5
@@ -1282,7 +1281,7 @@ def test_skyline_from_files_preserves_odf_source_basis(
     coeffs = np.tile(np.array(vector, dtype=np.float32), (2, 2, 2, 1))
     path = tmp_path / (sh_basis + extension)
     if extension == ".pam5":
-        _pam5_with_sh_coeffs(path, coeffs, sh_basis)
+        _pam5_with_sh_coeffs(path, coeffs)
         saved_coeffs = load_pam(str(path)).shm_coeff
     else:
         save_nifti(str(path), coeffs, AFFINE)

@@ -29,7 +29,7 @@ from dipy.reconst.shm import CsaOdfModel
 # .. code-block:: text
 #
 #     file.pam5  (HDF5)
-#     |-- @version = "0.0.1"              <- file-level attribute
+#     |-- @version = "0.0.2"              <- file-level attribute
 #     +-- pam/                            <- HDF5 group
 #         |-- peak_dirs       (X,Y,Z,N,3)   float64  REQUIRED
 #         |-- peak_values     (X,Y,Z,N)     float64  REQUIRED
@@ -37,6 +37,7 @@ from dipy.reconst.shm import CsaOdfModel
 #         |-- affine          (4,4)          float64
 #         |-- sphere_vertices (M,3)         float64
 #         |-- shm_coeff       (X,Y,Z,K)     float64
+#         |-- sh_basis        ()            str
 #         |-- B               (K,M)         float64
 #         |-- gfa             (X,Y,Z)       float64
 #         |-- qa              (X,Y,Z,N)     float64
@@ -46,7 +47,9 @@ from dipy.reconst.shm import CsaOdfModel
 #
 # X, Y, Z are spatial dimensions, N is the number of peaks per voxel
 # (default 5), M is the number of sphere vertices, and K is the number
-# of spherical harmonics coefficients.
+# of spherical harmonics coefficients. ``sh_basis`` names the basis of
+# ``shm_coeff``: ``descoteaux07``, ``descoteaux07_legacy``, ``tournier07``
+# or ``tournier19``.
 #
 # Only ``peak_dirs``, ``peak_values``, and ``peak_indices`` are
 # required. Everything else is optional and will be ``None`` when not

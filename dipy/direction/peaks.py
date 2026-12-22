@@ -21,7 +21,7 @@ from dipy.reconst.recspeed import (
     remove_similar_vertices,
     search_descending,
 )
-from dipy.reconst.shm import sh_basis_name, sh_to_sf_matrix
+from dipy.reconst.shm import SH_BASIS_NAMES, sh_to_sf_matrix
 from dipy.utils.deprecator import deprecated_params, warning_for_keywords
 
 
@@ -450,7 +450,8 @@ def peaks_from_model(
         Maximum number of peaks found (default 5 peaks).
     B : ndarray, optional
         Matrix that transforms spherical harmonics to spherical function
-        ``sf = np.dot(sh, B)``.
+        ``sf = np.dot(sh, B)``. Must use the basis set by ``sh_basis_type`` and
+        ``legacy``.
     invB : ndarray, optional
         Inverse of B.
     parallel: bool
@@ -588,7 +589,7 @@ def peaks_from_model(
         shm_coeff if return_sh else None,
         B if return_sh else None,
         odf_array if return_odf else None,
-        sh_basis_name(sh_basis_type, legacy=legacy) if return_sh else None,
+        SH_BASIS_NAMES[sh_basis_type or "descoteaux07", legacy] if return_sh else None,
     )
 
 
