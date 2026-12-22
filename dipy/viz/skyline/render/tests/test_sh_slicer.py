@@ -200,7 +200,7 @@ def test_sh_to_fury_standard_preserves_signed_minimum(dtype, basis_type):
 
 
 @pytest.mark.parametrize("basis_type", ["descoteaux", "unknown"])
-def test_sh_slicer_logs_unknown_basis_and_uses_descoteaux(basis_type, caplog):
+def test_sh_slicer_logs_unknown_basis_and_uses_the_default(basis_type, caplog):
     coeffs = np.tile(np.array([4, 0, 0.2, 0, -0.1, 0], dtype=np.float32), (2, 2, 2, 1))
     with caplog.at_level(logging.ERROR):
         slicer = SHSlicer(coeffs, basis_type=basis_type)
@@ -210,9 +210,9 @@ def test_sh_slicer_logs_unknown_basis_and_uses_descoteaux(basis_type, caplog):
         (np.sin(theta) * np.cos(phi), np.sin(theta) * np.sin(phi), np.cos(theta))
     )
     destination = create_sh_basis_matrix(vertices, 2)
-    source, _, _ = real_sh_descoteaux(2, theta, phi, legacy=False)
+    source = _source_basis("descoteaux07_legacy", 2, theta, phi)
     npt.assert_allclose(slicer.coeffs_4d @ destination.T, coeffs @ source.T, atol=1e-6)
-    assert slicer.input_basis_type == "descoteaux07"
+    assert slicer.input_basis_type == "descoteaux07_legacy"
     assert slicer.basis_type == "standard"
     assert any(
         record.levelno == logging.ERROR and basis_type in record.getMessage()
@@ -342,6 +342,86 @@ def test_sh_glyph_actor_is_the_slicer_group():
 
     assert glyph.actor is glyph._slicer.actor
     assert glyph._slicer._glyph_actor is not None
+
+
+@pytest.mark.parametrize("basis_type", SOURCE_BASES)
+def test_sh_glyph_set_input_basis_reinterprets_the_coefficients(basis_type):
+    vector = np.array([4, 0, 0.2, 0, -0.1, 0], dtype=np.float32)
+    theta = np.array([0.41, 0.9, 1.37])
+    phi = np.array([0.23, 1.11, 2.29])
+    vertices = np.column_stack(
+        (np.sin(theta) * np.cos(phi), np.sin(theta) * np.sin(phi), np.cos(theta))
+    )
+    glyph = create_shm_visualization(
+        (np.tile(vector, (2, 2, 2, 1)), np.eye(4), "odf.pam5", "tournier19"), 0
+    )
+
+    glyph.set_input_basis(basis_type)
+
+    expected = vector @ _source_basis(basis_type, 2, theta, phi).T
+    npt.assert_allclose(
+        glyph._slicer.coeffs_4d @ create_sh_basis_matrix(vertices, 2).T,
+        np.broadcast_to(expected, (2, 2, 2, 3)),
+        atol=1e-6,
+        rtol=1e-5,
+    )
+    assert glyph._slicer.input_basis_type == basis_type
+    assert f"Input SH basis: {basis_type}" in glyph._info.splitlines()
+
+
+def test_sh_glyph_set_input_basis_keeps_slices_scale_and_opacity():
+    glyph = _glyph(opacity=40)
+    glyph.update_state(np.array([2.0, 1.0, 3.0]))
+    glyph.set_slice_visibility([False, True, True])
+    glyph._slicer.set_scale(3.0)
+    previous_actor = glyph._slicer._glyph_actor
+
+    glyph.set_input_basis("tournier19")
+
+    material = _material(glyph)
+    assert glyph._slicer._glyph_actor is not previous_actor
+    assert len(glyph.actor.children) == 1
+    assert glyph.actor.children[0] is glyph._slicer._glyph_actor
+    assert (material.active_slice_x, material.active_slice_y) == (2.0, 1.0)
+    assert material.active_slice_z == 3.0
+    assert (material.vis_x, material.vis_y, material.vis_z) == (0, 1, 1)
+    assert material.scale == pytest.approx(3.0)
+    assert material.opacity == pytest.approx(0.4)
+    assert material.alpha_mode == "blend"
+
+
+def test_sh_glyph_set_input_basis_logs_unknown_basis_and_uses_the_default(caplog):
+    glyph = _glyph(basis_type="tournier19")
+
+    with caplog.at_level(logging.ERROR):
+        glyph.set_input_basis("mrtrix")
+
+    assert glyph._slicer.input_basis_type == "descoteaux07_legacy"
+    assert any(
+        record.levelno == logging.ERROR and "mrtrix" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_sh_glyph_set_input_basis_keeps_the_actor_for_the_current_basis():
+    glyph = _glyph()
+    previous_actor = glyph._slicer._glyph_actor
+
+    glyph.set_input_basis("descoteaux07_legacy")
+
+    assert glyph._slicer._glyph_actor is previous_actor
+
+
+def test_sh_glyph_set_input_basis_rejects_standard_input():
+    glyph = SHGlyph3D(
+        "odf.pam5",
+        np.ones((1, 1, 1, 9), dtype=np.float32),
+        l_max=2,
+        basis_type="standard",
+    )
+
+    with pytest.raises(ValueError, match="standard"):
+        glyph.set_input_basis("tournier19")
 
 
 def test_sh_glyph_set_slices_passes_world_positions_with_diagonal_affine():

@@ -30,8 +30,7 @@ Every command in this tutorial opens the same window: the 3D scene on the
 right and a control panel on the left. The top of the panel has three buttons:
 
 * **Add Visualization** opens a menu to load *3D/4D Images*, *Peaks*, *ODFs*,
-  *Surfaces*, *Tractograms* or *ROIs* through a file dialog. For *ODFs*, pick
-  the *Input SH basis* before *Select files...*.
+  *Surfaces*, *Tractograms* or *ROIs* through a file dialog.
 * **Change Background Color** sets the scene background.
 * **Take Snapshot** saves the current view as a PNG file.
 
@@ -315,10 +314,14 @@ that ``dipy_fit_csd --extract_pam_values`` writes. ::
   dipy_skyline --peaks recons_csd_output/peaks_dirs.nii.gz --odfs recons_csd_output/shm.nii.gz
 
 ``--sh_basis`` declares the SH convention of the ODF files:
-``descoteaux07`` (the default, current DIPY), ``descoteaux07_legacy`` (older
-DIPY), ``tournier07`` (MRtrix 0.2) or ``tournier19`` (MRtrix3). ::
+``descoteaux07_legacy`` (the default, what DIPY writes today), ``descoteaux07``
+(new DIPY), ``tournier07`` (MRtrix 0.2) or ``tournier19`` (MRtrix3). ::
 
   dipy_skyline --odfs wm_fod.nii.gz --sh_basis tournier19
+
+ODFs opened from the **Add Visualization** menu use the ``--sh_basis`` value
+too. If the glyphs look wrong, change the *Input SH basis* in the ODF's own
+controls and they are redrawn at once.
 
 Peaks and ODFs have *Synchronize Slices*, *Scale*, *Opacity* and *Slice*
 controls (*Slice* appears only while *Synchronize Slices* is off), so you can

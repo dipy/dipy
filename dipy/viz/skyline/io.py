@@ -30,7 +30,14 @@ mni_2009c = {
 EMERGENCY_REF = create_nifti_header(
     mni_2009c["affine"], mni_2009c["dims"], mni_2009c["vox_size"]
 )
-SH_BASES = ("descoteaux07", "descoteaux07_legacy", "tournier07", "tournier19")
+SH_BASIS_LABELS = {
+    "descoteaux07_legacy": "DIPY Default (Descoteaux07 legacy)",
+    "descoteaux07": "DIPY New (Descoteaux07)",
+    "tournier07": "MRtrix Legacy (Tournier07)",
+    "tournier19": "MRtrix Default (Tournier19)",
+}
+SH_BASES = tuple(SH_BASIS_LABELS)
+DEFAULT_SH_BASIS = "descoteaux07_legacy"
 
 
 def _validate_sh_basis(sh_basis):
@@ -44,15 +51,15 @@ def _validate_sh_basis(sh_basis):
     Returns
     -------
     str
-        Supported input convention, or ``"descoteaux07"`` for an invalid
+        Supported input convention, or ``DEFAULT_SH_BASIS`` for an invalid
         declaration, which is logged.
     """
     if sh_basis not in SH_BASES:
         logger.error(
             f"sh_basis must be one of {SH_BASES}, got {sh_basis!r}. "
-            "Using 'descoteaux07'."
+            f"Using {DEFAULT_SH_BASIS!r}."
         )
-        return "descoteaux07"
+        return DEFAULT_SH_BASIS
     return sh_basis
 
 
@@ -151,7 +158,7 @@ def _peaks_from_nifti(fname):
 
 
 def load_files(
-    fnames, *, rois=None, peaks=None, shm_coeffs=None, sh_basis="descoteaux07"
+    fnames, *, rois=None, peaks=None, shm_coeffs=None, sh_basis=DEFAULT_SH_BASIS
 ):
     """Load images, peaks, surfaces, and tractograms from ``fnames``.
 
@@ -176,9 +183,9 @@ def load_files(
         Paths to spherical-harmonic coefficient files (``.pam5``, ``.nii``,
         or ``.nii.gz``); unsupported extensions are logged and skipped.
     sh_basis : str, optional
-        Input convention for PAM and NIfTI ODFs: ``"descoteaux07"`` (latest),
-        ``"descoteaux07_legacy"`` (old DIPY), ``"tournier07"`` (MRtrix 0.2),
-        or ``"tournier19"`` (MRtrix3).
+        Input convention for PAM and NIfTI ODFs: ``"descoteaux07_legacy"``
+        (what DIPY writes today), ``"descoteaux07"`` (new DIPY),
+        ``"tournier07"`` (MRtrix 0.2), or ``"tournier19"`` (MRtrix3).
 
     Returns
     -------
@@ -200,7 +207,7 @@ def load_files(
     -----
     SH coefficients remain in the declared input basis; only rendering converts
     them. The convention is not inferred. Unsupported names are logged and use
-    ``"descoteaux07"``.
+    ``"descoteaux07_legacy"``.
     """
     if fnames is None:
         fnames = []

@@ -1343,13 +1343,14 @@ def test_skyline_from_files_preserves_odf_source_basis(
     assert f"Input SH basis: {sh_basis}" in glyph._info.splitlines()
 
 
-def test_skyline_logs_unknown_basis_and_uses_descoteaux(make_skyline, caplog):
+def test_skyline_logs_unknown_basis_and_uses_the_default(make_skyline, caplog):
     coeffs = np.tile(np.array([4, 0, 0.2, 0, -0.1, 0], dtype=np.float32), (2, 2, 2, 1))
     with caplog.at_level(logging.ERROR):
         viewer = make_skyline(sh_basis="mrtrix", sh_coeffs=[(coeffs, AFFINE)])
     theta = np.array([0.41, 0.9, 1.37])
     phi = np.array([0.23, 1.11, 2.29])
-    source, _, _ = real_sh_descoteaux(2, theta, phi, legacy=False)
+    with pytest.warns(PendingDeprecationWarning, match="The legacy .* basis"):
+        source, _, _ = real_sh_descoteaux(2, theta, phi, legacy=True)
     destination, _, _ = real_sh_tournier(2, theta, phi, full_basis=True, legacy=False)
     npt.assert_allclose(
         viewer._sh_glyph_visualizations[0]._slicer.coeffs_4d @ destination.T,
@@ -1372,7 +1373,9 @@ def test_queued_odf_imports_preserve_each_batch_convention(
     standard_tournier, _, _ = real_sh_tournier(
         2, theta, phi, full_basis=True, legacy=False
     )
-    viewer = make_skyline(sh_coeffs=[(np.tile(latest, (2, 2, 2, 1)), AFFINE)])
+    viewer = make_skyline(
+        sh_coeffs=[(np.tile(latest, (2, 2, 2, 1)), AFFINE)], sh_basis="descoteaux07"
+    )
     initial_coeffs = viewer._sh_glyph_visualizations[0]._slicer.coeffs_4d.copy()
     initial_info = viewer._sh_glyph_visualizations[0]._info
     assert "Input SH basis: descoteaux07" in initial_info.splitlines()
@@ -1386,7 +1389,7 @@ def test_queued_odf_imports_preserve_each_batch_convention(
                 [4, 0, -0.1 * np.sqrt(2), 0, -0.2 * np.sqrt(2), 0],
             ),
             ("tournier19", [4, 0, -0.1, 0, -0.2, 0]),
-            ("unknown", latest),
+            ("unknown", [4, 0, -0.2, 0, -0.1, 0]),
         ),
         start=1,
     ):
@@ -1395,8 +1398,9 @@ def test_queued_odf_imports_preserve_each_batch_convention(
         source = np.array(vector, dtype=np.float32) * batch_scale
         save_nifti(path, np.tile(source, (2, 2, 2, 1)), AFFINE)
         expected_by_path[path] = (latest * batch_scale) @ basis.T
-        source_by_path[path] = "descoteaux07" if label == "unknown" else label
-        viewer._append_visualization(shm_coeffs=[path], sh_basis=label)
+        source_by_path[path] = "descoteaux07_legacy" if label == "unknown" else label
+        viewer._sh_basis = label
+        viewer._append_visualization(shm_coeffs=[path])
     deadline = time.monotonic() + 10
     while (
         len(viewer._sh_glyph_visualizations) <= len(expected_by_path)
