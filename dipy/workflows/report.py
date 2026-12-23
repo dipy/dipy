@@ -18,12 +18,13 @@ import re
 import shlex
 import urllib.parse
 
-from dipy.desktop.constants import SKYLINE_FORMATS
+from dipy.desktop.constants import MAX_LINK_FILES, SKYLINE_FORMATS
 from dipy.desktop.links import skyline_argument, skyline_url
 from dipy.utils.bibliography import format_references
 from dipy.utils.logging import logger
 from dipy.workflows.cli import cli_extra_args, cli_flows
 from dipy.workflows.qc import STATUS_LEVELS
+from dipy.workflows.qc_rules import format_rule
 from dipy.workflows.references import pinned_arguments, workflow_citation_keys
 
 HTML_TEMPLATE = """<!DOCTYPE html>
@@ -551,6 +552,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             color: #475569;
             border: 1px solid #cbd5e1;
         }}
+        .badge-blocked {{
+            background: #fef2f2;
+            color: #991b1b;
+            border: 1px dashed #f87171;
+        }}
         /* ── QC ──────────────────────────────────────────────── */
         .badge-pass {{
             background: #f0fdf4;
@@ -588,6 +594,33 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             display: block;
             margin: 0 auto;
         }}
+        .metric-help {{
+            color: #6b7280;
+            font-size: 12px;
+            margin-top: 2px;
+        }}
+
+        .qc-summary {{
+            background: #fff7ed;
+            border-left: 3px solid #E87722;
+            border-radius: 6px;
+            padding: 10px 14px;
+            margin: 12px 0;
+            color: #374151;
+        }}
+
+        .qc-stop {{
+            background: #fef2f2;
+            border-left: 3px solid #dc2626;
+            border-radius: 6px;
+            padding: 10px 14px;
+            margin: 12px 0;
+            color: #7f1d1d;
+        }}
+        .qc-stop ul {{
+            margin: 6px 0 0 18px;
+        }}
+
         .figure-note {{
             border-top: 1px solid #e5e7eb;
             color: #6b7280;
@@ -809,7 +842,60 @@ def _run_badge(*, record):
         return (
             f'<span class="stage-badge badge-optional" title="{reason}">Skipped</span>'
         )
+    if skipped == "blocked":
+        reason = html.escape(record.get("reason", ""), quote=True)
+        return (
+            f'<span class="stage-badge badge-blocked" title="{reason}">'
+            "Not Computed</span>"
+        )
     return ""
+
+
+def _rules_section(*, qc, cli):
+    """Hard QC rule box and table of a stage, both empty when it has no rule."""
+    results = qc.get("rules") or []
+    if not results:
+        return "", ""
+    rows = "".join(
+        f"<tr><td><code>{html.escape(r['rule'])}</code></td>"
+        f'<td class="metric-value">{html.escape(_rule_text(value=r["value"]))}</td>'
+        f'<td class="metric-value">{html.escape(_rule_text(value=r["limit"]))}</td>'
+        f"<td>{_badge(status={True: 'PASS', False: 'FAIL', None: 'INFO'}[r['ok']])}"
+        "</td></tr>"
+        for r in results
+    )
+    stop = ""
+    broken = qc.get("broken") or []
+    if broken:
+        items = "".join(
+            f"<li>{html.escape(format_rule(result=r))}</li>" for r in broken
+        )
+        stop = (
+            '<div class="qc-stop"><strong>This stage broke hard QC rule'
+            f"{'s' if len(broken) > 1 else ''}.</strong> The stages that depend "
+            "on it are not computed. Check the figures and metrics below; if the "
+            f"result is acceptable, relax the rule under <code>[qc_rules.{html.escape(cli)}]"
+            "</code> of the configuration, or rerun with "
+            f"<code>--continue_on_error</code>.<ul>{items}</ul></div>"
+        )
+    table = (
+        "<h3>Hard QC Rules</h3><table><thead><tr><th>Rule</th><th>Value</th>"
+        f"<th>Limit</th><th>Status</th></tr></thead><tbody>{rows}</tbody></table>"
+    )
+    return stop, table
+
+
+def _rule_text(*, value):
+    """Rule value or limit as text: numbers rounded, lists joined."""
+    if value is None:
+        return "not measured"
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    if isinstance(value, float):
+        return f"{value:.4g}"
+    if isinstance(value, (list, tuple)):
+        return ", ".join(str(v) for v in value)
+    return str(value)
 
 
 def _duration(*, record):
@@ -1017,11 +1103,12 @@ def skyline_files(*, root):
 
 
 def _output_items(*, outputs, page_dir):
-    """Output list of a stage, each file with a button that opens it.
+    """Output list of a stage, with one button opening them all in Skyline.
 
-    A file Skyline can display gets a button that launches it there, which
-    needs the report to be served; every other file is opened by the browser
-    through a plain link.
+    Every file Skyline can display is loaded by a single button at the top
+    of the list, in one Skyline window where the viewer switches between
+    them; launching it needs the report to be served. Every other file is
+    opened by the browser through a plain link.
 
     Parameters
     ----------
@@ -1035,34 +1122,40 @@ def _output_items(*, outputs, page_dir):
     str
         HTML fragment.
     """
-    items = ""
+    items, viewable = "", []
     for key, path in outputs.items():
         path = str(path)
-        if key == "out_dir" or not Path(path).exists():
-            button = ""
-        elif path.endswith(SKYLINE_FORMATS):
-            targets = [skyline_key(path=path, page_dir=page_dir)]
-            command = skyline_command(paths=[Path(path).absolute()])
-            url = skyline_url(paths=[path])
-            arguments = html.escape(
-                f"{json.dumps(targets)}, {json.dumps(command)}, {json.dumps(url)}",
-                quote=True,
-            )
-            button = (
-                f'<button class="qc-open" onclick="qcOpen({arguments})">'
-                f"Open in Skyline</button>"
-            )
-        else:
-            href = html.escape(_href(path=path, page_dir=page_dir), quote=True)
-            button = (
-                f'<a class="qc-open" href="{href}" target="_blank" '
-                'rel="noopener">Open</a>'
-            )
+        button = ""
+        if key != "out_dir" and Path(path).is_file():
+            if path.endswith(SKYLINE_FORMATS):
+                viewable.append(path)
+            else:
+                href = html.escape(_href(path=path, page_dir=page_dir), quote=True)
+                button = (
+                    f'<a class="qc-open" href="{href}" target="_blank" '
+                    'rel="noopener">Open</a>'
+                )
         items += (
             f'<div class="output-item"><strong>{html.escape(key)}</strong>'
             f"<code>{html.escape(path)}</code>{button}</div>"
         )
-    return items
+    if not viewable:
+        return items
+    viewable = viewable[:MAX_LINK_FILES]
+    targets = [skyline_key(path=path, page_dir=page_dir) for path in viewable]
+    command = skyline_command(paths=[Path(path).absolute() for path in viewable])
+    url = skyline_url(paths=viewable)
+    arguments = html.escape(
+        f"{json.dumps(targets)}, {json.dumps(command)}, {json.dumps(url)}",
+        quote=True,
+    )
+    label = (
+        "Open in Skyline"
+        if len(viewable) == 1
+        else f"Open all {len(viewable)} files in Skyline"
+    )
+    button = f'<button class="qc-open" onclick="qcOpen({arguments})">{label}</button>'
+    return button + items
 
 
 def render_stage_section(*, record, number, anchor, page_dir):
@@ -1087,7 +1180,13 @@ def render_stage_section(*, record, number, anchor, page_dir):
     """
     qc = record["qc"]
     rows = "".join(
-        f"<tr><td>{html.escape(m['name'])}</td>"
+        f"<tr><td>{html.escape(m['name'])}"
+        + (
+            f'<div class="metric-help">{html.escape(m["help"])}</div>'
+            if m.get("help")
+            else ""
+        )
+        + "</td>"
         f'<td class="metric-value">{_format_value(value=m["value"], unit=m["unit"])}</td>'
         f"<td>{html.escape(m['rule'])}</td><td>{_badge(status=m['status'])}</td></tr>"
         for m in qc["metrics"]
@@ -1115,6 +1214,13 @@ def render_stage_section(*, record, number, anchor, page_dir):
         if qc["error"]
         else ""
     )
+    summary_class = "qc-stop" if record.get("skipped") == "blocked" else "qc-summary"
+    summary = (
+        f'<p class="{summary_class}">{html.escape(qc["summary"])}</p>'
+        if qc.get("summary")
+        else ""
+    )
+    stop, rules = _rules_section(qc=qc, cli=str(record.get("cli", "")))
     outputs = _output_items(outputs=record.get("outputs", {}), page_dir=page_dir)
     if outputs:
         outputs = f'<h3>Output Files</h3><div class="output-list">{outputs}</div>'
@@ -1127,7 +1233,7 @@ def render_stage_section(*, record, number, anchor, page_dir):
         </div>
         <p><strong>CLI Command:</strong>
             <code>{html.escape(str(record.get("cli", "N/A")))}</code></p>
-        {error}{metrics}{figures}{outputs}
+        {error}{stop}{summary}{metrics}{rules}{figures}{outputs}
     </div>
     """
 
