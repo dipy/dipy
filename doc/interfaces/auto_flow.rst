@@ -41,7 +41,8 @@ One set of images
 -------------------
 
 Pass the diffusion image and its gradient table; the file types are recognised
-from their extensions::
+from their extensions, and b-value and b-vector files without extension are
+recognised by their names (``bval``/``bvec``, ``bvals``/``bvecs``)::
 
     dipy_auto dwi.nii.gz dwi.bval dwi.bvec --pipeline_type preprocessing \
         --out_dir results --register_skyline
@@ -67,9 +68,11 @@ first stage if the output directory lacks that space.
 
 A stage whose outputs are all already on disk is skipped, so re-running a
 command after a failure picks up where it stopped. ``--force`` runs every stage
-again and overwrites its outputs. ``--start <stage>`` skips every stage before
-``<stage>`` without checking for its outputs, and reads them from disk; use it
-to re-run the later stages of a pipeline with different parameters.
+again and overwrites its outputs. ``--start <stage>`` skips the stages before
+``<stage>`` and reads their outputs from disk; use it to re-run the later
+stages of a pipeline with different parameters. An earlier stage still runs
+when ``<stage>`` or a later stage reads one of its outputs that is missing
+from disk.
 
 ``--interactive_mode`` inspects the b-values, suggests a pipeline and offers to
 build one stage by stage.
@@ -90,6 +93,58 @@ Reopen a report, with its images served so the QC buttons work::
 ``--register_skyline`` also registers Skyline as a desktop application, so that
 the *Open in Skyline* buttons of a report work when it is opened by
 double-click; leave it out on clusters and headless machines.
+
+-----------------
+Hard QC rules
+-----------------
+
+After each stage, ``dipy_auto`` checks the stage QC against hard rules, such
+as a minimum neighboring DWI correlation of the raw data or a maximum mean
+framewise displacement after motion correction. When a stage breaks a rule,
+the stages that depend on it are not computed and are marked *Not Computed* in
+the reports, the other stages still run, and ``dipy_auto`` exits with an error
+at the end. The report lists the broken rules and the table of all rules of
+each stage. A stage whose QC could not run at all breaks the ``qc_completed``
+rule, since none of its rules could be checked. Input checks such as
+``dipy_info`` write no file; a rule they break stops every later stage that
+reads one of their inputs.
+
+``--continue_on_error`` computes the dependent stages anyway, and the run then
+succeeds; the reports still show the broken rules. In BIDS mode, an
+acquisition that breaks a rule is marked as failed in the batch summary, at
+the stage that broke it.
+
+Each command has default rules. There are four kinds:
+
+- ``min_<x>`` and ``max_<x>`` bound a measure; a measure holding several
+  values is judged on its worst one, and a NaN or infinite measure breaks the
+  rule;
+- ``<x> = true`` requires a check to pass;
+- ``required_<x>`` lists names that must be found, such as bundles;
+- setting a rule to ``false`` turns it off.
+
+A rule whose measure cannot be computed on the data, such as the neighboring
+DWI correlation of a scan with a single diffusion-weighted volume, is shown as
+not measured and does not stop the run.
+
+Override the defaults of a command for every stage running it with a
+``[qc_rules.<cli>]`` table, or those of one stage with its own ``qc_rules``::
+
+    [qc_rules.dipy_info]
+    min_ndc = 0.25
+
+    [[pipeline]]
+    name = "denoise"
+    cli = "dipy_denoise"
+    input_files = "${io.dwi}"
+    qc_rules = { min_ssim = 0.7 }
+
+A stage's own ``qc_rules`` wins over the table of its command. An unknown rule
+or a limit of the wrong type stops the run before the first stage, and every
+rule set to a limit other than the default is logged as a warning. The
+configurations ``dipy_auto`` writes list the default rules of their stages
+commented out, so a configuration follows the defaults of the DIPY version
+that runs it unless a rule is uncommented.
 
 --------------------
 Writing a pipeline
