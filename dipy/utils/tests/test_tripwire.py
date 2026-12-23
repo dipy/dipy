@@ -23,3 +23,10 @@ def test_tripwire():
         assert_true(isinstance(err, AttributeError))
     else:
         raise RuntimeError("No error raised, but expected")
+
+
+def test_tripwire_bool_and_repr():
+    tripwire = TripWire("missing optional dependency")
+    # A tripwire stands in for an unavailable module, so it is falsy.
+    assert_false(bool(tripwire))
+    assert_true("missing optional dependency" in repr(tripwire))
