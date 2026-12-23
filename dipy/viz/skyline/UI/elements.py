@@ -1,5 +1,6 @@
 """Reusable ImGui controls styled for the Skyline sidebar."""
 
+from functools import lru_cache
 import math
 from pathlib import Path
 
@@ -7,22 +8,32 @@ import numpy as np
 
 from dipy.utils.logging import logger
 from dipy.utils.optpkg import optional_package
-from dipy.viz.skyline.UI.theme import (
-    DROPDOWN_THEME,
-    SLIDER_THEME,
-    SWITCH_THEME,
-    THEME,
-    WINDOW_THEME,
-)
+from dipy.viz.skyline.UI.theme import AXIS_COLORS, FONT_SIZE_SMALL, THEME
 
 imgui_bundle, has_imgui, _ = optional_package("imgui_bundle", min_version="1.93.0")
 if has_imgui:
     imgui = imgui_bundle.imgui
-    hello_imgui = imgui_bundle.hello_imgui
     icons_fontawesome_6 = imgui_bundle.icons_fontawesome_6
     imspinner = imgui_bundle.imspinner
     pfd = imgui_bundle.portable_file_dialogs
 
+
+ROW_HEIGHT = 28.0
+TOOL_SIZE = 32.0
+LABEL_WIDTH = 104.0
+VALUE_WIDTH = 56.0
+THUMB_RADIUS = 6.0
+SLICE_NAMES = (("X", "Sagittal"), ("Y", "Coronal"), ("Z", "Axial"))
+LAYER_ICON_SIZE = 18.0
+# What each kind of layer is called when hovering its icon.
+LAYER_NAMES = {
+    "image": "Image",
+    "tractography": "Tractogram",
+    "peak": "Peaks",
+    "sh_glyph": "ODFs",
+    "roi": "ROI",
+    "surface": "Surface",
+}
 
 _NUMERIC_INPUT_EDITING = {}
 
@@ -195,26 +206,511 @@ def render_file_dialog(
             callback(filenames=None, rois=None, shm_coeffs=None)
 
 
-def _calculate_hit_box(pos, size, *, padding=4):
-    """Calculate hit box for given size and position.
+def _color(name, *, alpha=None):
+    """Return a theme color as a packed ImGui color.
 
     Parameters
     ----------
-    pos : imgui.ImVec2Like
-        Position of the top-left corner.
-    size : imgui.ImVec2Like
-        Size of the box.
-    padding : int, optional
-        Padding around the box.
+    name : str
+        Key of ``THEME``.
+    alpha : float, optional
+        Replacement alpha.
 
     Returns
     -------
-    tuple
-        A tuple containing the minimum and maximum positions of the hit box.
+    int
+        Packed color, faded inside ``imgui.begin_disabled``.
     """
-    min_pos = imgui.ImVec2(pos[0] - padding, pos[1] - padding)
-    max_pos = imgui.ImVec2(pos[0] + size[0] + padding, pos[1] + size[1] + padding)
-    return min_pos, max_pos
+    color = THEME[name]
+    return imgui.get_color_u32(color if alpha is None else (*color[:3], alpha))
+
+
+@lru_cache(maxsize=512)
+def _ellipsize(text, width, font_size):
+    """Shorten ``text`` in its middle so that it fits in ``width``.
+
+    File names differ mostly at their start and end, so both are kept.
+
+    Parameters
+    ----------
+    text : str
+        Text to fit.
+    width : int
+        Available width in pixels.
+    font_size : float
+        Current font size; only part of the cache key.
+
+    Returns
+    -------
+    str
+        ``text`` unchanged when it fits.
+    """
+    if imgui.calc_text_size(text).x <= width:
+        return text
+    low, high = 0, len(text)
+    while low < high:
+        kept = (low + high + 1) // 2
+        candidate = f"{text[: kept - kept // 2]}...{text[len(text) - kept // 2 :]}"
+        if imgui.calc_text_size(candidate).x <= width:
+            low = kept
+        else:
+            high = kept - 1
+    return f"{text[: low - low // 2]}...{text[len(text) - low // 2 :]}"
+
+
+def fit_text(text, width):
+    """Shorten ``text`` to ``width`` pixels in the current font.
+
+    Parameters
+    ----------
+    text : str
+        Text to fit.
+    width : float
+        Available width in pixels.
+
+    Returns
+    -------
+    str
+        ``text``, with its middle replaced by an ellipsis when it is too long.
+    """
+    return _ellipsize(text, int(width), imgui.get_font_size())
+
+
+def _draw_text(x, top, height, text, color):
+    """Draw text vertically centered in a row.
+
+    Parameters
+    ----------
+    x, top : float
+        Left and top of the row in screen pixels.
+    height : float
+        Row height.
+    text : str
+        Text to draw.
+    color : int
+        Packed color.
+    """
+    y = round(top + (height - imgui.get_text_line_height()) * 0.5)
+    imgui.get_window_draw_list().add_text((round(x), y), color, text)
+
+
+def _row_label(label):
+    """Draw the label of a control and move the cursor to the control column.
+
+    Parameters
+    ----------
+    label : str
+        Label; the part after ``##`` is hidden, and a hidden label takes no space.
+    """
+    visible_label = label.split("##", 1)[0]
+    if not visible_label:
+        return
+    start = imgui.get_cursor_screen_pos()
+    _draw_text(
+        start.x,
+        start.y,
+        ROW_HEIGHT,
+        fit_text(visible_label, LABEL_WIDTH - 8),
+        _color("text_muted"),
+    )
+    imgui.set_cursor_screen_pos((start.x + LABEL_WIDTH, start.y))
+
+
+def draw_swatch(draw_list, pos, size, colors, *, rounding=3.0, alpha=1.0):
+    """Draw a color key: one color, or several side by side.
+
+    Parameters
+    ----------
+    draw_list : imgui.ImDrawList
+        Target draw list.
+    pos, size : tuple of float
+        Top-left corner and size in pixels.
+    colors : sequence of tuple of float
+        RGB colors in ``[0, 1]``, drawn as equal vertical strips.
+    rounding : float, optional
+        Corner radius.
+    alpha : float, optional
+        Opacity of the colors.
+    """
+    x, y = pos
+    width, height = size
+    count = len(colors)
+    for index, color in enumerate(colors):
+        if count == 1:
+            corners = imgui.ImDrawFlags_.round_all
+        elif index == 0:
+            corners = imgui.ImDrawFlags_.round_left
+        elif index == count - 1:
+            corners = imgui.ImDrawFlags_.round_right
+        else:
+            corners = imgui.ImDrawFlags_.round_none
+        rgba = (float(color[0]), float(color[1]), float(color[2]), alpha)
+        draw_list.add_rect_filled(
+            (x + width * index / count, y),
+            (x + width * (index + 1) / count, y + height),
+            imgui.get_color_u32(rgba),
+            rounding,
+            corners,
+        )
+    draw_list.add_rect(
+        (x, y), (x + width, y + height), _color("track"), rounding, thickness=1.0
+    )
+
+
+def _icon_shapes():
+    """Compute the outlines of the layer icons that are not fonts or boxes.
+
+    Returns
+    -------
+    dict
+        Lists of points relative to the center of the icon, in clockwise order
+        for the filled shapes, as ImGui needs to smooth their edges.
+    """
+    along = np.linspace(-1.0, 1.0, 24)
+    wave = -2.4 * np.sin(np.pi * 0.5 * along)
+    strands = [np.c_[7.8 * along, wave + shift] for shift in (-4.6, 0.0, 4.6)]
+
+    sticks = []
+    for angle in np.radians([-30.0, 90.0, 30.0]):
+        end = 7.4 * np.array([np.cos(angle), np.sin(angle)])
+        sticks.append([-end, end])
+
+    lobes = []
+    around = np.linspace(-np.pi / 2, np.pi / 2, 30)[1:-1]
+    for direction, length in ((-30.0, 8.6), (60.0, 6.6)):
+        radius = length * np.cos(around) ** 3
+        lobes.append(
+            [
+                radius[:, None] * np.c_[np.cos(angles), np.sin(angles)]
+                for angles in (
+                    around + np.radians(direction),
+                    around + np.radians(direction + 180.0),
+                )
+            ]
+        )
+
+    around = np.linspace(0.0, 2 * np.pi, 40, endpoint=False)
+    radius = 6.7 + 0.9 * np.sin(2 * around + 0.6) + 0.6 * np.sin(3 * around)
+    region = radius[:, None] * np.c_[1.05 * np.cos(around), np.sin(around)]
+    return {"strands": strands, "sticks": sticks, "lobes": lobes, "region": region}
+
+
+_ICON_SHAPES = _icon_shapes()
+
+
+def _icon_color(color):
+    """Soften a scene color, so that pure hues do not glare in the layer list.
+
+    Parameters
+    ----------
+    color : tuple of float
+        RGB color in ``[0, 1]``.
+
+    Returns
+    -------
+    tuple of float
+        RGB color of the same hue, light enough to stand out on the panel.
+    """
+    channels = [float(channel) for channel in color[:3]]
+    lift = max(0.0, 0.45 - max(channels))
+    channels = [channel + lift for channel in channels]
+    high = max(channels)
+    saturation = (high - min(channels)) / high
+    keep = min(1.0, 0.62 / saturation) if saturation else 1.0
+    scale = min(1.0, 0.92 / high)
+    return tuple(scale * (high - keep * (high - channel)) for channel in channels)
+
+
+def draw_layer_icon(draw_list, pos, kind, *, colors=None, alpha=1.0):
+    """Draw the icon of a kind of layer in the colors of the layer.
+
+    Parameters
+    ----------
+    draw_list : imgui.ImDrawList
+        Target draw list.
+    pos : tuple of float
+        Top-left corner; the icon is ``LAYER_ICON_SIZE`` wide and high.
+    kind : str
+        One of the keys of ``LAYER_NAMES``. Other kinds get a plain color key.
+    colors : sequence of tuple of float, optional
+        RGB colors of the layer in ``[0, 1]``; muted text color by default. They
+        are softened, except the colormap of images.
+    alpha : float, optional
+        Opacity of the icon.
+    """
+    colors = colors or (THEME["text_muted"][:3],)
+    x, y = pos
+    center = np.array(pos) + LAYER_ICON_SIZE * 0.5
+
+    def place(points):
+        return [tuple(point) for point in (center + points).tolist()]
+
+    def pick(*, index=0, opacity=1.0):
+        # Three marks sample the whole range of a longer list of colors.
+        color = _icon_color(colors[index * (len(colors) - 1) // 2])
+        return imgui.get_color_u32((*color, opacity * alpha))
+
+    def stroke(points, color, thickness):
+        points = place(points)
+        draw_list.add_polyline(points, color, thickness, 0)
+        for end in (points[0], points[-1]):
+            draw_list.add_circle_filled(end, thickness * 0.5, color, 12)
+
+    if kind == "image":
+        # A framed picture, with its sun and mountains cut out of the colormap.
+        left, top, width, height = x + 2.0, y + 3.5, 14.0, 11.0
+        shades = [
+            imgui.get_color_u32((*(float(c) for c in color[:3]), alpha))
+            for color in (colors if len(colors) > 1 else (*colors, *colors))
+        ]
+        step = width / (len(shades) - 1)
+        for index, (start, end) in enumerate(zip(shades, shades[1:])):
+            draw_list.add_rect_filled_multi_color(
+                (left + step * index, top),
+                (left + step * (index + 1), top + height),
+                start,
+                end,
+                end,
+                start,
+            )
+        cut = imgui.get_color_u32((*THEME["surface"][:3], 1.0))
+        peaks = ((-5.8, 4.3), (-2.0, -1.2), (0.8, 2.4), (2.4, 0.6), (5.8, 4.3))
+        draw_list.add_concave_poly_filled(place(peaks), cut)
+        draw_list.add_circle_filled((x + 12.7, y + 6.6), 1.4, cut)
+        frame = imgui.get_color_u32((*THEME["text_muted"][:3], alpha))
+        draw_list.add_rect(
+            (left - 1.0, top - 1.0),
+            (left + width + 1.0, top + height + 1.0),
+            frame,
+            3.0,
+            thickness=1.5,
+        )
+    elif kind == "surface":
+        glyph = icons_fontawesome_6.ICON_FA_BRAIN
+        imgui.push_font(None, LAYER_ICON_SIZE - 1.5)
+        size = imgui.calc_text_size(glyph)
+        # Font icons sit slightly above the middle of their line.
+        corner = (center[0] - size.x * 0.5, center[1] - size.y * 0.5 + 0.5)
+        draw_list.add_text(corner, pick(), glyph)
+        imgui.pop_font()
+    elif kind == "tractography":
+        for index, strand in enumerate(_ICON_SHAPES["strands"]):
+            stroke(strand, pick(index=index), 1.6)
+    elif kind == "peak":
+        for index, stick in enumerate(_ICON_SHAPES["sticks"]):
+            stroke(stick, pick(index=index), 1.9)
+    elif kind == "sh_glyph":
+        for index, pair in zip((0, 2), _ICON_SHAPES["lobes"]):
+            for lobe in pair:
+                draw_list.add_concave_poly_filled(place(lobe), pick(index=index))
+    elif kind == "roi":
+        region = place(_ICON_SHAPES["region"])
+        draw_list.add_concave_poly_filled(region, pick(opacity=0.28))
+        draw_list.add_polyline(region, pick(), 1.6, imgui.ImDrawFlags_.closed)
+    else:
+        draw_swatch(
+            draw_list, (x, y + 3.0), (LAYER_ICON_SIZE, 12.0), colors, alpha=alpha
+        )
+
+
+def button(
+    label,
+    *,
+    icon=None,
+    swatch=None,
+    shortcut=None,
+    width=0,
+    height=ROW_HEIGHT,
+    primary=False,
+    flat=False,
+    active=False,
+    enabled=True,
+    tooltip=None,
+):
+    """Draw a push button.
+
+    Parameters
+    ----------
+    label : str
+        Button text; the part after ``##`` is hidden.
+    icon : str, optional
+        Icon glyph drawn before the text.
+    swatch : sequence of tuple of float, optional
+        Colors drawn before the text instead of an icon.
+    shortcut : str, optional
+        Keyboard shortcut shown at the right end.
+    width : float, optional
+        Width in pixels; 0 fits the content.
+    height : float, optional
+        Height in pixels.
+    primary : bool, optional
+        Fill the button with the accent color.
+    flat : bool, optional
+        Draw the background only while the button is hovered.
+    active : bool, optional
+        Show the button as switched on.
+    enabled : bool, optional
+        Whether the button reacts.
+    tooltip : str, optional
+        Text shown on hover, also while disabled.
+
+    Returns
+    -------
+    bool
+        True on the frame the button is released.
+    """
+    text = label.split("##", 1)[0]
+    text_width = imgui.calc_text_size(text).x if text else 0.0
+    lead_width = 0.0
+    if swatch is not None:
+        lead_width = 18.0
+    elif icon is not None:
+        lead_width = imgui.calc_text_size(icon).x
+    gap = 6.0 if lead_width and text else 0.0
+    content_width = lead_width + gap + text_width
+    if width <= 0:
+        width = content_width + 20.0
+
+    imgui.begin_disabled(not enabled)
+    clicked = imgui.invisible_button(label, (width, height))
+    hovered = imgui.is_item_hovered()
+    start = imgui.get_item_rect_min()
+    end = imgui.get_item_rect_max()
+    draw_list = imgui.get_window_draw_list()
+
+    if primary:
+        background = _color("accent", alpha=0.85 if hovered else 1.0)
+        foreground = _color("on_accent")
+    else:
+        background = _color("control_hover" if hovered else "control")
+        foreground = _color("accent" if active else "text")
+    if hovered or not flat:
+        draw_list.add_rect_filled(start, end, background, 6.0)
+    if active:
+        draw_list.add_rect(start, end, _color("accent"), 6.0, thickness=1.0)
+
+    if shortcut is None:
+        x = start.x + (width - content_width) * 0.5
+    else:
+        x = start.x + 10.0
+        _draw_text(
+            end.x - 10.0 - imgui.calc_text_size(shortcut).x,
+            start.y,
+            height,
+            shortcut,
+            _color("text_muted"),
+        )
+    if swatch is not None:
+        draw_swatch(draw_list, (x, start.y + (height - 12.0) * 0.5), (18, 12), swatch)
+    elif icon is not None:
+        _draw_text(x, start.y, height, icon, foreground)
+    _draw_text(x + lead_width + gap, start.y, height, text, foreground)
+    imgui.end_disabled()
+
+    if tooltip and imgui.is_item_hovered(imgui.HoveredFlags_.allow_when_disabled):
+        imgui.set_tooltip(tooltip)
+    return clicked
+
+
+def tool_button(name, icon, hint, *, active=False, enabled=True):
+    """Draw a square button of the toolbar.
+
+    Parameters
+    ----------
+    name : str
+        Name of the tool, shown on hover since the button only has an icon.
+    icon : str
+        Icon glyph.
+    hint : str
+        What the tool does, or why it is disabled; shown below the name.
+    active : bool, optional
+        Whether the tool is switched on.
+    enabled : bool, optional
+        Whether the tool can be used.
+
+    Returns
+    -------
+    bool
+        True on the frame the button is released.
+    """
+    clicked = button(
+        f"##{name}",
+        icon=icon,
+        width=TOOL_SIZE,
+        height=TOOL_SIZE,
+        flat=True,
+        active=active,
+        enabled=enabled,
+    )
+    if imgui.is_item_hovered(imgui.HoveredFlags_.allow_when_disabled):
+        # Below the row, so that it never covers the next tools.
+        rect_min = imgui.get_item_rect_min()
+        imgui.set_next_window_pos((rect_min.x, rect_min.y + TOOL_SIZE + 6.0))
+        imgui.set_tooltip(f"{name}\n{hint}")
+    return clicked
+
+
+def icon_button(item_id, icon, tooltip):
+    """Draw a square button holding only an icon.
+
+    Parameters
+    ----------
+    item_id : str
+        ImGui identifier.
+    icon : str
+        Icon glyph.
+    tooltip : str
+        Name of the action, shown on hover.
+
+    Returns
+    -------
+    bool
+        True on the frame the button is pressed.
+    """
+    imgui.invisible_button(item_id, (ROW_HEIGHT, ROW_HEIGHT))
+    hovered = imgui.is_item_hovered()
+    start = imgui.get_item_rect_min()
+    if hovered:
+        imgui.get_window_draw_list().add_rect_filled(
+            start, imgui.get_item_rect_max(), _color("control_hover"), 6.0
+        )
+        imgui.set_tooltip(tooltip)
+    _draw_text(
+        start.x + (ROW_HEIGHT - imgui.calc_text_size(icon).x) * 0.5,
+        start.y,
+        ROW_HEIGHT,
+        icon,
+        _color("text" if hovered else "text_muted"),
+    )
+    return imgui.is_item_clicked()
+
+
+def visibility_button(item_id, visible, *, name="layer"):
+    """Draw the eye that shows or hides something in the 3D view.
+
+    Parameters
+    ----------
+    item_id : str
+        ImGui identifier.
+    visible : bool
+        Current visibility.
+    name : str, optional
+        What is shown or hidden, for the tooltip.
+
+    Returns
+    -------
+    bool
+        Updated visibility.
+    """
+    icon = (
+        icons_fontawesome_6.ICON_FA_EYE
+        if visible
+        else icons_fontawesome_6.ICON_FA_EYE_SLASH
+    )
+    tooltip = f"Hide {name}" if visible else f"Show {name}"
+    if icon_button(item_id, icon, tooltip):
+        return not visible
+    return visible
 
 
 def open_confirmation_dialog(
@@ -244,35 +740,37 @@ def open_confirmation_dialog(
         on popup and button state for this frame.
     """
     state = "open" if not imgui.is_popup_open(title) else "already_open"
-    imgui.push_style_color(
-        imgui.Col_.title_bg_active, imgui.get_color_u32(THEME["primary"])
+    opened, _ = imgui.begin_popup_modal(
+        title,
+        None,
+        imgui.WindowFlags_.no_resize | imgui.WindowFlags_.always_auto_resize,
     )
-    opened, _ = imgui.begin_popup_modal(title, None, imgui.WindowFlags_.no_resize)
+    if not opened:
+        return state
 
-    if opened:
-        imgui.text(message)
-        style = imgui.get_style()
-        button_width = imgui.calc_text_size(okay_text).x + (style.frame_padding.x * 2.0)
-        if cancel_text is not None:
-            button_width += imgui.calc_text_size(cancel_text).x
-        window_width = imgui.get_window_width()
-        imgui.push_style_color(imgui.Col_.button, imgui.get_color_u32(THEME["primary"]))
-        imgui.push_style_color(
-            imgui.Col_.button_hovered, imgui.get_color_u32(THEME["primary"])
-        )
-        imgui.spacing()
-        imgui.set_cursor_pos_x((window_width - button_width) * 0.5)
-        if imgui.button(okay_text):
-            state = "okay"
+    imgui.text(message)
+    imgui.dummy((0, 4))
+    padding = imgui.get_style().frame_padding.x * 2.0
+    button_width = max(88.0, imgui.calc_text_size(okay_text).x + padding)
+    buttons_width = button_width
+    if cancel_text is not None:
+        cancel_width = max(88.0, imgui.calc_text_size(cancel_text).x + padding)
+        buttons_width += cancel_width + 8.0
+    imgui.set_cursor_pos_x((imgui.get_window_width() - buttons_width) * 0.5)
+    imgui.push_style_color(imgui.Col_.button, THEME["accent"])
+    imgui.push_style_color(imgui.Col_.button_hovered, THEME["accent"])
+    imgui.push_style_color(imgui.Col_.button_active, THEME["accent"])
+    imgui.push_style_color(imgui.Col_.text, THEME["on_accent"])
+    if imgui.button(okay_text, (button_width, 0)):
+        state = "okay"
+        imgui.close_current_popup()
+    imgui.pop_style_color(4)
+    if cancel_text is not None:
+        imgui.same_line(0, 8)
+        if imgui.button(cancel_text, (cancel_width, 0)):
+            state = "cancel"
             imgui.close_current_popup()
-        if cancel_text is not None:
-            imgui.same_line(0, 8)
-            if imgui.button(cancel_text):
-                state = "cancel"
-                imgui.close_current_popup()
-        imgui.pop_style_color(2)
-        imgui.end_popup()
-    imgui.pop_style_color(1)
+    imgui.end_popup()
     return state
 
 
@@ -289,73 +787,79 @@ def loading(title, message, show):
         When False the modal is closed on the next draw.
     """
     text_width = imgui.calc_text_size(message).x
-    spinner_radius = 16.0
-    padding = 32.0
-    min_width = max(text_width, spinner_radius * 2) + padding
+    spinner_radius = 14.0
+    min_width = max(text_width, spinner_radius * 2) + 48.0
 
     flags = (
         imgui.WindowFlags_.no_title_bar
         | imgui.WindowFlags_.no_resize
         | imgui.WindowFlags_.always_auto_resize
     )
-
     imgui.set_next_window_size_constraints(
         (min_width, 0),
         (float("inf"), float("inf")),
     )
-
     opened, _ = imgui.begin_popup_modal(title, None, flags)
+    if not opened:
+        return
 
-    if opened:
-        window_width = imgui.get_window_width()
-
-        imgui.set_cursor_pos_x((window_width - spinner_radius * 2) * 0.5)
-
-        color = imgui.ImColor(THEME["primary"])
-        imspinner.spinner_arc_rotation("spinner_id", spinner_radius, 4.0, color)
-
-        imgui.dummy((0, 10))
-
-        imgui.set_cursor_pos_x((window_width - text_width) * 0.5)
-        imgui.text_colored(THEME["primary"], message)
-
-        if not show:
-            imgui.close_current_popup()
-
-        imgui.end_popup()
+    window_width = imgui.get_window_width()
+    imgui.dummy((0, 4))
+    imgui.set_cursor_pos_x((window_width - spinner_radius * 2) * 0.5)
+    imspinner.spinner_arc_rotation(
+        "spinner_id", spinner_radius, 3.0, imgui.ImColor(THEME["accent"])
+    )
+    imgui.dummy((0, 4))
+    imgui.set_cursor_pos_x((window_width - text_width) * 0.5)
+    imgui.text(message)
+    if not show:
+        imgui.close_current_popup()
+    imgui.end_popup()
 
 
 def warning_message(message):
-    """Draw a warning icon with primary-colored text.
+    """Draw a warning icon followed by a message.
 
     Parameters
     ----------
     message : str
         Warning to display on the current ImGui line.
     """
-    warning_icon = icons_fontawesome_6.ICON_FA_TRIANGLE_EXCLAMATION
-    imgui.text_colored(THEME["primary"], warning_icon)
-    imgui.same_line(0, 4)
-    imgui.text_colored(THEME["primary"], message)
+    imgui.text_colored(
+        THEME["accent"], icons_fontawesome_6.ICON_FA_TRIANGLE_EXCLAMATION
+    )
+    imgui.same_line(0, 6)
+    imgui.text(message)
 
 
 def color_picker(
     *,
     label="",
+    text=None,
+    icon=None,
     selected_color=(0, 0, 0),
+    swatch=None,
     tooltip="Pick color",
     popup_id="color_picker_popup",
 ):
-    """Create color picker from selected color.
+    """Draw a button showing a color that opens a color picker.
 
     Parameters
     ----------
     label : str, optional
-        Text to put next to the icon.
+        Row label drawn before the button.
+    text : str, optional
+        Button text. If None, the hexadecimal code of the color.
+    icon : str, optional
+        Icon glyph. When given, a toolbar button named ``label`` is drawn instead
+        of a row.
     selected_color : tuple, optional
         Previously selected color.
+    swatch : sequence of tuple of float, optional
+        Colors shown on the button when they are not the single
+        ``selected_color``.
     tooltip : str, optional
-        Tooltip to show when hovering the color picker.
+        Tooltip to show when hovering the button.
     popup_id : str, optional
         Stable popup identifier for this color picker instance.
 
@@ -367,15 +871,20 @@ def color_picker(
         ``color`` contains RGB values in ``[0, 1]`` after any edit, and
         ``is_open`` is True when the color picker popup is currently open.
     """
-
     changed = False
     color = selected_color
     is_open = False
-    color_palette_icon = icons_fontawesome_6.ICON_FA_PALETTE
-    imgui.text_colored(THEME["text"], f"{color_palette_icon} {label}")
-    if imgui.is_item_hovered():
-        imgui.set_tooltip(tooltip)
-    if imgui.is_item_clicked():
+    if icon is not None:
+        clicked = tool_button(label, icon, tooltip)
+    else:
+        _row_label(label)
+        if text is None:
+            channels = [round(float(channel) * 255) for channel in selected_color[:3]]
+            text = "#{:02X}{:02X}{:02X}".format(*channels)
+        clicked = button(
+            f"{text}##{popup_id}", swatch=swatch or [selected_color], tooltip=tooltip
+        )
+    if clicked:
         imgui.open_popup(popup_id)
     if imgui.begin_popup(popup_id):
         is_open = True
@@ -390,8 +899,18 @@ def color_picker(
     return changed, color, is_open
 
 
-def downloader(label, callback, *, extension="*.*", type="viz", file_name="save.txt"):
-    """Render a themed file downloader button.
+def downloader(
+    label,
+    callback,
+    *,
+    extension="*.*",
+    type="viz",
+    file_name="save.txt",
+    enabled=True,
+    tooltip=None,
+    width=0,
+):
+    """Draw a button that opens a save dialog.
 
     Parameters
     ----------
@@ -411,14 +930,22 @@ def downloader(label, callback, *, extension="*.*", type="viz", file_name="save.
         - "buan_colors": BUAN color mapping files
     file_name : str, optional
         File name suggested in the save dialog.
+    enabled : bool, optional
+        Whether there is something to save.
+    tooltip : str, optional
+        Text shown on hover.
+    width : float, optional
+        Button width in pixels; 0 fits the content.
     """
-    download_icon = icons_fontawesome_6.ICON_FA_DOWNLOAD
-    imgui.text_colored(THEME["text"], f"{download_icon} {label}")
-    if imgui.is_item_hovered():
-        imgui.set_mouse_cursor(imgui.MouseCursor_.hand)
-    if imgui.is_item_clicked():
+    if button(
+        label,
+        icon=icons_fontawesome_6.ICON_FA_DOWNLOAD,
+        enabled=enabled,
+        tooltip=tooltip,
+        width=width,
+    ):
         render_file_dialog(
-            title=f"Save {label}",
+            title=label,
             name=f"{label} ({extension})",
             extensions=extension,
             multiselect=False,
@@ -437,8 +964,9 @@ def uploader(
     multiselect=False,
     selected=False,
     type="viz",
+    width=0,
 ):
-    """Render a themed file uploader button.
+    """Draw a button that opens a file selection dialog.
 
     Parameters
     ----------
@@ -451,7 +979,7 @@ def uploader(
     multiselect : bool, optional
         Whether to allow selecting multiple files.
     selected : bool or str, optional
-        Whether the uploader is in a selected state, affecting its appearance.
+        Name of the loaded file, shown instead of ``label``.
     type : str, optional
         Type of file being uploaded, used to determine callback behavior.
 
@@ -459,16 +987,19 @@ def uploader(
         - "roi": Region of Interest files
         - "shm_coeff": Spherical Harmonics Coefficients files
         - "buan_colors": BUAN color mapping files
+    width : float, optional
+        Button width in pixels; 0 fits the content.
     """
-
-    upload_icon = icons_fontawesome_6.ICON_FA_UPLOAD
-    imgui.text_colored(
-        THEME["text"] if not selected else THEME["primary"],
-        f"{upload_icon} {label}" if not selected else f"{upload_icon} {selected}",
-    )
-    if imgui.is_item_hovered():
-        imgui.set_mouse_cursor(imgui.MouseCursor_.hand)
-    if imgui.is_item_clicked():
+    text = label
+    if selected:
+        text = fit_text(str(selected), width - 48.0) if width > 0 else str(selected)
+    if button(
+        f"{text}##{label}",
+        icon=icons_fontawesome_6.ICON_FA_UPLOAD,
+        active=bool(selected),
+        tooltip=str(selected) if selected else None,
+        width=width,
+    ):
         render_file_dialog(
             title=f"Select {label}",
             name=f"{label} ({extension})",
@@ -480,333 +1011,211 @@ def uploader(
 
 
 def toggle_button(value, *, label=""):
-    """Render a toggle button with an icon indicating the on/off state.
+    """Draw a switch, with an optional label that is clickable too.
 
     Parameters
     ----------
     value : bool
         Current state of the toggle.
     label : str
-        Text rendered next to the toggle button.
+        Text at the left end of the row; the switch is then at its right end.
 
     Returns
     -------
     tuple
         The tuple of the state (changed, value).
     """
-
-    if label and label != "":
-        imgui.text_colored(THEME["text"], label)
-        imgui.same_line(0, 8)
-
-    prev_value = value
-    toggle_icon = (
-        icons_fontawesome_6.ICON_FA_TOGGLE_ON
-        if value
-        else icons_fontawesome_6.ICON_FA_TOGGLE_OFF
-    )
-    toggle_color = THEME["primary"] if value else THEME["text"]
-    imgui.text_colored(toggle_color, toggle_icon)
-    if imgui.is_item_clicked():
+    track_width, track_height = 32.0, 18.0
+    row_width = imgui.get_content_region_avail().x if label else track_width
+    imgui.invisible_button(f"##toggle_{label}", (row_width, ROW_HEIGHT))
+    hovered = imgui.is_item_hovered()
+    changed = imgui.is_item_clicked()
+    if changed:
         value = not value
 
-    return prev_value != value, value
+    start = imgui.get_item_rect_min()
+    end = imgui.get_item_rect_max()
+    if label:
+        _draw_text(start.x, start.y, ROW_HEIGHT, label, _color("text_muted"))
+    draw_list = imgui.get_window_draw_list()
+    left = end.x - track_width
+    top = start.y + (ROW_HEIGHT - track_height) * 0.5
+    radius = track_height * 0.5
+    track_color = "accent" if value else ("control_hover" if hovered else "control")
+    draw_list.add_rect_filled(
+        (left, top), (end.x, top + track_height), _color(track_color), radius
+    )
+    if not value:
+        draw_list.add_rect(
+            (left, top),
+            (end.x, top + track_height),
+            _color("track"),
+            radius,
+            thickness=1.0,
+        )
+    knob_x = end.x - radius if value else left + radius
+    draw_list.add_circle_filled(
+        (knob_x, top + radius),
+        radius - 4.0,
+        _color("on_accent" if value else "text"),
+    )
+    return changed, value
 
 
-def render_section_header(
-    label,
-    *,
-    is_open=True,
-    is_visible=True,
-    type=None,
-    width=0,
-    height=40,
-    padding_x=12,
-    info=None,
-    show_close=True,
-    show_info=True,
-):
-    """Draw a custom section header with a toggle arrow.
+def disclosure(label, is_open):
+    """Draw the heading that shows or hides the controls below it.
 
     Parameters
     ----------
     label : str
-        Text to render in the header.
+        Heading.
+    is_open : bool
+        Whether the controls are shown.
+
+    Returns
+    -------
+    bool
+        Updated state.
+    """
+    width = imgui.get_content_region_avail().x
+    imgui.invisible_button(f"##disclosure_{label}", (width, ROW_HEIGHT))
+    if imgui.is_item_clicked():
+        is_open = not is_open
+    start = imgui.get_item_rect_min()
+    color = _color("text" if imgui.is_item_hovered() else "text_muted")
+    icon = (
+        icons_fontawesome_6.ICON_FA_CHEVRON_DOWN
+        if is_open
+        else icons_fontawesome_6.ICON_FA_CHEVRON_RIGHT
+    )
+    _draw_text(start.x, start.y, ROW_HEIGHT, label, color)
+    text_width = imgui.calc_text_size(label).x
+    imgui.push_font(None, 10.0)
+    _draw_text(start.x + text_width + 8.0, start.y, ROW_HEIGHT, icon, color)
+    imgui.pop_font()
+    return is_open
+
+
+def render_group_header(label, *, is_open=True, is_visible=True, count=1):
+    """Draw the heading of a group of layers.
+
+    Parameters
+    ----------
+    label : str
+        Group name.
     is_open : bool, optional
-        Current open state for the section. The returned value reflects toggling.
+        Whether the group is expanded.
     is_visible : bool, optional
-        Current visibility state for the section.
-    type : str, optional
-        Type of section. Used to determine the icon shown.
-    width : int, optional
-        Header width in pixels. If 0 or negative, uses available width.
-    height : int, optional
-        Header height in pixels.
-    padding_x : int, optional
-        Horizontal padding between the icon and label.
-    info : str, optional
-        Additional info text shown in a tooltip when hovering the header. If not
-        provided, no tooltip is shown.
-    show_close : bool, optional
-        Whether to show the close/remove button.
-    show_info : bool, optional
-        Whether to show the info button.
+        Whether the group is shown in the 3D view.
+    count : int, optional
+        Number of layers in the group.
 
     Returns
     -------
     is_open : bool
-        Updated expanded state for the section panel.
+        Updated expanded state.
     is_visible : bool
-        Updated actor visibility preference.
-    is_close : bool
-        True if the user clicked remove this frame.
-    is_changed : bool
-        True if the header body selected the visualization this frame.
+        Updated visibility.
     """
     imgui.push_id(label)
-
-    total_width = width if width and width > 0 else imgui.get_content_region_avail().x
-    bg = imgui.get_color_u32(WINDOW_THEME["background_color"])
-    text_color = imgui.get_color_u32(WINDOW_THEME["title_color"])
-    accent_color = imgui.get_color_u32(WINDOW_THEME["title_active_color"])
-    collapse_color = imgui.get_color_u32(WINDOW_THEME["collapse_color"])
-
-    start = imgui.get_cursor_screen_pos()
-    end = (start.x + total_width - 10, start.y + height)
-    draw_list = imgui.get_window_draw_list()
-
-    draw_list.add_rect_filled(start, end, bg)
-
-    hovered = imgui.is_mouse_hovering_rect(start, end)
-    active = hovered and imgui.is_mouse_down(imgui.MouseButton_.left)
-
-    color = accent_color if (hovered or active or is_open) else text_color
-
-    if type == "image":
-        type_icon = icons_fontawesome_6.ICON_FA_BRAIN
-    elif type == "roi":
-        type_icon = icons_fontawesome_6.ICON_FA_CROSSHAIRS
-    elif type == "surface":
-        type_icon = icons_fontawesome_6.ICON_FA_GLOBE
-    elif type == "peak":
-        type_icon = icons_fontawesome_6.ICON_FA_STAR_OF_LIFE
-    elif type == "tractography":
-        type_icon = icons_fontawesome_6.ICON_FA_BACON
-    elif type == "sh_glyph":
-        type_icon = icons_fontawesome_6.ICON_FA_ATOM
-    else:
-        type_icon = icons_fontawesome_6.ICON_FA_CUBES
-    type_icon_size = imgui.calc_text_size(type_icon)
-    type_icon_pos = (start.x, start.y + (height - type_icon_size.y) * 0.5)
-    draw_list.add_text(type_icon_pos, color, type_icon)
-
-    label_size = imgui.calc_text_size(label)
-    icon_size = imgui.ImVec2(0, 0)
-    arrow_icon = (
-        icons_fontawesome_6.ICON_FA_ANGLE_UP
-        if is_open
-        else icons_fontawesome_6.ICON_FA_ANGLE_DOWN
-    )
-    info_icon = icons_fontawesome_6.ICON_FA_CIRCLE_INFO
-    close_icon = icons_fontawesome_6.ICON_FA_XMARK
-    show_icon = (
-        icons_fontawesome_6.ICON_FA_CIRCLE_DOT
-        if is_visible
-        else icons_fontawesome_6.ICON_FA_CIRCLE
-    )
-    info_icon_size = imgui.calc_text_size(info_icon)
-    close_icon_size = imgui.calc_text_size(close_icon)
-    show_icon_size = imgui.calc_text_size(show_icon)
-    arrow_icon_size = imgui.calc_text_size(arrow_icon)
-    icon_size_x = show_icon_size.x + arrow_icon_size.x + (padding_x * 2)
-    if show_close:
-        icon_size_x += close_icon_size.x + padding_x
-    if show_info:
-        icon_size_x += info_icon_size.x + padding_x
-    icon_size = imgui.ImVec2(icon_size_x, arrow_icon_size.y)
-
-    available_label_width = total_width - type_icon_size.x - icon_size.x - padding_x * 2
-    ellipsis_text = "..."
-    show_ellipsis = label_size.x > available_label_width > 0
-    display_text = label
-    label_pos = (
-        start.x + type_icon_size.x + padding_x,
-        start.y + (height - label_size.y) * 0.5,
-    )
-
-    if show_ellipsis:
-        ellipsis_size = imgui.calc_text_size(ellipsis_text)
-        max_label_width = max(0, available_label_width - ellipsis_size.x)
-        trimmed_label = label
-        while trimmed_label and imgui.calc_text_size(trimmed_label).x > max_label_width:
-            trimmed_label = trimmed_label[:-1]
-        display_text = trimmed_label.rstrip()
-        display_text += ellipsis_text
-        label_min, label_max = _calculate_hit_box(label_pos, label_size)
-        label_hovered = imgui.is_mouse_hovering_rect(label_min, label_max)
-        if label_hovered:
-            imgui.set_tooltip(label)
-
-    draw_list.add_text(label_pos, color, display_text)
-
-    pos_x = end[0] - icon_size.x
-    pos_y = start.y + (height - icon_size.y) * 0.6
-
-    show_icon_min, show_icon_max = _calculate_hit_box((pos_x, pos_y), show_icon_size)
-    show_icon_hovered = imgui.is_mouse_hovering_rect(show_icon_min, show_icon_max)
-    draw_list.add_text(
-        (pos_x, pos_y), accent_color if is_visible else text_color, show_icon
-    )
-    pos_x += show_icon_size.x + padding_x
-    if show_icon_hovered:
-        imgui.set_tooltip("Toggle visibility")
-
-    close_icon_hovered = False
-    if show_close:
-        close_icon_min, close_icon_max = _calculate_hit_box(
-            (pos_x, pos_y), close_icon_size
-        )
-        close_icon_hovered = imgui.is_mouse_hovering_rect(
-            close_icon_min, close_icon_max
-        )
-        draw_list.add_text((pos_x, pos_y), text_color, close_icon)
-        pos_x += close_icon_size.x + padding_x
-        if close_icon_hovered:
-            imgui.set_tooltip("Remove visualization")
-
-    # if type == "image":
-    #     draw_list.add_text((pos_x, pos_y), text_color, table_icon)
-    #     pos_x += table_icon_size.x + padding_x
-
-    if show_info:
-        info_icon_min, info_icon_max = _calculate_hit_box(
-            (pos_x, pos_y), info_icon_size
-        )
-        show_info_tooltip = imgui.is_mouse_hovering_rect(info_icon_min, info_icon_max)
-        draw_list.add_text(
-            (pos_x, pos_y),
-            accent_color if show_info_tooltip else text_color,
-            info_icon,
-        )
-        if show_info_tooltip and info:
-            imgui.set_tooltip(info)
-        pos_x += info_icon_size.x + padding_x
-
-    arrow_pos = (pos_x, pos_y)
-    arrow_icon_min, arrow_icon_max = _calculate_hit_box(arrow_pos, arrow_icon_size)
-    arrow_icon_hovered = imgui.is_mouse_hovering_rect(arrow_icon_min, arrow_icon_max)
-    draw_list.add_text(arrow_pos, collapse_color, arrow_icon)
-    draw_list.add_rect_filled(
-        (label_pos[0], height + start.y - 2),
-        end,
-        text_color,
-        0,
-        0,
-    )
-
-    imgui.set_cursor_screen_pos(start)
-    imgui.invisible_button("section_header_button", (total_width, height))
-
-    is_close = False
-    is_changed = False
-    if show_icon_hovered and imgui.is_mouse_clicked(imgui.MouseButton_.left):
-        is_visible = not is_visible
-    elif close_icon_hovered and imgui.is_mouse_clicked(imgui.MouseButton_.left):
-        is_close = True
-    elif arrow_icon_hovered and imgui.is_mouse_clicked(imgui.MouseButton_.left):
+    row_width = imgui.get_content_region_avail().x
+    imgui.invisible_button("group", (row_width - ROW_HEIGHT - 8.0, ROW_HEIGHT))
+    if imgui.is_item_clicked():
         is_open = not is_open
-    elif imgui.is_item_clicked():
-        is_changed = True
-
+    start = imgui.get_item_rect_min()
+    color = _color("text" if imgui.is_item_hovered() else "text_muted")
+    icon = (
+        icons_fontawesome_6.ICON_FA_CHEVRON_DOWN
+        if is_open
+        else icons_fontawesome_6.ICON_FA_CHEVRON_RIGHT
+    )
+    imgui.push_font(None, 10.0)
+    _draw_text(start.x + 8.0, start.y, ROW_HEIGHT, icon, color)
+    imgui.pop_font()
+    imgui.push_font(None, FONT_SIZE_SMALL)
+    text = label if is_open else f"{label} ({count})"
+    _draw_text(start.x + 24.0, start.y, ROW_HEIGHT, text, color)
+    imgui.pop_font()
+    imgui.same_line(0, 0)
+    is_visible = visibility_button("group_eye", is_visible, name=f"all {label}")
     imgui.pop_id()
-    return is_open, is_visible, is_close, is_changed
+    return is_open, is_visible
 
 
-def render_group(label, items, *, row_height=26, label_width=36, line_indent=8):
-    """Render a grouped list with a tree-like label column and custom rows.
+def render_layer_row(
+    label,
+    *,
+    kind=None,
+    is_selected=False,
+    is_visible=True,
+    swatch=None,
+    indent=False,
+):
+    """Draw one layer of the layer list.
 
     Parameters
     ----------
     label : str
-        Group heading shown above the table.
-    items : list of tuple
-        Sequence of items where each entry is
-        ``(render_fn)`` or ``(render_fn, args, kwargs)``.
-        ``render_fn`` is called with the provided args/kwargs in the content column.
-    row_height : int, optional
-        Height of each row in pixels.
-    label_width : int, optional
-        Width of the label column in pixels.
-    line_indent : int, optional
-        Horizontal indent for the guide line from the row start.
+        Layer name.
+    kind : str, optional
+        Kind of layer, one of the keys of ``LAYER_NAMES``, for its icon.
+    is_selected : bool, optional
+        Whether the settings of this layer are shown.
+    is_visible : bool, optional
+        Whether the layer is shown in the 3D view.
+    swatch : sequence of tuple of float, optional
+        Colors the layer has in the 3D view.
+    indent : bool, optional
+        Whether the layer is below a group heading.
 
     Returns
     -------
-    list of tuple or None
-        A list of values returned from each ``render_fn`` call, or ``None`` when
-        ``items`` is empty.
+    is_visible : bool
+        Updated visibility.
+    is_clicked : bool
+        True on the frame the row, except its eye, is pressed.
     """
-    if not items:
-        return
-
-    label_color = THEME["text"]
-    line_color = imgui.get_color_u32(label_color)
-
-    imgui.text_colored(label_color, label)
-    imgui.spacing()
-
-    flags = imgui.TableFlags_.sizing_fixed_fit | imgui.TableFlags_.pad_outer_x
-    if imgui.begin_table(f"group_{label}", 2, flags):
-        imgui.table_setup_column(
-            "labels", imgui.TableColumnFlags_.width_fixed, label_width
+    imgui.push_id(label)
+    row_width = imgui.get_content_region_avail().x
+    label_width = row_width - ROW_HEIGHT - 8.0
+    imgui.invisible_button("layer", (label_width, ROW_HEIGHT))
+    is_clicked = imgui.is_item_clicked()
+    hovered = imgui.is_item_hovered()
+    start = imgui.get_item_rect_min()
+    draw_list = imgui.get_window_draw_list()
+    if is_selected or hovered:
+        draw_list.add_rect_filled(
+            start,
+            (start.x + row_width, start.y + ROW_HEIGHT),
+            _color("selection" if is_selected else "control"),
+            6.0,
         )
-        imgui.table_setup_column("content", imgui.TableColumnFlags_.width_stretch)
-
-        draw_list = imgui.get_window_draw_list()
-        text_height = imgui.get_text_line_height()
-
-        render_data = []
-        total_items = len(items)
-        for idx, item in enumerate(items):
-            render_fn, *rest = item
-            args, kwargs = (), {}
-            if rest:
-                args = rest[0] if len(rest) >= 1 else ()
-                kwargs = rest[1] if len(rest) >= 2 else {}
-
-            imgui.table_next_row(imgui.TableRowFlags_.none, row_height)
-
-            imgui.table_set_column_index(0)
-            row_pos = imgui.get_cursor_screen_pos()
-            line_x = row_pos.x + line_indent
-            text_x = line_x + 16
-            center_y = row_pos.y + row_height * 0.4
-            is_last = idx == total_items - 1
-            vertical_end_y = center_y if is_last else row_pos.y + row_height
-
-            draw_list.add_line(
-                imgui.ImVec2(line_x, row_pos.y),
-                imgui.ImVec2(line_x, vertical_end_y),
-                line_color,
-                1.0,
-            )
-            draw_list.add_line(
-                imgui.ImVec2(line_x, center_y),
-                imgui.ImVec2(text_x, center_y),
-                line_color,
-                1.0,
-            )
-
-            text_y = center_y - text_height * 0.5
-            imgui.set_cursor_screen_pos((text_x, text_y))
-            imgui.dummy((1, text_height))
-
-            imgui.table_set_column_index(1)
-            data = render_fn(*args, **kwargs)
-            render_data.append(data)
-
-        imgui.end_table()
-        return render_data
+    x = start.x + (24.0 if indent else 8.0)
+    draw_layer_icon(
+        draw_list,
+        (x, start.y + (ROW_HEIGHT - LAYER_ICON_SIZE) * 0.5),
+        kind,
+        colors=swatch,
+        alpha=1.0 if is_visible else 0.4,
+    )
+    text_x = x + LAYER_ICON_SIZE + 10.0
+    text = fit_text(label, start.x + label_width - text_x)
+    if hovered:
+        if kind in LAYER_NAMES and imgui.get_mouse_pos().x < text_x:
+            imgui.set_tooltip(LAYER_NAMES[kind])
+        elif text != label:
+            imgui.set_tooltip(label)
+    _draw_text(
+        text_x,
+        start.y,
+        ROW_HEIGHT,
+        text,
+        _color("text" if is_visible else "text_muted"),
+    )
+    imgui.same_line(0, 0)
+    is_visible = visibility_button("eye", is_visible)
+    imgui.pop_id()
+    return is_visible, is_clicked
 
 
 def create_numeric_input(
@@ -816,9 +1225,8 @@ def create_numeric_input(
     value_type="int",
     step=1,
     format="%.3f",
-    label_width=0,
     width=106,
-    height=32,
+    height=ROW_HEIGHT,
 ):
     """Render a themed numeric spinner with editable value field.
 
@@ -834,9 +1242,6 @@ def create_numeric_input(
         Increment/decrement amount used by spinner clicks.
     format : str, optional
         Display format used for floating-point values.
-    label_width : int, optional
-        Fixed width reserved for the label column in pixels. Use 0 to size from
-        content.
     width : int, optional
         Width of the input box in pixels.
     height : int, optional
@@ -879,19 +1284,7 @@ def create_numeric_input(
 
     imgui.push_id(label)
 
-    visible_label = label.split("##", 1)[0]
-    if visible_label:
-        imgui.align_text_to_frame_padding()
-        imgui.text_colored(THEME["text"], visible_label)
-        if label_width and label_width > 0:
-            text_width = imgui.calc_text_size(visible_label).x
-            spacing = max(16.0, float(label_width) - text_width)
-            imgui.same_line(0, spacing)
-        else:
-            imgui.same_line(0, 16)
-    elif label_width and label_width > 0:
-        imgui.dummy((float(label_width), imgui.get_text_line_height()))
-        imgui.same_line(0, 16)
+    _row_label(label)
 
     edit_key = imgui.get_id("##numeric_input_edit_state")
     editing_prev = _NUMERIC_INPUT_EDITING.get(edit_key, False)
@@ -907,24 +1300,16 @@ def create_numeric_input(
     frame_min = imgui.get_item_rect_min()
     frame_max = imgui.get_item_rect_max()
     draw_list = imgui.get_window_draw_list()
-    frame_color = imgui.get_color_u32(THEME["background"])
-    primary_color = imgui.get_color_u32(THEME["primary"])
-    inactive_color = imgui.get_color_u32(THEME["text"])
     is_emphasized = imgui.is_item_active() or editing_prev
-    chrome_color = primary_color if is_emphasized else inactive_color
+    chrome_color = _color("text_muted")
 
     arrow_col_width = max(20.0, min(26.0, control_width * 0.26))
     separator_x = frame_max.x - arrow_col_width
     middle_y = (frame_min.y + frame_max.y) * 0.5
 
-    draw_list.add_rect_filled(frame_min, frame_max, frame_color, 6.0)
-    draw_list.add_rect(frame_min, frame_max, chrome_color, 6.0, thickness=1.0)
-    draw_list.add_line(
-        imgui.ImVec2(separator_x, frame_min.y + 1),
-        imgui.ImVec2(separator_x, frame_max.y - 1),
-        chrome_color,
-        1.0,
-    )
+    draw_list.add_rect_filled(frame_min, frame_max, _color("control"), 6.0)
+    if is_emphasized:
+        draw_list.add_rect(frame_min, frame_max, _color("accent"), 6.0, thickness=1.0)
 
     top_arrow_min = imgui.ImVec2(separator_x, frame_min.y)
     top_arrow_max = imgui.ImVec2(frame_max.x, middle_y)
@@ -933,16 +1318,15 @@ def create_numeric_input(
     value_min = imgui.ImVec2(frame_min.x, frame_min.y)
     value_max = imgui.ImVec2(separator_x, frame_max.y)
 
-    increase = imgui.is_mouse_hovering_rect(
-        top_arrow_min, top_arrow_max
-    ) and imgui.is_mouse_clicked(imgui.MouseButton_.left)
-    decrease = imgui.is_mouse_hovering_rect(
+    # Not for clicks in a popup drawn over the field.
+    clicked = imgui.is_mouse_clicked(
+        imgui.MouseButton_.left
+    ) and imgui.is_window_hovered(imgui.HoveredFlags_.allow_when_blocked_by_active_item)
+    increase = clicked and imgui.is_mouse_hovering_rect(top_arrow_min, top_arrow_max)
+    decrease = clicked and imgui.is_mouse_hovering_rect(
         bottom_arrow_min, bottom_arrow_max
-    ) and imgui.is_mouse_clicked(imgui.MouseButton_.left)
-
-    clicked_value = imgui.is_mouse_hovering_rect(
-        value_min, value_max
-    ) and imgui.is_mouse_clicked(imgui.MouseButton_.left)
+    )
+    clicked_value = clicked and imgui.is_mouse_hovering_rect(value_min, value_max)
 
     base_value = draft_value if (editing_prev or clicked_value) else current
     new_value = (
@@ -966,7 +1350,6 @@ def create_numeric_input(
     imgui.push_style_color(imgui.Col_.frame_bg, (0, 0, 0, 0))
     imgui.push_style_color(imgui.Col_.frame_bg_hovered, (0, 0, 0, 0))
     imgui.push_style_color(imgui.Col_.frame_bg_active, (0, 0, 0, 0))
-    imgui.push_style_color(imgui.Col_.text, THEME["primary"])
 
     if clicked_value:
         imgui.set_keyboard_focus_here()
@@ -1024,34 +1407,31 @@ def create_numeric_input(
         _NUMERIC_INPUT_EDITING[edit_key] = False
         _NUMERIC_INPUT_DRAFT.pop(edit_key, None)
 
-    imgui.pop_style_color(4)
+    imgui.pop_style_color(3)
     imgui.pop_style_var(3)
     imgui.pop_item_width()
 
-    up_icon = icons_fontawesome_6.ICON_FA_CARET_UP
-    down_icon = icons_fontawesome_6.ICON_FA_CARET_DOWN
-    up_size = imgui.calc_text_size(up_icon)
-    down_size = imgui.calc_text_size(down_icon)
-    arrow_center_x = separator_x + (frame_max.x - separator_x) * 0.5
-    up_pos = (arrow_center_x - up_size.x * 0.5, frame_min.y)
-    down_pos = (
-        arrow_center_x - down_size.x * 0.5,
-        frame_max.y - down_size.y,
-    )
-    draw_list.add_text(up_pos, chrome_color, up_icon)
-    draw_list.add_text(down_pos, chrome_color, down_icon)
+    imgui.push_font(None, 9.0)
+    half_height = middle_y - frame_min.y
+    for icon, top in (
+        (icons_fontawesome_6.ICON_FA_CHEVRON_UP, frame_min.y + 2.0),
+        (icons_fontawesome_6.ICON_FA_CHEVRON_DOWN, middle_y - 2.0),
+    ):
+        icon_x = separator_x + (arrow_col_width - imgui.calc_text_size(icon).x) * 0.5
+        _draw_text(icon_x, top, half_height, icon, chrome_color)
+    imgui.pop_font()
 
     imgui.pop_id()
     return changed, output_value
 
 
-def segmented_switch(label, options, value, *, width=0, height=28):
-    """Render a segmented switch control.
+def segmented_switch(label, options, value, *, width=0):
+    """Draw a control choosing one of a few options.
 
     Parameters
     ----------
     label : str
-        Text rendered next to the switch.
+        Label of the row.
     options : list of str
         Labels for each segment in the switch.
     value : str
@@ -1059,8 +1439,6 @@ def segmented_switch(label, options, value, *, width=0, height=28):
         is used.
     width : int, optional
         Total width for the switch. If 0 or negative, uses the available width.
-    height : int, optional
-        Height for each segment in pixels.
 
     Returns
     -------
@@ -1071,100 +1449,53 @@ def segmented_switch(label, options, value, *, width=0, height=28):
         return False, value
 
     imgui.push_id(label)
-
     value_options = [option.title() for option in options]
     current_value = value if value in value_options else options[0]
-    label_color = THEME["text"]
-    imgui.push_style_var(imgui.StyleVar_.frame_padding, (12.0, 6.0))
-    imgui.align_text_to_frame_padding()
-    imgui.text_colored(label_color, label)
-    imgui.same_line(0, 28)
-
-    available_width = imgui.get_content_region_avail().x
-    total_width = width if width and width > 0 else available_width
-    count = len(options)
-    button_width = total_width / count if total_width > 0 else 80.0
-
-    selected_bg = imgui.get_color_u32(SWITCH_THEME["active_color"])
-    selected_text = SWITCH_THEME["active_text_color"]
-    inactive_text = SWITCH_THEME["inactive_text_color"]
-    container_bg = SWITCH_THEME["background_color"]
-    border_color = imgui.get_color_u32(SWITCH_THEME["border_color"])
-    container_rounding = 6.0
-
-    imgui.push_style_var(imgui.StyleVar_.item_spacing, (0.0, 0.0))
-    imgui.push_style_var(imgui.StyleVar_.frame_border_size, 0.0)
-    imgui.push_style_var(imgui.StyleVar_.frame_rounding, container_rounding)
-
-    imgui.push_style_color(imgui.Col_.button, (0, 0, 0, 0))
-    imgui.push_style_color(imgui.Col_.button_hovered, (0, 0, 0, 0))
-    imgui.push_style_color(imgui.Col_.button_active, (0, 0, 0, 0))
-
-    changed = False
     new_value = current_value
+    _row_label(label)
 
-    button_height = max(height, imgui.get_frame_height())
+    total_width = width if width > 0 else imgui.get_content_region_avail().x
+    segment_width = total_width / len(options)
     start = imgui.get_cursor_screen_pos()
-    end = (start.x + button_width * count, start.y + button_height)
     draw_list = imgui.get_window_draw_list()
     draw_list.add_rect_filled(
-        start, end, imgui.get_color_u32(container_bg), container_rounding
+        start,
+        (start.x + total_width, start.y + ROW_HEIGHT),
+        _color("control"),
+        6.0,
     )
-
-    for idx, option in enumerate(value_options):
-        if idx > 0:
+    for index, option in enumerate(value_options):
+        if index:
             imgui.same_line(0, 0)
-
-        segment_start = (start.x + idx * button_width, start.y)
-        segment_end = (segment_start[0] + button_width, start.y + button_height)
-
-        is_selected = option == current_value
-        if is_selected:
-            if count == 1:
-                corner_flags = imgui.ImDrawFlags_.round_all
-            elif idx == 0:
-                corner_flags = imgui.ImDrawFlags_.round_left
-            elif idx == count - 1:
-                corner_flags = imgui.ImDrawFlags_.round_right
-            else:
-                corner_flags = imgui.ImDrawFlags_.round_none
-            draw_list.add_rect_filled(
-                segment_start,
-                segment_end,
-                selected_bg,
-                container_rounding,
-                corner_flags,
-            )
-
-        imgui.push_style_color(
-            imgui.Col_.text, selected_text if is_selected else inactive_text
-        )
-
-        if (
-            imgui.button(options[idx], (button_width, button_height))
-            and option != current_value
-        ):
-            changed = True
+        if imgui.invisible_button(option, (segment_width, ROW_HEIGHT)):
             new_value = option
-
-        imgui.pop_style_color(1)
-
-    draw_list.add_rect(start, end, border_color, container_rounding, thickness=1.5)
-
-    imgui.pop_style_color(3)
-    imgui.pop_style_var(4)
+        is_selected = option == current_value
+        rect_min = imgui.get_item_rect_min()
+        rect_max = imgui.get_item_rect_max()
+        if is_selected:
+            segment_min = (rect_min.x + 2.0, rect_min.y + 2.0)
+            segment_max = (rect_max.x - 2.0, rect_max.y - 2.0)
+            draw_list.add_rect_filled(segment_min, segment_max, _color("track"), 4.0)
+        emphasized = is_selected or imgui.is_item_hovered()
+        _draw_text(
+            rect_min.x + (segment_width - imgui.calc_text_size(options[index]).x) * 0.5,
+            rect_min.y,
+            ROW_HEIGHT,
+            options[index],
+            _color("text" if emphasized else "text_muted"),
+        )
     imgui.pop_id()
 
-    return changed, new_value
+    return new_value != current_value, new_value
 
 
-def dropdown(label, options, value, *, width=0, height=0):
-    """Render a themed dropdown/combobox control.
+def dropdown(label, options, value, *, width=0, preview=None):
+    """Draw a dropdown list.
 
     Parameters
     ----------
     label : str
-        Text rendered next to the dropdown.
+        Label of the row.
     options : list[str]
         Available options displayed in the dropdown.
     value : str
@@ -1172,9 +1503,8 @@ def dropdown(label, options, value, *, width=0, height=0):
         option is used.
     width : int, optional
         Width of the dropdown in pixels. If 0 or negative, uses available space.
-    height : int, optional
-        Height of the dropdown control in pixels. If 0 or negative, uses the
-        default style height.
+    preview : callable, optional
+        ``preview(option)`` returns the RGB colors drawn next to an option.
 
     Returns
     -------
@@ -1185,91 +1515,166 @@ def dropdown(label, options, value, *, width=0, height=0):
         return False, value
 
     imgui.push_id(label)
-    label_color = THEME["text"]
-    imgui.align_text_to_frame_padding()
-    imgui.text_colored(label_color, label)
-    imgui.same_line(0, 16)
-
+    _row_label(label)
     current_value = value if value in options else options[0]
-    available_width = imgui.get_content_region_avail().x
-    combo_width = width if width and width > 0 else max(140.0, available_width)
-    padding_x = 10.0
-    arrow_icon = icons_fontawesome_6.ICON_FA_ANGLE_DOWN
-
-    frame_bg = DROPDOWN_THEME["background_color"]
-    border_color = DROPDOWN_THEME["border_color"]
-    text_color = DROPDOWN_THEME["selected_color"]
-    highlight = DROPDOWN_THEME["hover_color"]
-    arrow_color = DROPDOWN_THEME["arrow_color"]
-
-    imgui.set_next_item_width(combo_width)
-    style_var_count = 3
-    imgui.push_style_var(imgui.StyleVar_.frame_rounding, 6.0)
-    imgui.push_style_var(imgui.StyleVar_.frame_border_size, 1.0)
-    imgui.push_style_var(imgui.StyleVar_.item_spacing, (0.0, 10.0))
-    if height and height > 0:
-        default_padding = imgui.get_style().frame_padding.x
-        text_height = imgui.get_text_line_height()
-        vertical_padding = max(0.0, (float(height) - text_height) * 0.5)
-        imgui.push_style_var(
-            imgui.StyleVar_.frame_padding, (default_padding, vertical_padding)
-        )
-        style_var_count += 1
-    imgui.push_style_color(imgui.Col_.frame_bg, frame_bg)
-    imgui.push_style_color(imgui.Col_.frame_bg_hovered, frame_bg)
-    imgui.push_style_color(imgui.Col_.frame_bg_active, frame_bg)
-    imgui.push_style_color(imgui.Col_.border, border_color)
-    imgui.push_style_color(imgui.Col_.text, text_color)
-    imgui.push_style_color(imgui.Col_.header, highlight)
-    imgui.push_style_color(imgui.Col_.header_hovered, highlight)
-    imgui.push_style_color(imgui.Col_.header_active, highlight)
-
-    combo_flags = imgui.ComboFlags_.height_regular | imgui.ComboFlags_.no_arrow_button
-    changed = False
     new_value = current_value
-    opened = imgui.begin_combo(f"##{label}_dropdown", "", combo_flags)
+    swatch_size = (44.0, 10.0)
+    text_offset = swatch_size[0] + 8.0 if preview is not None else 0.0
 
-    frame_min = imgui.get_item_rect_min()
-    frame_max = imgui.get_item_rect_max()
-    draw_list = imgui.get_window_draw_list()
-    arrow_size = imgui.calc_text_size(arrow_icon)
-    arrow_pos = (
-        frame_max.x - padding_x - arrow_size.x,
-        frame_min.y + (frame_max.y - frame_min.y - arrow_size.y) * 0.52,
+    combo_start = imgui.get_cursor_screen_pos()
+    combo_width = width if width > 0 else imgui.get_content_region_avail().x
+    imgui.set_next_item_width(combo_width)
+    text_height = imgui.get_text_line_height()
+    imgui.push_style_var(
+        imgui.StyleVar_.frame_padding, (10.0, (ROW_HEIGHT - text_height) * 0.5)
     )
-    preview_size = imgui.calc_text_size(current_value)
-    preview_min_x = frame_min.x + padding_x
-    preview_max_x = frame_max.x - (padding_x * 2.0 + arrow_size.x)
-    preview_width = max(0.0, preview_max_x - preview_min_x)
-    preview_x = preview_min_x + max(0.0, (preview_width - preview_size.x) * 0.5)
-    preview_y = frame_min.y + (frame_max.y - frame_min.y - preview_size.y) * 0.5
-    draw_list.add_text(
-        (preview_x, preview_y), imgui.get_color_u32(text_color), current_value
+    opened = imgui.begin_combo(
+        "##dropdown",
+        "",
+        imgui.ComboFlags_.height_large | imgui.ComboFlags_.no_arrow_button,
     )
-    draw_list.add_text(arrow_pos, imgui.get_color_u32(arrow_color), arrow_icon)
+    imgui.pop_style_var()
 
+    # Inside an open combo the last item is no longer the frame.
+    frame_min = combo_start
+    frame_max = (combo_start.x + combo_width, combo_start.y + ROW_HEIGHT)
     if opened:
         for option in options:
             is_selected = option == current_value
-            selectable_result = imgui.selectable(option, is_selected)
-            pressed = (
-                selectable_result[0]
-                if isinstance(selectable_result, tuple)
-                else selectable_result
-            )
-            if pressed:
+            row = imgui.get_cursor_screen_pos()
+            if imgui.selectable(f"##{option}", is_selected, 0, (0, ROW_HEIGHT - 4.0))[
+                0
+            ]:
                 new_value = option
+            if preview is not None:
+                draw_swatch(
+                    imgui.get_window_draw_list(),
+                    (row.x + 2.0, row.y + (ROW_HEIGHT - 4.0 - swatch_size[1]) * 0.5),
+                    swatch_size,
+                    preview(option),
+                    rounding=2.0,
+                )
+            _draw_text(
+                row.x + 2.0 + text_offset,
+                row.y,
+                ROW_HEIGHT - 4.0,
+                option,
+                _color("text"),
+            )
             if is_selected:
                 imgui.set_item_default_focus()
-        changed = new_value != current_value
         imgui.end_combo()
-        current_value = new_value
 
-    imgui.pop_style_color(8)
-    imgui.pop_style_var(style_var_count)
-
+    if preview is not None:
+        draw_swatch(
+            imgui.get_window_draw_list(),
+            (frame_min.x + 10.0, frame_min.y + (ROW_HEIGHT - swatch_size[1]) * 0.5),
+            swatch_size,
+            preview(current_value),
+            rounding=2.0,
+        )
+    arrow_icon = icons_fontawesome_6.ICON_FA_CHEVRON_DOWN
+    imgui.push_font(None, 11.0)
+    arrow_x = frame_max[0] - 10.0 - imgui.calc_text_size(arrow_icon).x
+    _draw_text(arrow_x, frame_min.y, ROW_HEIGHT, arrow_icon, _color("text_muted"))
+    imgui.pop_font()
+    text_x = frame_min.x + 10.0 + text_offset
+    _draw_text(
+        text_x,
+        frame_min.y,
+        ROW_HEIGHT,
+        fit_text(current_value, arrow_x - text_x - 6.0),
+        _color("text"),
+    )
     imgui.pop_id()
-    return changed, new_value
+    return new_value != current_value, new_value
+
+
+def _value_field(value, width, *, text_format, value_unit):
+    """Draw the value of a slider as a field that also accepts typing.
+
+    Parameters
+    ----------
+    value : float
+        Current value.
+    width : float
+        Field width in pixels.
+    text_format : str
+        Python format specification of the value, such as ``".2f"``.
+    value_unit : str or None
+        Suffix of the value.
+
+    Returns
+    -------
+    tuple(bool, float)
+        Whether a new value was typed and that value.
+    """
+    unit = value_unit or ""
+    text = f"{value:{text_format}}{unit}"
+    editing = imgui.internal.get_active_id() == imgui.get_id("##value")
+    pad_x = 4.0
+    if not editing:
+        pad_x = max(0.0, width - imgui.calc_text_size(text).x)
+    pad_y = (ROW_HEIGHT - 4.0 - imgui.get_text_line_height()) * 0.5
+    start = imgui.get_cursor_screen_pos()
+    imgui.set_cursor_screen_pos((start.x, start.y + 2.0))
+    imgui.set_next_item_width(width)
+    imgui.push_style_var(imgui.StyleVar_.frame_padding, (pad_x, pad_y))
+    imgui.push_style_color(imgui.Col_.frame_bg, (0.0, 0.0, 0.0, 0.0))
+    changed, value = imgui.input_float(
+        "##value",
+        float(value),
+        0.0,
+        0.0,
+        f"%{text_format}{unit.replace('%', '%%')}",
+        imgui.InputTextFlags_.auto_select_all,
+    )
+    imgui.pop_style_color()
+    imgui.pop_style_var()
+    if imgui.is_item_hovered():
+        imgui.set_mouse_cursor(imgui.MouseCursor_.text_input)
+    return changed, value
+
+
+def _draw_track(left, right, y, covered_left, covered_right, color):
+    """Draw the track of a slider with its covered part.
+
+    Parameters
+    ----------
+    left, right : float
+        Ends of the track in screen pixels.
+    y : float
+        Center line.
+    covered_left, covered_right : float
+        Ends of the colored part.
+    color : int
+        Packed color of the colored part.
+    """
+    draw_list = imgui.get_window_draw_list()
+    half = 1.5
+    draw_list.add_rect_filled(
+        (left, y - half), (right, y + half), _color("track"), half
+    )
+    draw_list.add_rect_filled(
+        (covered_left, y - half), (covered_right, y + half), color, half
+    )
+
+
+def _draw_thumb(x, y, *, hovered, active, focused):
+    """Draw the thumb of a slider.
+
+    Parameters
+    ----------
+    x, y : float
+        Center in screen pixels.
+    hovered, active, focused : bool
+        Interaction state; the focus ring tells that arrow keys move the thumb.
+    """
+    draw_list = imgui.get_window_draw_list()
+    radius = THUMB_RADIUS + (1.0 if hovered or active else 0.0)
+    if focused:
+        draw_list.add_circle((x, y), radius + 2.5, _color("accent"), 0, 1.5)
+    draw_list.add_circle_filled((x, y), radius, _color("text"))
 
 
 def thin_slider(
@@ -1280,21 +1685,19 @@ def thin_slider(
     *,
     width=0,
     step=1.0,
-    track_height=2.0,
-    thumb_radius=7.0,
-    hitbox_height=20.0,
     text_format=".3f",
     value_type="float",
     value_unit=None,
-    show_toggle=False,
-    toggle=False,
+    color=None,
+    wheel=False,
+    value_width=VALUE_WIDTH,
 ):
-    """Render a compact slider with a thin track and circular thumb.
+    """Draw a slider followed by its value, which can be typed.
 
     Parameters
     ----------
     label : str
-        Text rendered next to the slider.
+        Label of the row.
     value : float
         Current slider value.
     min_value : float
@@ -1302,31 +1705,28 @@ def thin_slider(
     max_value : float
         Upper bound for the slider.
     width : int, optional
-        Widget width in pixels. Negative values use the available width.
+        Width of the track and value in pixels. If 0 or negative, uses the
+        available width.
     step : float, optional
-        Increment applied when using keyboard arrows.
-    track_height : float, optional
-        Thickness of the slider track in pixels.
-    thumb_radius : float, optional
-        Radius of the circular thumb in pixels.
-    hitbox_height : float, optional
-        Height of the invisible button capturing pointer interactions.
+        Increment of the arrow keys and of the mouse wheel.
     text_format : str, optional
-        Format specification passed when displaying float values.
+        Format specification passed when displaying values.
     value_type : {"float", "int"}, optional
         Numeric type enforced for the slider value.
     value_unit : str or None, optional
         Optional unit suffix appended to the value display.
-    show_toggle : bool, optional
-        When True, prefix a clickable visibility icon before the label.
-    toggle : bool, optional
-        Current state for the visibility icon when ``show_toggle`` is True.
+    color : tuple of float, optional
+        RGBA color of the covered part of the track; the accent by default.
+    wheel : bool, optional
+        Whether the mouse wheel over the track moves the slider. Keep it off
+        inside scrolling panels.
+    value_width : float, optional
+        Width of the value in pixels.
 
     Returns
     -------
     tuple
-        ``(changed, value)`` or ``(changed, value, toggle)`` when ``show_toggle``
-        is True.
+        ``(changed, value)``.
     """
     if value_type not in {"float", "int"}:
         raise ValueError("value_type must be either 'float' or 'int'")
@@ -1337,141 +1737,63 @@ def thin_slider(
         )
 
     imgui.push_id(label)
-
-    if width > 0:
-        imgui.push_item_width(width)
-
-    if show_toggle:
-        show_icon = (
-            icons_fontawesome_6.ICON_FA_CIRCLE_DOT
-            if toggle
-            else icons_fontawesome_6.ICON_FA_CIRCLE
-        )
-        color = THEME["primary"] if toggle else THEME["text"]
-        imgui.text_colored(color, show_icon)
-        if imgui.is_item_clicked():
-            toggle = not toggle
-        imgui.same_line(0, 8)
-
-    label_color = SLIDER_THEME["label_color"]
-    imgui.text_colored(label_color, label)
-
-    imgui.same_line(0, 16)
-
-    total_h = max(hitbox_height, thumb_radius * 2 + 4)
-    available_size = (
-        (imgui.get_content_region_avail().x, total_h)
-        if width <= 0
-        else (width, total_h)
-    )
-    imgui.invisible_button(
-        f"#thin_slider_btn_{label}", (available_size[0] - 50, available_size[1]), 0
-    )
-    bb_min = imgui.get_item_rect_min()
-    bb_max = imgui.get_item_rect_max()
-    draw_list = imgui.get_window_draw_list()
-
-    x0 = bb_min.x + thumb_radius
-    x1 = bb_max.x - thumb_radius
-    y_center = (bb_min.y + bb_max.y) / 2.0
-
-    cur_val = float(value)
-    min_numeric = float(min_value)
-    max_numeric = float(max_value)
-    cur_val = max(min_numeric, min(max_numeric, cur_val))
-    original_val = cur_val
-
+    _row_label(label)
+    total_width = width if width > 0 else imgui.get_content_region_avail().x
+    track_width = max(40.0, total_width - value_width - 4.0)
+    imgui.invisible_button("##track", (track_width, ROW_HEIGHT))
+    rect_min = imgui.get_item_rect_min()
+    left = rect_min.x + THUMB_RADIUS
+    right = rect_min.x + track_width - THUMB_RADIUS
+    y_center = rect_min.y + ROW_HEIGHT * 0.5
     hovered = imgui.is_item_hovered()
     active = imgui.is_item_active()
     focused = imgui.is_item_focused()
 
-    track_y = y_center
-    if active:
-        mx, _my = imgui.get_mouse_pos()
-        new_ratio = (mx - x0) / max(1.0, (x1 - x0))
-        new_ratio = min(max(new_ratio, 0.0), 1.0)
-        cur_val = min_numeric + new_ratio * (max_numeric - min_numeric)
+    lower = float(min_value)
+    upper = float(max_value)
 
+    def convert_value(val):
+        val = max(lower, min(upper, float(val)))
+        if value_type == "int":
+            return max(math.ceil(lower), min(math.floor(upper), round(val)))
+        return val
+
+    original = convert_value(value)
+    current = float(original)
     step_amount = float(step)
     if value_type == "int":
         step_amount = max(1.0, round(step_amount))
-    if focused and imgui.is_key_pressed(imgui.Key.left_arrow):
-        cur_val = max(min_numeric, cur_val - step_amount)
-    if focused and imgui.is_key_pressed(imgui.Key.right_arrow):
-        cur_val = min(max_numeric, cur_val + step_amount)
-
-    def convert_value(val):
-        if value_type == "int":
-            rounded = round(val)
-            lower = math.ceil(min_numeric)
-            upper = math.floor(max_numeric)
-            return max(int(lower), min(int(upper), rounded))
-        return float(val)
-
-    typed_original = convert_value(original_val)
-    typed_value = convert_value(cur_val)
-    if value_type == "int":
-        cur_val = float(typed_value)
-
-    ratio = (
-        (cur_val - min_numeric) / (max_numeric - min_numeric)
-        if max_numeric != min_numeric
-        else 0.0
-    )
-    ratio = min(max(ratio, 0.0), 1.0)
-    thumb_x = x0 + (x1 - x0) * ratio
-
-    radius = thumb_radius
-    if hovered:
-        radius = thumb_radius * 1.08
     if active:
-        radius = thumb_radius * 1.18
+        ratio = (imgui.get_mouse_pos().x - left) / max(1.0, right - left)
+        current = lower + min(max(ratio, 0.0), 1.0) * (upper - lower)
+    if focused and imgui.is_key_pressed(imgui.Key.left_arrow):
+        current -= step_amount
+    if focused and imgui.is_key_pressed(imgui.Key.right_arrow):
+        current += step_amount
+    if wheel and hovered:
+        # Trackpads send fractions of a step, which rounding would drop.
+        state = imgui.get_state_storage()
+        wheel_key = imgui.get_id("##wheel")
+        turned = state.get_float(wheel_key, 0.0) + imgui.get_io().mouse_wheel
+        steps = math.trunc(turned)
+        state.set_float(wheel_key, turned - steps)
+        current += step_amount * steps
+    current = convert_value(current)
 
-    track_color = imgui.get_color_u32(SLIDER_THEME["track_color"])
-    track_covered_color = imgui.get_color_u32(SLIDER_THEME["track_covered_color"])
+    ratio = (current - lower) / (upper - lower) if upper != lower else 0.0
+    thumb_x = left + (right - left) * ratio
+    track_color = _color("accent") if color is None else imgui.get_color_u32(color)
+    _draw_track(left, right, y_center, left, thumb_x, track_color)
+    _draw_thumb(thumb_x, y_center, hovered=hovered, active=active, focused=focused)
 
-    draw_list.add_rect_filled(
-        (x0, track_y - track_height / 2.0),
-        (x1, track_y + track_height / 2.0),
-        track_color,
-        min(track_height / 2.0, 4.0),
+    imgui.same_line(0, 4)
+    typed, typed_value = _value_field(
+        current, value_width, text_format=text_format, value_unit=value_unit
     )
-    draw_list.add_rect_filled(
-        (x0, track_y - track_height / 2.0),
-        (thumb_x, track_y + track_height / 2.0),
-        track_covered_color,
-        min(track_height / 2.0, 4.0),
-    )
-
-    thumb_color = imgui.get_color_u32(SLIDER_THEME["thumb_color"])
-    shadow_color = imgui.get_color_u32(SLIDER_THEME["shadow_color"])
-    draw_list.add_circle_filled((thumb_x, track_y), radius + 2.0, shadow_color)
-    draw_list.add_circle_filled((thumb_x, track_y), radius, thumb_color)
-
-    value_color = SLIDER_THEME["value_color"]
-
-    if value_unit is not None:
-        display_text = f"{typed_value:{text_format}}{value_unit}"
-    else:
-        display_text = f"{typed_value:{text_format}}"
-
-    max_text_size = 50
-    text_size = imgui.calc_text_size(display_text)
-    imgui.same_line(
-        0, max_text_size - text_size.x if text_size.x < max_text_size else 8
-    )
-    imgui.text_colored(value_color, display_text)
-
-    if width > 0:
-        imgui.pop_item_width()
+    if typed:
+        current = convert_value(typed_value)
     imgui.pop_id()
-
-    value_changed = typed_value != typed_original
-
-    if show_toggle:
-        return value_changed, typed_value, toggle
-
-    return value_changed, typed_value
+    return current != original, current
 
 
 def two_disk_slider(
@@ -1482,21 +1804,18 @@ def two_disk_slider(
     *,
     width=0,
     step=1.0,
-    track_height=2.0,
-    thumb_radius=7.0,
-    hitbox_height=20.0,
     text_format=".3f",
     value_type="float",
     value_unit=None,
     min_gap=0.0,
     display_values=None,
 ):
-    """Render a range slider with two circular thumbs on a thin track.
+    """Draw a range slider: label and range on one line, the track below.
 
     Parameters
     ----------
     label : str
-        Text rendered next to the slider.
+        Label of the control.
     values : tuple[float, float]
         Current lower and upper values for the range.
     min_value : float
@@ -1504,17 +1823,11 @@ def two_disk_slider(
     max_value : float
         Upper bound for the slider.
     width : int, optional
-        Widget width in pixels. Negative values use the available width.
+        Widget width in pixels. If 0 or negative, uses the available width.
     step : float, optional
         Increment applied when using keyboard arrows.
-    track_height : float, optional
-        Thickness of the slider track in pixels.
-    thumb_radius : float, optional
-        Radius of each circular thumb in pixels.
-    hitbox_height : float, optional
-        Height of the invisible button capturing pointer interactions.
     text_format : str, optional
-        Format specification passed when displaying float values.
+        Format specification passed when displaying values.
     value_type : {"float", "int"}, optional
         Numeric type enforced for the slider values.
     value_unit : str or None, optional
@@ -1535,8 +1848,6 @@ def two_disk_slider(
         raise ValueError("value_type must be either 'float' or 'int'")
     if len(values) != 2:
         raise ValueError("values must be a 2-item iterable (low, high)")
-
-    low_val, high_val = values
     if value_type == "int" and any(isinstance(v, float) for v in values):
         logger.warning(
             "Values converted to int for integer slider."
@@ -1544,175 +1855,168 @@ def two_disk_slider(
         )
 
     imgui.push_id(label)
-    if width > 0:
-        imgui.push_item_width(width)
-
-    label_color = SLIDER_THEME["label_color"]
-    imgui.text_colored(label_color, label)
-    imgui.same_line(0, 16)
-
-    total_h = max(hitbox_height, thumb_radius * 2 + 4)
-    available_size = (
-        (imgui.get_content_region_avail().x, total_h)
-        if width <= 0
-        else (width, total_h)
-    )
-    slider_width = max(40, available_size[0])
-    imgui.invisible_button(
-        f"#two_disk_slider_btn_{label}", (slider_width, available_size[1]), 0
-    )
-    bb_min = imgui.get_item_rect_min()
-    bb_max = imgui.get_item_rect_max()
-    draw_list = imgui.get_window_draw_list()
-
-    min_numeric = float(min_value)
-    max_numeric = float(max_value)
-    low_val = max(min_numeric, min(max_numeric, float(low_val)))
-    high_val = max(min_numeric, min(max_numeric, float(high_val)))
-    if low_val > high_val:
-        low_val, high_val = high_val, low_val
-
-    original_low = low_val
-    original_high = high_val
-
+    total_width = width if width > 0 else imgui.get_content_region_avail().x
+    total_width = max(40.0, total_width)
+    text_row_height = 22.0
+    imgui.invisible_button("##range", (total_width, text_row_height + 20.0))
+    start = imgui.get_item_rect_min()
+    left = start.x + THUMB_RADIUS
+    right = start.x + total_width - THUMB_RADIUS
+    y_center = start.y + text_row_height + 8.0
     hovered = imgui.is_item_hovered()
     active = imgui.is_item_active()
+    focused = imgui.is_item_focused()
+
+    lower = float(min_value)
+    upper = float(max_value)
 
     def convert_value(val):
         if value_type == "int":
-            rounded = round(val)
-            lower = math.ceil(min_numeric)
-            upper = math.floor(max_numeric)
-            return max(int(lower), min(int(upper), rounded))
+            return max(math.ceil(lower), min(math.floor(upper), round(val)))
         return float(val)
 
+    def position(val):
+        ratio = (val - lower) / (upper - lower) if upper != lower else 0.0
+        return left + (right - left) * min(max(ratio, 0.0), 1.0)
+
+    low, high = sorted(max(lower, min(upper, float(val))) for val in values)
+    original = (convert_value(low), convert_value(high))
     step_amount = float(step)
     if value_type == "int":
         step_amount = max(1.0, round(step_amount))
 
     state = imgui.get_state_storage()
-    active_key = imgui.get_id(f"{label}_two_disk_active")
-    active_thumb = state.get_int(active_key, -1)
-
-    value_display_width = 50
-    text_padding = 6.0
-    track_left = bb_min.x + value_display_width + text_padding + thumb_radius
-    track_right = bb_max.x - value_display_width - text_padding - thumb_radius
-    if track_right <= track_left:
-        track_right = track_left + 1.0
-
-    def ratio_from_value(val):
-        if max_numeric == min_numeric:
-            return 0.0
-        return min(max((val - min_numeric) / (max_numeric - min_numeric), 0.0), 1.0)
-
-    left_ratio = ratio_from_value(low_val)
-    right_ratio = ratio_from_value(high_val)
-    left_x = track_left + (track_right - track_left) * left_ratio
-    right_x = track_left + (track_right - track_left) * right_ratio
-
-    if not imgui.is_mouse_down(imgui.MouseButton_.left):
-        active_thumb = -1
-        state.set_int(active_key, -1)
-
-    if imgui.is_item_clicked(imgui.MouseButton_.left):
-        mouse_x, _mouse_y = imgui.get_mouse_pos()
-        dist_left = abs(mouse_x - left_x)
-        dist_right = abs(mouse_x - right_x)
-        active_thumb = 0 if dist_left <= dist_right else 1
-        state.set_int(active_key, active_thumb)
-
-    if active and active_thumb != -1:
-        mouse_x, _mouse_y = imgui.get_mouse_pos()
-        new_ratio = (mouse_x - track_left) / max(1.0, (track_right - track_left))
-        new_ratio = min(max(new_ratio, 0.0), 1.0)
-        new_val = min_numeric + new_ratio * (max_numeric - min_numeric)
+    thumb_key = imgui.get_id("##active_thumb")
+    mouse_x = imgui.get_mouse_pos().x
+    nearest = 0 if abs(mouse_x - position(low)) <= abs(mouse_x - position(high)) else 1
+    if imgui.is_item_clicked():
+        state.set_int(thumb_key, nearest)
+    active_thumb = state.get_int(thumb_key, 0) if active else -1
+    if active:
+        ratio = (mouse_x - left) / max(1.0, right - left)
+        dragged = lower + min(max(ratio, 0.0), 1.0) * (upper - lower)
         if active_thumb == 0:
-            low_val = min(new_val, high_val - min_gap)
+            low = min(dragged, high - min_gap)
         else:
-            high_val = max(new_val, low_val + min_gap)
-
-    focused = imgui.is_item_focused()
+            high = max(dragged, low + min_gap)
     if focused and imgui.is_key_pressed(imgui.Key.left_arrow):
-        low_val = max(min_numeric, low_val - step_amount)
+        low = max(lower, low - step_amount)
     if focused and imgui.is_key_pressed(imgui.Key.right_arrow):
-        low_val = min(high_val - min_gap, low_val + step_amount)
+        low = min(high - min_gap, low + step_amount)
     if focused and imgui.is_key_pressed(imgui.Key.down_arrow):
-        high_val = max(low_val + min_gap, high_val - step_amount)
+        high = max(low + min_gap, high - step_amount)
     if focused and imgui.is_key_pressed(imgui.Key.up_arrow):
-        high_val = min(max_numeric, high_val + step_amount)
+        high = min(upper, high + step_amount)
+    low = convert_value(low)
+    high = convert_value(max(high, low + min_gap))
 
-    typed_low = convert_value(low_val)
-    typed_high = convert_value(max(high_val, typed_low + min_gap))
-    if value_type == "int":
-        low_val = float(typed_low)
-        high_val = float(typed_high)
-
-    left_ratio = ratio_from_value(low_val)
-    right_ratio = ratio_from_value(high_val)
-    left_x = track_left + (track_right - track_left) * left_ratio
-    right_x = track_left + (track_right - track_left) * right_ratio
-
-    y_center = (bb_min.y + bb_max.y) / 2.0
-    track_color = imgui.get_color_u32(SLIDER_THEME["track_color"])
-    track_covered_color = imgui.get_color_u32(SLIDER_THEME["track_covered_color"])
-    draw_list.add_rect_filled(
-        (track_left, y_center - track_height / 2.0),
-        (track_right, y_center + track_height / 2.0),
-        track_color,
-        min(track_height / 2.0, 4.0),
+    unit = value_unit if value_unit is not None and display_values is None else ""
+    shown_low, shown_high = (
+        display_values if display_values is not None else (low, high)
     )
-    draw_list.add_rect_filled(
-        (left_x, y_center - track_height / 2.0),
-        (right_x, y_center + track_height / 2.0),
-        track_covered_color,
-        min(track_height / 2.0, 4.0),
-    )
+    readout = f"{shown_low:{text_format}}{unit} to {shown_high:{text_format}}{unit}"
+    readout_x = start.x + total_width - imgui.calc_text_size(readout).x
+    _draw_text(readout_x, start.y, text_row_height, readout, _color("text"))
+    visible_label = fit_text(label.split("##", 1)[0], readout_x - start.x - 8.0)
+    _draw_text(start.x, start.y, text_row_height, visible_label, _color("text_muted"))
 
-    thumb_color = imgui.get_color_u32(SLIDER_THEME["thumb_color"])
-    shadow_color = imgui.get_color_u32(SLIDER_THEME["shadow_color"])
-    mouse_x, _ = imgui.get_mouse_pos()
-    left_hovered = hovered and (abs(mouse_x - left_x) <= thumb_radius * 1.4)
-    right_hovered = hovered and (abs(mouse_x - right_x) <= thumb_radius * 1.4)
-
-    def draw_thumb(x_pos, is_hovered, is_active):
-        radius = thumb_radius
-        if is_hovered:
-            radius = thumb_radius * 1.08
-        if is_active:
-            radius = thumb_radius * 1.18
-        draw_list.add_circle_filled((x_pos, y_center), radius + 2.0, shadow_color)
-        draw_list.add_circle_filled((x_pos, y_center), radius, thumb_color)
-
-    draw_thumb(left_x, left_hovered, active_thumb == 0 and active)
-    draw_thumb(right_x, right_hovered, active_thumb == 1 and active)
-
-    value_color = imgui.get_color_u32(SLIDER_THEME["value_color"])
-    display_low, display_high = (
-        display_values if display_values is not None else (typed_low, typed_high)
-    )
-    if value_unit is not None and display_values is None:
-        left_text = f"{display_low:{text_format}}{value_unit}"
-        right_text = f"{display_high:{text_format}}{value_unit}"
-    else:
-        left_text = f"{display_low:{text_format}}"
-        right_text = f"{display_high:{text_format}}"
-
-    left_size = imgui.calc_text_size(left_text)
-    right_size = imgui.calc_text_size(right_text)
-    text_y = y_center - left_size.y * 0.5
-    draw_list.add_text(imgui.ImVec2(bb_min.x, text_y), value_color, left_text)
-    draw_list.add_text(
-        imgui.ImVec2(bb_max.x - right_size.x, y_center - right_size.y * 0.5),
-        value_color,
-        right_text,
-    )
-
-    if width > 0:
-        imgui.pop_item_width()
+    _draw_track(left, right, y_center, position(low), position(high), _color("accent"))
+    for index, val in enumerate((low, high)):
+        _draw_thumb(
+            position(val),
+            y_center,
+            hovered=hovered and not active and nearest == index,
+            active=active_thumb == index,
+            focused=focused and active_thumb in (-1, index),
+        )
     imgui.pop_id()
+    return (low, high) != original, (low, high)
 
-    value_changed = typed_low != convert_value(
-        original_low
-    ) or typed_high != convert_value(original_high)
-    return value_changed, (typed_low, typed_high)
+
+def slice_controls(
+    values, bounds, visibility, *, enabled=True, can_face=False, reference=None
+):
+    """Draw one row per slice axis: its name, position and eye.
+
+    Parameters
+    ----------
+    values : sequence of float
+        Slice positions along X, Y and Z.
+    bounds : sequence of tuple of float
+        Lowest and highest position of each axis.
+    visibility : sequence of bool
+        Whether each slice is shown.
+    enabled : bool, optional
+        Whether the positions can be changed.
+    can_face : bool, optional
+        Whether the names are buttons that turn the camera to face the slice.
+    reference : str, optional
+        Layer in whose coordinates the positions are, told on hover.
+
+    Returns
+    -------
+    position : tuple(int, int) or None
+        Axis moved this frame and its new position.
+    visibility : list of bool
+        Updated visibility.
+    faced : int or None
+        Axis whose name was clicked.
+    """
+    position = None
+    faced = None
+    visibility = list(visibility)
+    # One width for all rows keeps the ends of the tracks aligned.
+    digits = max(len(f"{bound:.0f}") for limits in bounds for bound in limits)
+    value_width = imgui.calc_text_size("0" * digits).x + 8.0
+    for axis, (letter, name) in enumerate(SLICE_NAMES):
+        imgui.push_id(axis)
+        name_width = 76.0
+        if can_face:
+            if imgui.invisible_button("name", (name_width, ROW_HEIGHT)):
+                faced = axis
+            hovered = imgui.is_item_hovered()
+            if hovered:
+                rect_min = imgui.get_item_rect_min()
+                imgui.get_window_draw_list().add_rect_filled(
+                    (rect_min.x - 6.0, rect_min.y),
+                    imgui.get_item_rect_max(),
+                    _color("control_hover"),
+                    6.0,
+                )
+                tooltip = f"Look straight at the {name.lower()} slice"
+                if reference is not None:
+                    tooltip += f"\nPositions are in the coordinates of {reference}"
+                imgui.set_tooltip(tooltip)
+        else:
+            imgui.dummy((name_width, ROW_HEIGHT))
+        start = imgui.get_item_rect_min()
+        _draw_text(
+            start.x,
+            start.y,
+            ROW_HEIGHT,
+            letter,
+            imgui.get_color_u32(AXIS_COLORS[axis]),
+        )
+        _draw_text(start.x + 16.0, start.y, ROW_HEIGHT, name, _color("text"))
+        imgui.same_line(0, 4)
+        imgui.begin_disabled(not enabled)
+        current = round(values[axis])
+        changed, value = thin_slider(
+            "##position",
+            float(current),
+            *bounds[axis],
+            width=imgui.get_content_region_avail().x - ROW_HEIGHT - 4.0,
+            text_format=".0f",
+            color=AXIS_COLORS[axis],
+            wheel=can_face,
+            value_width=value_width,
+        )
+        imgui.end_disabled()
+        if changed and round(value) != current:
+            position = (axis, round(value))
+        imgui.same_line(0, 4)
+        visibility[axis] = visibility_button(
+            "eye", visibility[axis], name=f"{name.lower()} slice"
+        )
+        imgui.pop_id()
+    return position, visibility, faced

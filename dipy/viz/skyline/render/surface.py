@@ -1,7 +1,5 @@
 """Mesh surfaces (FreeSurfer/GIFTI) with Phong or basic materials."""
 
-import numpy as np
-
 from dipy.utils.optpkg import optional_package
 from dipy.viz.skyline.UI.elements import color_picker, colors_equal, thin_slider
 from dipy.viz.skyline.render.renderer import Visualization
@@ -17,10 +15,6 @@ fury, has_fury_v2, _ = optional_package(
 )
 if has_fury_v2:
     from fury.actor import surface
-
-imgui_bundle, has_imgui, _ = optional_package("imgui_bundle", min_version="1.93.0")
-if has_imgui:
-    imgui = imgui_bundle.imgui
 
 
 def create_surface_visualization(
@@ -222,6 +216,17 @@ class Surface(Visualization):
         """
         return self._surface_actor
 
+    @property
+    def swatch(self):
+        """Color of the mesh.
+
+        Returns
+        -------
+        tuple of tuple of float
+            One RGB color.
+        """
+        return (tuple(self.color[:3]),)
+
     def render_widgets(self):
         """Draw the ImGui controls for surface opacity and color.
 
@@ -242,14 +247,11 @@ class Surface(Visualization):
             self.opacity = new
             self.apply_scene_op(self._set_opacity, self.opacity)
 
-        imgui.spacing()
-        color = np.asarray(self.color) * 255
-        color = color.astype(np.uint8)
         selected_color = self._draft_color if self._color_picker_open else self.color
         changed, new_color, is_open = color_picker(
             selected_color=selected_color,
-            tooltip="Pick Surface color",
-            label=color,
+            tooltip="Pick surface color",
+            label="Color",
             popup_id=self._color_picker_popup_id,
         )
         if is_open and not self._color_picker_open:

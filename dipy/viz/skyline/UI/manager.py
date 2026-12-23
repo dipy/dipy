@@ -1,21 +1,35 @@
-"""Skyline sidebar window: section grouping, file dialogs, and font setup."""
+"""Skyline sidebar: files and tools, slices, layer list, and layer settings."""
 
 from collections.abc import Callable
 from functools import partial
+import math
 
 from dipy.utils.optpkg import optional_package
 from dipy.viz.skyline.UI.elements import (
+    LAYER_ICON_SIZE,
+    ROW_HEIGHT,
+    TOOL_SIZE,
+    button,
     color_picker,
     colors_equal,
+    draw_layer_icon,
     dropdown,
     loading,
     open_confirmation_dialog,
     render_file_dialog,
-    render_section_header,
-    thin_slider,
-    toggle_button,
+    render_group_header,
+    slice_controls,
+    tool_button,
 )
-from dipy.viz.skyline.UI.theme import FONT, FONT_AWESOME, THEME, hex_to_rgba
+from dipy.viz.skyline.UI.theme import (
+    FONT,
+    FONT_AWESOME,
+    FONT_SIZE,
+    FONT_SIZE_TITLE,
+    SIDEBAR_WIDTH,
+    THEME,
+    apply_style,
+)
 from dipy.viz.skyline.io import SH_BASES, _validate_sh_basis
 
 imgui_bundle, has_imgui, _ = optional_package("imgui_bundle", min_version="1.93.0")
@@ -33,6 +47,21 @@ _GROUP_LABELS = {
     "roi": "ROIs",
     "surface": "Surfaces",
 }
+# Kind of layer, extensions shown in the menu, dialog filter and callback type of
+# each kind of file. The ODF entry is a submenu, since it also needs an SH basis.
+_FILE_KINDS = (
+    ("image", ".nii  .nii.gz", "*.nii *.gz", "viz"),
+    (
+        "tractography",
+        ".trx  .trk  .tck  ...",
+        "*.trx *.trk *.tck *.fib *.dpy *.vtp *.vtk",
+        "viz",
+    ),
+    ("peak", ".pam5  .nii  .nii.gz", "*.pam5 *.nii *.gz", "peak"),
+    ("sh_glyph", ".pam5  .nii  .nii.gz", "*.pam5 *.nii *.gz", "shm_coeff"),
+    ("roi", ".nii  .nii.gz", "*.nii *.gz", "roi"),
+    ("surface", ".pial  .gii  .gii.gz", "*.pial *.gii *.gz", "viz"),
+)
 _SH_BASIS_LABELS = (
     "Descoteaux07",
     "Descoteaux07 (legacy)",
@@ -41,6 +70,10 @@ _SH_BASIS_LABELS = (
 )
 _ERROR_TITLE = "Cannot Open Files"
 _MAX_ERROR_LINES = 8
+_PADDING = 16.0
+# Share of the space below the slices that a long layer list may take, so that
+# the settings below it always start at the same place.
+_LAYERS_SHARE = 0.55
 
 
 def _error_dialog_text(messages):
@@ -83,14 +116,14 @@ class UIManager:
 
 
 class UIWindow:
-    """Sidebar window that groups visualization sections and file dialogs.
+    """Sidebar window listing the layers, with the settings of the selected one.
 
     Parameters
     ----------
     title : str
         Title text shown in the UI.
     default_open : bool, optional
-        Whether the window starts expanded.
+        Whether the sidebar starts shown.
     flags : int, optional
         Extra ``imgui.WindowFlags_`` bitmask combined with the built-in flags.
     pos : tuple(int, int), optional
@@ -118,6 +151,14 @@ class UIWindow:
         Command accepting a slice axis index and visibility flag.
     draw_roi_callback : callable, optional
         Command accepting whether ROI drawing is on.
+    face_slice_callback : callable, optional
+        Command turning the camera to face the slice of an axis index.
+    accepts_drops : bool, optional
+        Whether files can be dropped on the window.
+    bg_color : tuple of float, optional
+        Initial RGB background color of the 3D view.
+    toggle_callback : callable, optional
+        Called after the sidebar is shown or hidden; :attr:`is_open` tells which.
     """
 
     def __init__(
@@ -127,7 +168,7 @@ class UIWindow:
         default_open=True,
         flags=0,
         pos=(0, 0),
-        size=(400, 400),
+        size=(SIDEBAR_WIDTH, 400),
         logo_tex_ref=None,
         render_callback=None,
         file_dialog_callback=None,
@@ -138,6 +179,10 @@ class UIWindow:
         slice_position_callback=None,
         slice_visibility_callback=None,
         draw_roi_callback=None,
+        face_slice_callback=None,
+        accepts_drops=False,
+        bg_color=(0.1, 0.1, 0.1),
+        toggle_callback=None,
     ):
         """Initialize the sidebar window.
 
@@ -146,7 +191,7 @@ class UIWindow:
         title : str
             Title text shown in the UI.
         default_open : bool, optional
-            Whether the window starts expanded.
+            Whether the sidebar starts shown.
         flags : int, optional
             Extra ``imgui.WindowFlags_`` bitmask combined with the built-in flags.
         pos : tuple(int, int), optional
@@ -174,6 +219,15 @@ class UIWindow:
             Command accepting a slice axis index and visibility flag.
         draw_roi_callback : callable, optional
             Command accepting whether ROI drawing is on.
+        face_slice_callback : callable, optional
+            Command turning the camera to face the slice of an axis index.
+        accepts_drops : bool, optional
+            Whether files can be dropped on the window.
+        bg_color : tuple of float, optional
+            Initial RGB background color of the 3D view.
+        toggle_callback : callable, optional
+            Called after the sidebar is shown or hidden; :attr:`is_open` tells
+            which.
         """
         self._sh_basis = _validate_sh_basis(sh_basis)
         self.title = title
@@ -182,25 +236,25 @@ class UIWindow:
         self.pos = pos
         self.size = size
         self._sections = {}
-        self._section_open = {}
+        self.selected_section = None
+        self._scroll_to_selection = False
+        self._layers_height = float("inf")
         self._group_open = {}
         self._group_visible = {}
-        self._render_callback = render_callback
         self._slice_controls_callback = slice_controls_callback
         self._slice_position_callback = slice_position_callback
         self._slice_visibility_callback = slice_visibility_callback
+        self._face_slice_callback = face_slice_callback
+        self.accepts_drops = accepts_drops
+        self._toggle_callback = toggle_callback
         self.logo_tex_ref = logo_tex_ref
-        self.logo_size = (32, 32)
-        self._title_text = "DIPY SKYLINE"
+        self._title_text = "DIPY Skyline"
         self._show_loader = False
         self._error_messages = []
         self._loading_message = "Loading..."
         self.render_callback = render_callback
         if render_callback is None or not isinstance(render_callback, Callable):
             self.render_callback = lambda: None
-        # ``render`` calls this after dropping a closed section; keep it in sync
-        # with the normalized callback so a missing one is a no-op, not a crash.
-        self._render_callback = self.render_callback
         self.file_dialog_callback = file_dialog_callback
         if file_dialog_callback is None or not isinstance(
             file_dialog_callback, Callable
@@ -216,7 +270,7 @@ class UIWindow:
         if draw_roi_callback is None or not isinstance(draw_roi_callback, Callable):
             self.draw_roi_callback = lambda active: None
         self.roi_drawing = False
-        self._bg_color = (0.1, 0.1, 0.1)
+        self._bg_color = bg_color
         self._draft_color = self._bg_color
         self._color_picker_open = False
         self._color_picker_popup_id = f"bg_color_picker_popup##{title}"
@@ -225,34 +279,41 @@ class UIWindow:
         # Use direct imgui API to avoid font atlas rebuilds that cause
         # texture ID collisions on macOS
         io = imgui.get_io()
-        font_size = 16.0
         io.fonts.clear()
-        io.fonts.add_font_from_file_ttf(str(FONT), font_size)
+        io.fonts.add_font_from_file_ttf(str(FONT), FONT_SIZE)
         fa_cfg = imgui.ImFontConfig()
         fa_cfg.merge_mode = True
         fa_cfg.pixel_snap_h = True
-        fa_cfg.glyph_min_advance_x = font_size
-        io.fonts.add_font_from_file_ttf(str(FONT_AWESOME), font_size, fa_cfg)
+        fa_cfg.glyph_min_advance_x = FONT_SIZE
+        io.fonts.add_font_from_file_ttf(str(FONT_AWESOME), FONT_SIZE, fa_cfg)
+        apply_style()
 
         self.request_file_dialog = False
 
-    def add(self, name, section_renderer, *, viz_type=None):
-        """Register a visualization section callable and optional grouping type.
+    def add(self, name, row_renderer, *, settings_renderer=None, viz_type=None):
+        """Register a layer and select it.
 
         Parameters
         ----------
         name : str
             Unique key, usually ``f"{path}:{display_name}"``.
-        section_renderer : callable
-            ``renderer(is_open, group_visible=...)`` from :class:`Visualization`.
+        row_renderer : callable
+            ``row_renderer(is_selected, group_visible=...)`` draws the layer in the
+            list; see :meth:`Visualization.render_row`.
+        settings_renderer : callable, optional
+            Draws the settings of the layer and returns True to remove it; see
+            :meth:`Visualization.render_settings`.
         viz_type : str or None, optional
             One of the keys in ``_GROUP_ORDER`` used to cluster the sidebar.
         """
-        self._sections[name] = (section_renderer, viz_type)
-        self._section_open.setdefault(name, False)
+        self._sections[name] = (row_renderer, settings_renderer, viz_type)
+        if viz_type in _GROUP_LABELS:
+            self._group_open[viz_type] = True
+        self.selected_section = name
+        self._scroll_to_selection = True
 
     def remove(self, name):
-        """Drop a section and its open-state bookkeeping.
+        """Drop a layer and select the next one of the list if it was selected.
 
         Parameters
         ----------
@@ -260,22 +321,42 @@ class UIWindow:
             Key previously passed to :meth:`add`.
         """
         if name in self._sections:
+            order = [key for _, items in self._grouped_sections() for key, _ in items]
+            index = order.index(name)
             del self._sections[name]
-        if name in self._section_open:
-            del self._section_open[name]
+            if self.selected_section == name:
+                order.remove(name)
+                self.selected_section = (
+                    order[min(index, len(order) - 1)] if order else None
+                )
         if self.roi_drawing and not self.has_images:
             self.toggle_roi_drawing()
 
+    def _grouped_sections(self):
+        """Return the layers by group, in display order.
+
+        Returns
+        -------
+        list of tuple(str or None, list of tuple(str, callable))
+            Type and ``(name, row_renderer)`` pairs of each group that has layers;
+            layers of unknown type come last, under None.
+        """
+        grouped = {viz_type: [] for viz_type in (*_GROUP_ORDER, None)}
+        for name, (row_renderer, _, viz_type) in self._sections.items():
+            key = viz_type if viz_type in _GROUP_LABELS else None
+            grouped[key].append((name, row_renderer))
+        return [(viz_type, items) for viz_type, items in grouped.items() if items]
+
     @property
     def has_images(self):
-        """Whether an image section is registered.
+        """Whether an image layer is registered.
 
         Returns
         -------
         bool
             True when ROI drawing has an image to draw on.
         """
-        return any(viz_type == "image" for _, viz_type in self._sections.values())
+        return any(viz_type == "image" for _, _, viz_type in self._sections.values())
 
     def toggle_roi_drawing(self):
         """Switch ROI drawing on or off and report it to ``draw_roi_callback``.
@@ -287,292 +368,40 @@ class UIWindow:
         self.roi_drawing = not self.roi_drawing
         self.draw_roi_callback(self.roi_drawing)
 
+    @property
+    def width(self):
+        """Width in pixels the sidebar takes from the 3D view.
+
+        Returns
+        -------
+        float
+            0 while the sidebar is hidden.
+        """
+        return self.size[0] if self.is_open else 0
+
+    def toggle(self):
+        """Show or hide the sidebar."""
+        self.is_open = not self.is_open
+        if self._toggle_callback is not None:
+            self._toggle_callback()
+
     def render(self):
-        """Draw the full sidebar for the current frame."""
-        imgui.push_style_color(
-            imgui.Col_.window_bg, imgui.get_color_u32(THEME["background"])
-        )
-        if self.pos is not None:
-            imgui.set_next_window_pos(self.pos)
-        if self.size is not None:
-            imgui.set_next_window_size(self.size, imgui.Cond_.always)
-
-        computed_flags = (
-            self.flags
-            | imgui.WindowFlags_.no_collapse
-            | imgui.WindowFlags_.no_resize
-            | imgui.WindowFlags_.no_title_bar
-            | imgui.WindowFlags_.no_scroll_with_mouse
-            | imgui.WindowFlags_.no_scrollbar
-        )
-        imgui.begin(self.title, None, computed_flags)
-        imgui.push_id("logo")
-        imgui.push_font(None, 36)
-
-        draw_list = imgui.get_foreground_draw_list()
-        spacing = 10
-        available_width = imgui.get_content_region_avail().x
-
-        org_start = imgui.get_cursor_screen_pos()
-        start = (org_start.x, org_start.y + spacing)
-
-        text_width, text_height = imgui.calc_text_size(self._title_text)
-
-        total_width = self.logo_size[0] + spacing + text_width
-        offset_x = max((available_width - total_width) * 0.5, 0.0)
-        start = (start[0] + offset_x, start[1])
-
-        draw_list.add_image(
-            self.logo_tex_ref,
-            start,
-            (start[0] + self.logo_size[0], start[1] + self.logo_size[1]),
-        )
-
-        title_text_pos = (
-            start[0] + self.logo_size[0] + spacing,
-            start[1] + (self.logo_size[1] - text_height) * 0.5,
-        )
-        text_color = imgui.get_color_u32(THEME["text"])
-        shadow_color = imgui.get_color_u32(THEME["shadow"])
-        draw_list.add_text(title_text_pos, text_color, self._title_text)
-
-        rect_min = (start[0] - spacing, start[1] + self.logo_size[1] + spacing)
-        rect_max = (start[0] + total_width + spacing, rect_min[1] + 1)
-        draw_list.add_rect_filled(rect_min, rect_max, shadow_color, 0, 0)
-        imgui.pop_font()
-
-        file_icon = icons_fontawesome_6.ICON_FA_FILE_CIRCLE_PLUS
-        file_icon_size = imgui.calc_text_size(file_icon)
-        file_icon_pos = (start[0], rect_max[1] + spacing)
-        draw_list.add_text(file_icon_pos, text_color, file_icon)
-        imgui.set_cursor_screen_pos(file_icon_pos)
-        imgui.invisible_button("add_visualization", file_icon_size)
-        if imgui.is_item_hovered():
-            imgui.set_item_tooltip("Add Visualization")
-        auto_open = self.request_file_dialog and not self._error_messages
-        if imgui.is_item_clicked(imgui.MouseButton_.left) or auto_open:
-            if auto_open:
-                imgui.set_next_window_pos((self.size[0], 0))
-            imgui.open_popup("my_popup")
-
-        if imgui.begin_popup("my_popup"):
-            imgui.text("Select Visualization Type")
-            imgui.separator()
-            if imgui.menu_item("3D/4D Images", "", False)[0]:
-                self.request_file_dialog = False
-                self._is_dialog_open = True
-                render_file_dialog(
-                    title="Select Image File(s)",
-                    name="Image Files (*.nii *.nii.gz)",
-                    extensions="*.nii *.gz",
-                    callback=self._file_dialog_closed,
-                    type="viz",
-                )
-
-            if imgui.menu_item("Peaks", "", False)[0]:
-                self.request_file_dialog = False
-                self._is_dialog_open = True
-                render_file_dialog(
-                    title="Select Peak File(s)",
-                    name="Peak Files (*.pam5 *.nii *.nii.gz)",
-                    extensions="*.pam5 *.nii *.gz",
-                    callback=self._file_dialog_closed,
-                    type="peak",
-                )
-
-            if imgui.begin_menu("ODFs"):
-                current_label = _SH_BASIS_LABELS[SH_BASES.index(self._sh_basis)]
-                changed, selected_label = dropdown(
-                    "Input SH basis", _SH_BASIS_LABELS, current_label, width=220
-                )
-                if changed:
-                    self._sh_basis = SH_BASES[_SH_BASIS_LABELS.index(selected_label)]
-                imgui.text("Converted to Fury standard for display.")
-                if imgui.menu_item("Select files...", "", False)[0]:
-                    self.request_file_dialog = False
-                    self._is_dialog_open = True
-                    selected_basis = self._sh_basis
-                    render_file_dialog(
-                        title="Select Spherical Harmonics ODFs File(s)",
-                        name="ODFs Files (*.pam5 *.nii *.nii.gz)",
-                        extensions="*.pam5 *.nii *.gz",
-                        callback=partial(
-                            self._file_dialog_closed, sh_basis=selected_basis
-                        ),
-                        type="shm_coeff",
-                    )
-                imgui.end_menu()
-
-            if imgui.menu_item("Surfaces", "", False)[0]:
-                self.request_file_dialog = False
-                self._is_dialog_open = True
-                render_file_dialog(
-                    title="Select Surface File(s)",
-                    name="Surface Files (*.pial *.gii *.gii.gz)",
-                    extensions="*.pial *.gii *.gz",
-                    callback=self._file_dialog_closed,
-                    type="viz",
-                )
-
-            if imgui.menu_item("Tractograms", "", False)[0]:
-                self.request_file_dialog = False
-                self._is_dialog_open = True
-                render_file_dialog(
-                    title="Select Tractogram File(s)",
-                    name="Tractogram Files (*.trx *.trk *.tck *.fib *.dpy *.vtp *.vtk)",
-                    extensions="*.trx *.trk *.tck *.fib *.dpy *.vtp *.vtk",
-                    callback=self._file_dialog_closed,
-                    type="viz",
-                )
-
-            if imgui.menu_item("ROIs", "", False)[0]:
-                self.request_file_dialog = False
-                self._is_dialog_open = True
-                render_file_dialog(
-                    title="Select ROI File(s)",
-                    name="ROI Files (*.nii *.nii.gz)",
-                    extensions="*.nii *.gz",
-                    callback=self._file_dialog_closed,
-                    type="roi",
-                )
-
-            imgui.end_popup()
-
-        imgui.same_line(0, 8)
-        selected_color = (
-            self._draft_color if self._color_picker_open else self._bg_color
-        )
-        changed, color, is_open = color_picker(
-            selected_color=selected_color,
-            tooltip="Change Background Color",
-            popup_id=self._color_picker_popup_id,
-        )
-        if is_open and not self._color_picker_open:
-            self._draft_color = self._bg_color
-        if changed:
-            self._draft_color = color
-        if self._color_picker_open and not is_open:
-            if not colors_equal(self._draft_color, self._bg_color):
-                self._update_bg_color(self._draft_color)
-            self._draft_color = self._bg_color
-        self._color_picker_open = is_open
-        imgui.same_line(0, 8)
-        snapshot_icon = icons_fontawesome_6.ICON_FA_CAMERA
-        imgui.text_colored(THEME["text"], snapshot_icon)
-        if imgui.is_item_hovered():
-            imgui.set_item_tooltip("Take Snapshot")
-        if imgui.is_item_clicked(imgui.MouseButton_.left):
-            render_file_dialog(
-                title="Save Snapshot",
-                name="PNG Files (*.png)",
-                extensions="*.png",
-                multiselect=False,
-                callback=self._snapshot_dialog_closed,
-                dialog_type="save",
-                file_name="snapshot.png",
-                type="viz",
-            )
-        imgui.same_line(0, 8)
-        if self.roi_drawing:
-            roi_color = THEME["primary"]
-        elif self.has_images:
-            roi_color = THEME["text"]
+        """Draw the sidebar, the panels over the 3D view and the dialogs."""
+        if (
+            imgui.is_key_pressed(imgui.Key.tab, False)
+            and not imgui.get_io().want_text_input
+            and not imgui.is_popup_open("", imgui.PopupFlags_.any_popup)
+        ):
+            self.toggle()
+        if self.is_open:
+            self._render_sidebar()
         else:
-            roi_color = hex_to_rgba("#838383", alpha=0.35)
-        imgui.text_colored(roi_color, icons_fontawesome_6.ICON_FA_PEN)
-        if imgui.is_item_hovered():
-            imgui.set_item_tooltip(
-                "Draw ROI" if self.has_images else "Load an image to draw an ROI"
-            )
-        if imgui.is_item_clicked(imgui.MouseButton_.left):
-            self.toggle_roi_drawing()
+            self._render_show_button()
 
-        imgui.set_cursor_screen_pos(org_start)
-        imgui.dummy((available_width, self.logo_size[1] + spacing * 5 + 1))
-        imgui.pop_id()
-        self._render_global_slice_controls()
-
-        imgui.begin_child(
-            "sections",
-            None,
-            0,
-            imgui.WindowFlags_.no_title_bar
-            | imgui.WindowFlags_.no_collapse
-            | imgui.WindowFlags_.no_resize,
-        )
-        names_to_remove = []
-
-        # Group sections by viz_type
-        grouped = {t: [] for t in _GROUP_ORDER}
-        ungrouped = []
-        for name, (renderer, viz_type) in self._sections.items():
-            if viz_type in grouped:
-                grouped[viz_type].append((name, renderer))
-            else:
-                ungrouped.append((name, renderer))
-
-        # Render each type group in order
-        for viz_type in _GROUP_ORDER:
-            items = grouped[viz_type]
-            if not items:
-                continue
-            group_label = _GROUP_LABELS[viz_type]
-            imgui.push_id(f"group_{viz_type}")
-            group_is_open = self._group_open.get(viz_type, True)
-            group_is_visible = self._group_visible.get(viz_type, True)
-            group_is_open, group_is_visible, _, _ = render_section_header(
-                group_label,
-                is_open=group_is_open,
-                is_visible=group_is_visible,
-                type=viz_type,
-                show_close=False,
-                show_info=False,
-            )
-            self._group_open[viz_type] = group_is_open
-            self._group_visible[viz_type] = group_is_visible
-
-            if group_is_open:
-                child_flags = imgui.ChildFlags_.auto_resize_y
-                if imgui.begin_child(f"group_{viz_type}_child", (0, 0), child_flags):
-                    for name, renderer in items:
-                        imgui.push_id(name)
-                        is_open = self._section_open.get(name, False)
-                        is_open, is_removed, should_enable_group = renderer(
-                            is_open, group_visible=group_is_visible
-                        )
-                        self._section_open[name] = is_open
-                        if should_enable_group:
-                            self._group_visible[viz_type] = True
-                            group_is_visible = True
-                            # Only show the clicked item, hide others in this group
-                            for other_name, (
-                                other_renderer,
-                                other_type,
-                            ) in self._sections.items():
-                                if other_type == viz_type and other_name != name:
-                                    other_renderer.__self__._visible = False
-                        if is_removed:
-                            names_to_remove.append(name)
-                        imgui.pop_id()
-                imgui.end_child()
-            imgui.pop_id()
-
-        # Render ungrouped items (fallback for unrecognised types)
-        for name, renderer in ungrouped:
-            imgui.push_id(name)
-            is_open = self._section_open.get(name, False)
-            is_open, is_removed, _ = renderer(is_open)
-            self._section_open[name] = is_open
-            if is_removed:
-                names_to_remove.append(name)
-            imgui.pop_id()
-
-        imgui.end_child()
-        for name in names_to_remove:
-            self.remove(name)
-            self._render_callback()
-        imgui.end()
-        imgui.pop_style_color(1)
+        if self.request_file_dialog and not self._show_loader:
+            self._render_welcome()
+        if self.roi_drawing:
+            self._render_drawing_hint()
 
         if self._show_loader and not imgui.is_popup_open("LoadingOverlay"):
             imgui.open_popup("LoadingOverlay")
@@ -589,8 +418,335 @@ class UIWindow:
             if state == "okay":
                 self._error_messages = []
 
-    def _render_global_slice_controls(self):
-        """Draw global axis controls outside the scrolling dataset list."""
+    def _render_show_button(self):
+        """Draw the button that brings the hidden sidebar back."""
+        imgui.set_next_window_pos((self.pos[0] + 12.0, self.pos[1] + 12.0))
+        imgui.push_style_var(imgui.StyleVar_.window_padding, (4.0, 4.0))
+        imgui.begin(
+            "Show panel",
+            None,
+            imgui.WindowFlags_.no_decoration
+            | imgui.WindowFlags_.no_move
+            | imgui.WindowFlags_.no_saved_settings
+            | imgui.WindowFlags_.no_focus_on_appearing
+            | imgui.WindowFlags_.always_auto_resize,
+        )
+        imgui.pop_style_var()
+        if tool_button(
+            "Show panel", icons_fontawesome_6.ICON_FA_ANGLES_RIGHT, "Or press Tab"
+        ):
+            self.toggle()
+        imgui.end()
+
+    def _render_sidebar(self):
+        """Draw the header, the slices, the layers and the settings."""
+        width, height = self.size
+        imgui.set_next_window_pos(self.pos)
+        imgui.set_next_window_size(self.size, imgui.Cond_.always)
+        imgui.push_style_var(imgui.StyleVar_.window_padding, (0.0, 0.0))
+        imgui.push_style_var(imgui.StyleVar_.window_rounding, 0.0)
+        imgui.push_style_var(imgui.StyleVar_.window_border_size, 0.0)
+        imgui.begin(
+            self.title,
+            None,
+            self.flags
+            | imgui.WindowFlags_.no_decoration
+            | imgui.WindowFlags_.no_move
+            | imgui.WindowFlags_.no_scroll_with_mouse
+            | imgui.WindowFlags_.no_bring_to_front_on_focus,
+        )
+        imgui.pop_style_var(3)
+
+        self._render_header()
+        self._render_slices()
+        if self._sections:
+            # When another layer is clicked, the settings of the previous one are
+            # drawn once more, so that a value being typed there is applied.
+            settings_name = self.selected_section
+            self._render_layers()
+            self._render_settings(settings_name)
+        x, y = self.pos
+        imgui.get_window_draw_list().add_line(
+            (x + width - 1, y),
+            (x + width - 1, y + height),
+            imgui.get_color_u32(THEME["border"]),
+        )
+        imgui.end()
+
+    def _begin_zone(self, name, *, height=0.0):
+        """Begin one of the stacked zones of the sidebar.
+
+        Parameters
+        ----------
+        name : str
+            ImGui identifier.
+        height : float, optional
+            Height in pixels; 0 fits the content.
+        """
+        child_flags = imgui.ChildFlags_.always_use_window_padding
+        if height <= 0:
+            child_flags |= imgui.ChildFlags_.auto_resize_y
+        imgui.push_style_var(imgui.StyleVar_.window_padding, (_PADDING, 12.0))
+        imgui.begin_child(name, (0, height), child_flags)
+        imgui.pop_style_var()
+
+    def _render_header(self):
+        """Draw the logo, the Open button and the tools."""
+        self._begin_zone("header")
+        draw_list = imgui.get_window_draw_list()
+        start = imgui.get_cursor_screen_pos()
+        width = imgui.get_content_region_avail().x
+        logo_size = 32.0
+        draw_list.add_image(
+            self.logo_tex_ref, start, (start.x + logo_size, start.y + logo_size)
+        )
+        imgui.push_font(None, FONT_SIZE_TITLE)
+        title_y = start.y + (logo_size - imgui.get_text_line_height()) * 0.5
+        draw_list.add_text(
+            (start.x + logo_size + 10.0, round(title_y)),
+            imgui.get_color_u32(THEME["text"]),
+            self._title_text,
+        )
+        imgui.pop_font()
+
+        open_width = 84.0
+        open_top = start.y + (logo_size - ROW_HEIGHT) * 0.5
+        imgui.set_cursor_screen_pos((start.x + width - open_width, open_top))
+        if button(
+            "Open",
+            icon=icons_fontawesome_6.ICON_FA_FOLDER_OPEN,
+            width=open_width,
+            primary=True,
+            tooltip="Add images, tractograms, peaks, ODFs, ROIs or surfaces",
+        ):
+            imgui.open_popup("open_menu")
+        imgui.set_next_window_pos(
+            (start.x + width - open_width, open_top + ROW_HEIGHT + 6.0)
+        )
+        if imgui.begin_popup("open_menu"):
+            self._render_open_menu()
+            imgui.end_popup()
+
+        imgui.dummy((0, 4))
+        self._render_toolbar()
+        imgui.end_child()
+
+    def _render_toolbar(self):
+        """Draw the tools: drawing first, then the view and its export."""
+        gap = 4.0
+        hint = "Outline a region on an image slice"
+        if self.roi_drawing:
+            hint = "Click or press Esc to stop"
+        elif not self.has_images:
+            hint = "Load an image first"
+        if tool_button(
+            "Draw ROI",
+            icons_fontawesome_6.ICON_FA_PEN,
+            hint,
+            active=self.roi_drawing,
+            enabled=self.has_images,
+        ):
+            self.toggle_roi_drawing()
+
+        imgui.same_line(0, gap)
+        start = imgui.get_cursor_screen_pos()
+        imgui.get_window_draw_list().add_line(
+            (start.x + 4.0, start.y + 6.0),
+            (start.x + 4.0, start.y + TOOL_SIZE - 6.0),
+            imgui.get_color_u32(THEME["border"]),
+        )
+        imgui.dummy((8.0, TOOL_SIZE))
+
+        imgui.same_line(0, gap)
+        if tool_button(
+            "Snapshot",
+            icons_fontawesome_6.ICON_FA_CAMERA,
+            "Save the 3D view as a PNG file",
+        ):
+            render_file_dialog(
+                title="Save Snapshot",
+                name="PNG Files (*.png)",
+                extensions="*.png",
+                multiselect=False,
+                callback=self._snapshot_dialog_closed,
+                dialog_type="save",
+                file_name="snapshot.png",
+                type="viz",
+            )
+        imgui.same_line(0, gap)
+        self._render_background_picker()
+
+        imgui.same_line()
+        hide_x = imgui.get_window_width() - _PADDING - TOOL_SIZE
+        imgui.set_cursor_pos_x(hide_x)
+        if tool_button(
+            "Hide panel",
+            icons_fontawesome_6.ICON_FA_ANGLES_LEFT,
+            "Or press Tab",
+        ):
+            self.toggle()
+
+    def _render_background_picker(self):
+        """Draw the background color button."""
+        changed, color, is_open = color_picker(
+            label="Background",
+            icon=icons_fontawesome_6.ICON_FA_FILL_DRIP,
+            selected_color=(
+                self._draft_color if self._color_picker_open else self._bg_color
+            ),
+            tooltip="Change the color behind the 3D view",
+            popup_id=self._color_picker_popup_id,
+        )
+        if is_open and not self._color_picker_open:
+            self._draft_color = self._bg_color
+        if changed:
+            self._draft_color = color
+        if self._color_picker_open and not is_open:
+            if not colors_equal(self._draft_color, self._bg_color):
+                self._update_bg_color(self._draft_color)
+            self._draft_color = self._bg_color
+        self._color_picker_open = is_open
+
+    def _render_open_menu(self):
+        """Draw one menu entry per kind of file."""
+        imgui.push_style_var(imgui.StyleVar_.item_spacing, (12.0, 12.0))
+        # Menu entries draw their own text, so spaces make room for the icon.
+        icon_width = LAYER_ICON_SIZE + 10.0
+        room = " " * math.ceil(icon_width / imgui.calc_text_size(" ").x)
+        draw_list = imgui.get_window_draw_list()
+        icon_top = (imgui.get_text_line_height() - LAYER_ICON_SIZE) * 0.5
+        for viz_type, shown_extensions, extensions, kind in _FILE_KINDS:
+            label = _GROUP_LABELS[viz_type]
+            start = imgui.get_cursor_screen_pos()
+            if kind == "shm_coeff":
+                self._render_odf_menu(label, room, extensions)
+            elif imgui.menu_item(room + label, shown_extensions, False)[0]:
+                self._open_files(label, extensions, self._file_dialog_closed, kind)
+            draw_layer_icon(draw_list, (start.x, start.y + icon_top), viz_type)
+        imgui.pop_style_var()
+
+    def _render_odf_menu(self, label, room, extensions):
+        """Draw the ODF submenu, where the SH basis of the files is declared.
+
+        Parameters
+        ----------
+        label : str
+            Menu label.
+        room : str
+            Spaces that leave room for the icon.
+        extensions : str
+            Dialog filter.
+        """
+        if not imgui.begin_menu(room + label):
+            return
+        current_label = _SH_BASIS_LABELS[SH_BASES.index(self._sh_basis)]
+        changed, selected_label = dropdown(
+            "Input SH basis", _SH_BASIS_LABELS, current_label, width=220
+        )
+        if changed:
+            self._sh_basis = SH_BASES[_SH_BASIS_LABELS.index(selected_label)]
+        imgui.text_disabled("The basis the files were written in.")
+        if imgui.menu_item("Select files...", "", False)[0]:
+            self._open_files(
+                label,
+                extensions,
+                partial(self._file_dialog_closed, sh_basis=self._sh_basis),
+                "shm_coeff",
+            )
+        imgui.end_menu()
+
+    def _open_files(self, label, extensions, callback, kind):
+        """Open the native file dialog for one kind of file.
+
+        Parameters
+        ----------
+        label : str
+            Kind of file, for the dialog title.
+        extensions : str
+            Dialog filter.
+        callback : callable
+            Receives the selection.
+        kind : str
+            Callback convention of :func:`render_file_dialog`.
+        """
+        self.request_file_dialog = False
+        self._is_dialog_open = True
+        render_file_dialog(
+            title=f"Open {label}",
+            name=f"{label} ({extensions})",
+            extensions=extensions,
+            callback=callback,
+            type=kind,
+        )
+
+    def _render_welcome(self):
+        """Explain over the empty 3D view how to load data."""
+        display = imgui.get_io().display_size
+        left = self.pos[0] + self.width
+        imgui.set_next_window_pos(
+            (left + (display.x - left) * 0.5, display.y * 0.46),
+            imgui.Cond_.always,
+            (0.5, 0.5),
+        )
+        imgui.set_next_window_size((420, 0))
+        imgui.push_style_var(imgui.StyleVar_.window_padding, (28.0, 24.0))
+        imgui.begin(
+            "Welcome",
+            None,
+            imgui.WindowFlags_.no_decoration
+            | imgui.WindowFlags_.no_move
+            | imgui.WindowFlags_.no_saved_settings
+            | imgui.WindowFlags_.no_focus_on_appearing,
+        )
+        imgui.pop_style_var()
+        imgui.push_font(None, 21.0)
+        imgui.text("Open your data")
+        imgui.pop_font()
+        imgui.dummy((0, 2))
+        if self.accepts_drops:
+            message = (
+                "Drop files anywhere in this window, or choose what to open. "
+                "Dropped NIfTI files open as images."
+            )
+        else:
+            message = "Choose what to open. You can add more files at any time."
+        imgui.push_style_color(imgui.Col_.text, THEME["text_muted"])
+        imgui.text_wrapped(message)
+        imgui.pop_style_color()
+        imgui.dummy((0, 8))
+        imgui.separator()
+        imgui.dummy((0, 6))
+        self._render_open_menu()
+        imgui.end()
+
+    def _render_drawing_hint(self):
+        """Tell how to draw while the camera is paused, and how to stop."""
+        display = imgui.get_io().display_size
+        left = self.pos[0] + self.width
+        imgui.set_next_window_pos(
+            (left + (display.x - left) * 0.5, 16.0), imgui.Cond_.always, (0.5, 0.0)
+        )
+        imgui.push_style_var(imgui.StyleVar_.window_padding, (14.0, 8.0))
+        imgui.begin(
+            "Drawing ROI",
+            None,
+            imgui.WindowFlags_.no_decoration
+            | imgui.WindowFlags_.no_move
+            | imgui.WindowFlags_.no_saved_settings
+            | imgui.WindowFlags_.no_focus_on_appearing
+            | imgui.WindowFlags_.always_auto_resize,
+        )
+        imgui.pop_style_var()
+        imgui.align_text_to_frame_padding()
+        imgui.text("Hold the left mouse button and outline a region on a slice.")
+        imgui.same_line(0, 16)
+        done = button("Done", shortcut="Esc", width=88.0)
+        if done or imgui.is_key_pressed(imgui.Key.escape):
+            self.toggle_roi_drawing()
+        imgui.end()
+
+    def _render_slices(self):
+        """Draw the axis controls shared by all synchronized layers."""
         if (
             self._slice_controls_callback is None
             or self._slice_position_callback is None
@@ -602,64 +758,145 @@ class UIWindow:
             return
         reference_name, values, bounds, visibility = controls
         has_reference = reference_name is not None
-        imgui.push_id("global_slices")
-        imgui.spacing()
-        imgui.spacing()
-        slice_icon = icons_fontawesome_6.ICON_FA_SLIDERS
-        imgui.text_colored(THEME["primary"], f"{slice_icon} Global Slices")
-        imgui.spacing()
-        if has_reference:
-            reference_icon = icons_fontawesome_6.ICON_FA_CROSSHAIRS
-            imgui.push_style_color(imgui.Col_.text, THEME["secondary"])
-            imgui.text_wrapped(f"{reference_icon} Reference: {reference_name}")
-            imgui.pop_style_color()
-        else:
-            imgui.text_wrapped("Enable Synchronize Slices to adjust positions.")
-        imgui.spacing()
-        for axis, label in enumerate(("X", "Y", "Z")):
-            imgui.push_id(axis)
-            changed, visible = toggle_button(visibility[axis])
-            if changed:
-                self._slice_visibility_callback(axis, visible)
-            imgui.same_line(0, 8)
-            imgui.begin_disabled(not has_reference)
-            changed, value = thin_slider(
-                label,
-                float(values[axis]) if has_reference else 0.0,
-                bounds[axis][0] if has_reference else 0,
-                bounds[axis][1] if has_reference else 1,
-                step=1,
-                text_format=".0f",
-                value_type="float",
+        self._begin_zone("slices")
+        if not has_reference:
+            imgui.push_style_color(imgui.Col_.text, THEME["text_muted"])
+            imgui.text_wrapped(
+                "To move the slices here, turn on Synchronize slices under More "
+                "in the settings of a layer."
             )
-            imgui.end_disabled()
-            if changed:
-                self._slice_position_callback(axis, value)
-            imgui.pop_id()
+            imgui.pop_style_color()
+            imgui.dummy((0, 2))
+        position, new_visibility, faced = slice_controls(
+            values if has_reference else (0.0, 0.0, 0.0),
+            bounds if has_reference else ((0, 1),) * 3,
+            visibility,
+            enabled=has_reference,
+            can_face=self._face_slice_callback is not None,
+            reference=reference_name,
+        )
+        for axis in range(3):
+            if new_visibility[axis] != visibility[axis]:
+                self._slice_visibility_callback(axis, new_visibility[axis])
+        if position is not None:
+            self._slice_position_callback(*position)
+        if faced is not None:
+            self._face_slice_callback(faced)
+        imgui.end_child()
+
+    def _render_layers(self):
+        """Draw the layer list, which doubles as the color key of the 3D view."""
+        available = imgui.get_content_region_avail().y
+        height = min(self._layers_height, available * _LAYERS_SHARE)
+        imgui.push_style_var(imgui.StyleVar_.window_padding, (8.0, 8.0))
+        imgui.begin_child(
+            "layers", (0, height), imgui.ChildFlags_.always_use_window_padding
+        )
+        imgui.pop_style_var()
+        imgui.push_style_var(imgui.StyleVar_.item_spacing, (8.0, 2.0))
+        for viz_type, items in self._grouped_sections():
+            if viz_type is None:
+                for name, row_renderer in items:
+                    self._render_layer(name, row_renderer)
+                continue
+            is_visible = self._group_visible.get(viz_type, True)
+            # A heading only helps to handle several layers together.
+            is_group = len(items) > 1
+            if is_group:
+                was_visible = is_visible
+                is_open, is_visible = render_group_header(
+                    _GROUP_LABELS[viz_type],
+                    is_open=self._group_open.get(viz_type, True),
+                    is_visible=is_visible,
+                    count=len(items),
+                )
+                self._group_open[viz_type] = is_open
+                self._group_visible[viz_type] = is_visible
+                if not is_open:
+                    if is_visible != was_visible:
+                        for _, row_renderer in items:
+                            viz = row_renderer.__self__
+                            viz.apply_scene_op(
+                                viz._set_actor_visible, viz._visible and is_visible
+                            )
+                    continue
+            for name, row_renderer in items:
+                if self._render_layer(
+                    name, row_renderer, group_visible=is_visible, indent=is_group
+                ):
+                    # Showing one layer of a hidden group shows only that layer.
+                    is_visible = self._group_visible[viz_type] = True
+                    for other_name, other_renderer in items:
+                        if other_name != name:
+                            other_renderer.__self__._visible = False
+        imgui.pop_style_var()
+        self._layers_height = imgui.get_cursor_pos_y() + imgui.get_scroll_y() + 8.0
+        imgui.end_child()
+
+    def _render_layer(self, name, row_renderer, **kwargs):
+        """Draw one layer of the list and select it when it is clicked.
+
+        Parameters
+        ----------
+        name : str
+            Section name.
+        row_renderer : callable
+            Row renderer passed to :meth:`add`.
+        **kwargs : dict
+            Forwarded to ``row_renderer``.
+
+        Returns
+        -------
+        bool
+            True if the hidden group of the layer must be shown.
+        """
+        imgui.push_id(name)
+        is_selected = name == self.selected_section
+        is_selected, should_enable_group = row_renderer(is_selected, **kwargs)
+        if is_selected:
+            self.selected_section = name
+            if self._scroll_to_selection:
+                imgui.set_scroll_here_y()
+                self._scroll_to_selection = False
         imgui.pop_id()
-        imgui.spacing()
+        return should_enable_group
+
+    def _render_settings(self, name):
+        """Draw the settings of a layer in the rest of the sidebar.
+
+        Parameters
+        ----------
+        name : str
+            Section name.
+        """
+        settings_renderer = self._sections[name][1] if name in self._sections else None
+        if settings_renderer is None:
+            return
+        start = imgui.get_cursor_screen_pos()
+        imgui.get_window_draw_list().add_line(
+            (start.x + _PADDING, start.y),
+            (start.x + self.size[0] - _PADDING, start.y),
+            imgui.get_color_u32(THEME["border"]),
+        )
+        self._begin_zone("settings", height=imgui.get_content_region_avail().y)
+        imgui.push_id(name)
+        is_removed = settings_renderer()
+        imgui.pop_id()
+        imgui.end_child()
+        if is_removed:
+            self.remove(name)
+            self.render_callback()
 
     @property
     def sections(self):
-        """Mapping of section id to ``(renderer_callable, viz_type)`` tuples.
+        """Registered layers.
 
         Returns
         -------
         dict
-            Registered sections keyed by name.
+            ``(row_renderer, settings_renderer, viz_type)`` tuples keyed by name.
         """
         return self._sections
-
-    @property
-    def section_open_states(self):
-        """Collapsed/open flags for each registered section id.
-
-        Returns
-        -------
-        dict
-            Mapping of section name to its collapsed/open ``bool`` state.
-        """
-        return self._section_open
 
     def _file_dialog_closed(
         self, *, filenames=None, rois=None, peaks=None, shm_coeffs=None, sh_basis=None

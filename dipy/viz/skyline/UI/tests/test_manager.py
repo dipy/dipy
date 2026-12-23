@@ -5,6 +5,7 @@ supplied by a real offscreen ``Skyline`` viewer, so the sidebar draws the same
 widgets it draws in the application.
 """
 
+import importlib
 import logging
 import time
 
@@ -29,8 +30,9 @@ if not (has_fury and has_imgui):
 else:
     from fury.actor import show_slices
     from fury.utils import create_sh_basis_matrix
-    from imgui_bundle import icons_fontawesome_6, imgui
+    from imgui_bundle import imgui
 
+    from dipy.viz.skyline.UI import manager as manager_module
     from dipy.viz.skyline.UI.manager import (
         _ERROR_TITLE,
         _GROUP_LABELS,
@@ -119,8 +121,18 @@ def _window(**kwargs):
 
 def _populate(window, viewer):
     for viz in viewer.visualizations:
-        window.add(f"{viz.path}:{viz.name}", viz.renderer, viz_type=viz.viz_type)
+        window.add(
+            f"{viz.path}:{viz.name}",
+            viz.render_row,
+            settings_renderer=viz.render_settings,
+            viz_type=viz.viz_type,
+        )
     return window
+
+
+def _row(is_selected, **kwargs):
+    """Row of a layer that is never clicked."""
+    return is_selected, False
 
 
 def _finish_loading(viewer):
@@ -152,7 +164,7 @@ def test_uiwindow_defaults(ui):
     assert window.pos == (0, 0)
     assert window.size == (400, 900)
     assert window.sections == {}
-    assert window.section_open_states == {}
+    assert window.selected_section is None
     assert window.request_file_dialog is False
     assert window._bg_color == (0.1, 0.1, 0.1)
     assert window._color_picker_popup_id == "bg_color_picker_popup##Image Controls"
@@ -191,35 +203,52 @@ def test_uiwindow_keeps_supplied_callbacks(ui):
     assert calls == ["render"]
 
 
-def test_add_registers_a_section_closed(ui):
+def test_add_selects_the_new_layer_and_opens_its_group(ui):
     window = _window()
+    window.add("a:a", _row, viz_type="image")
+    window._group_open["roi"] = False
 
-    window.add(
-        "vol.nii.gz:Image", lambda *a, **k: (False, False, False), viz_type="image"
-    )
+    window.add("b:b", _row, viz_type="roi")
 
-    assert list(window.sections) == ["vol.nii.gz:Image"]
-    assert window.section_open_states == {"vol.nii.gz:Image": False}
+    assert list(window.sections) == ["a:a", "b:b"]
+    assert window.selected_section == "b:b"
+    assert window._group_open["roi"] is True
 
 
-def test_add_keeps_the_open_state_of_an_existing_section(ui):
+@pytest.mark.parametrize(
+    "selected, removed, expected",
+    [
+        ("img2", "img2", "tract"),
+        ("roi", "roi", "tract"),
+        ("img1", "roi", "img1"),
+    ],
+)
+def test_remove_selects_the_next_layer_of_the_list(ui, selected, removed, expected):
     window = _window()
-    window.add("a:b", lambda *a, **k: (False, False, False), viz_type="image")
-    window.section_open_states["a:b"] = True
+    # Added in another order than the list shows them.
+    for name, viz_type in (
+        ("roi", "roi"),
+        ("img1", "image"),
+        ("tract", "tractography"),
+        ("img2", "image"),
+    ):
+        window.add(name, _row, viz_type=viz_type)
+    window.selected_section = selected
 
-    window.add("a:b", lambda *a, **k: (False, False, False), viz_type="image")
+    window.remove(removed)
 
-    assert window.section_open_states["a:b"] is True
+    assert removed not in window.sections
+    assert window.selected_section == expected
 
 
-def test_remove_drops_the_section_and_its_state(ui):
+def test_removing_the_only_layer_clears_the_selection(ui):
     window = _window()
-    window.add("a:b", lambda *a, **k: (False, False, False), viz_type="image")
+    window.add("a:b", _row, viz_type="image")
 
     window.remove("a:b")
 
     assert window.sections == {}
-    assert window.section_open_states == {}
+    assert window.selected_section is None
 
 
 def test_remove_is_a_noop_for_an_unknown_section(ui):
@@ -565,19 +594,24 @@ def test_render_draws_every_visualization_section(ui, viewer):
         ui.frame(window.render)
 
     assert len(window.sections) == len(viewer.visualizations)
-    assert set(window.section_open_states) == set(window.sections)
 
 
-def test_render_draws_open_sections_of_every_visualization_type(ui, viewer):
+def test_render_draws_the_settings_of_every_visualization_type(ui, viewer):
     window = _populate(_window(), viewer)
-    for name in window.section_open_states:
-        window.section_open_states[name] = True
+    vertex_counts = []
 
+    for name in window.sections:
+        window.selected_section = name
+        for _ in range(3):
+            ui.frame(window.render)
+        assert window.selected_section == name
+        vertex_counts.append(imgui.get_draw_data().total_vtx_count)
+
+    window.selected_section = None
     for _ in range(3):
         ui.frame(window.render)
-
-    assert all(window.section_open_states.values())
-    assert {viz_type for _, viz_type in window.sections.values()} == {
+    assert min(vertex_counts) > imgui.get_draw_data().total_vtx_count
+    assert {viz_type for *_, viz_type in window.sections.values()} == {
         "image",
         "peak",
         "roi",
@@ -587,9 +621,8 @@ def test_render_draws_open_sections_of_every_visualization_type(ui, viewer):
     }
 
 
-@pytest.mark.parametrize("first_is_open", [False, True])
-def test_image_titles_select_front_layer_without_expanding(
-    ui, overlapping_images_viewer, first_is_open
+def test_clicking_an_image_row_selects_it_and_brings_it_to_the_front(
+    ui, overlapping_images_viewer
 ):
     viewer = overlapping_images_viewer
     first, second = viewer._image_visualizations
@@ -610,31 +643,33 @@ def test_image_titles_select_front_layer_without_expanding(
         section_name = f"{image.path}:{image.name}"
         section_names[image] = section_name
 
-        def render_image(is_open, *, group_visible=True):
+        def render_image(is_selected, **kwargs):
             start = imgui.get_cursor_screen_pos()
-            width = imgui.get_content_region_avail().x
-            header_geometry[image] = (start.x, start.y, width)
-            return image.renderer(is_open, group_visible=group_visible)
+            header_geometry[image] = (start.x, start.y)
+            return image.render_row(is_selected, **kwargs)
 
-        window.add(section_name, render_image, viz_type="image")
+        window.add(
+            section_name,
+            render_image,
+            settings_renderer=image.render_settings,
+            viz_type="image",
+        )
         show_slices(image.actor, image.state)
         base_poses[image] = slice_planes(image).copy()
 
     register_image(first)
     register_image(second)
-    window.section_open_states[section_names[first]] = first_is_open
-    initial_expansion = window.section_open_states.copy()
     viewer._arrange_image_actors()
 
     def render():
         window.render()
         viewer._arrange_image_actors()
 
-    def click_header(image, *, arrow=False):
+    def click_row(image):
         for _ in range(3):
             ui.frame(render)
-        x, y, width = header_geometry[image]
-        position = (x + width - 26 if arrow else x + 70, y + 20)
+        x, y = header_geometry[image]
+        position = (x + 70, y + 14)
         for _ in range(3):
             ui.frame(render, mouse=position)
         ui.frame(render, mouse=position, press=True)
@@ -648,45 +683,230 @@ def test_image_titles_select_front_layer_without_expanding(
             slice_planes(front)[:, 3], base_poses[front][:, 3] + 0.01
         )
 
-    click_header(first)
+    click_row(first)
     assert_front_and_base(first, second)
-    assert window.section_open_states == initial_expansion
+    assert window.selected_section == section_names[first]
 
-    click_header(second)
+    click_row(second)
     assert_front_and_base(second, first)
-    assert window.section_open_states == initial_expansion
-
-    click_header(first, arrow=True)
-    assert window.section_open_states[section_names[first]] is not first_is_open
-    assert window.section_open_states[section_names[second]] is False
-    assert_front_and_base(second, first)
-
-    click_header(first, arrow=True)
-    assert window.section_open_states == initial_expansion
-    assert_front_and_base(second, first)
+    assert window.selected_section == section_names[second]
 
 
-def test_render_groups_sections_under_the_documented_labels(ui, viewer):
-    window = _populate(_window(), viewer)
+def test_only_groups_of_several_layers_get_a_heading(ui, monkeypatch):
+    headings = []
+    draw_header = manager_module.render_group_header
 
-    for _ in range(3):
+    def spy(label, **kwargs):
+        headings.append(label)
+        return draw_header(label, **kwargs)
+
+    monkeypatch.setattr(manager_module, "render_group_header", spy)
+    window = _window()
+    rows = []
+
+    def row(is_selected, **kwargs):
+        rows.append(kwargs["indent"])
+        return is_selected, False
+
+    for name, viz_type in (("a", "image"), ("b", "image"), ("c", "roi")):
+        window.add(name, row, viz_type=viz_type)
+    ui.frame(window.render)
+
+    assert headings == ["Images"]
+    assert rows == [True, True, False]
+    assert set(_GROUP_LABELS) == set(_GROUP_ORDER)
+
+
+def test_the_last_layer_of_a_collapsed_group_stays_in_the_list(ui):
+    window = _window()
+    drawn = []
+
+    def row(is_selected, **kwargs):
+        drawn.append(kwargs["indent"])
+        return is_selected, False
+
+    window.add("a", row, viz_type="image")
+    window.add("b", row, viz_type="image")
+    window._group_open["image"] = False
+    ui.frame(window.render)
+    assert drawn == []
+
+    window.remove("b")
+    ui.frame(window.render)
+
+    assert drawn == [False]
+
+
+def test_tab_and_the_buttons_hide_and_show_the_sidebar(ui):
+    widths = []
+    window = _window(toggle_callback=lambda: widths.append(window.width))
+    window.add("a", _row, viz_type="image")
+
+    def press_tab():
+        ui.io.add_key_event(imgui.Key.tab, True)
+        ui.frame(window.render)
+        ui.io.add_key_event(imgui.Key.tab, False)
         ui.frame(window.render)
 
-    assert set(window._group_open) == {
-        viz_type for _, viz_type in window.sections.values()
-    }
-    assert all(window._group_open.values())
-    assert all(window._group_visible.values())
-    assert set(_GROUP_LABELS) == set(_GROUP_ORDER)
+    press_tab()
+    assert widths == [0]
+    assert _is_drawn("Show panel")
+    assert not _is_drawn("Image Controls")
+
+    # A hidden sidebar must always offer a way back to the mouse.
+    show = (32, 32)
+    for _ in range(3):
+        ui.frame(window.render, mouse=show)
+    ui.frame(window.render, mouse=show, press=True)
+    for _ in range(2):
+        ui.frame(window.render, mouse=show)
+
+    assert widths == [0, 400]
+    assert _is_drawn("Image Controls")
+    assert not _is_drawn("Show panel")
+
+
+def test_tab_leaves_the_sidebar_open_under_a_popup(ui):
+    window = _window()
+
+    def render():
+        window.render()
+        if not imgui.is_popup_open("picker"):
+            imgui.open_popup("picker")
+        if imgui.begin_popup("picker"):
+            imgui.end_popup()
+
+    for _ in range(2):
+        ui.frame(render)
+    ui.io.add_key_event(imgui.Key.tab, True)
+    ui.frame(render)
+
+    assert window.is_open
+
+
+def test_clicking_another_layer_draws_the_previous_settings_once_more(ui):
+    clicked = []
+    drawn = []
+    window = _window()
+    for name in ("a", "b"):
+        window.add(
+            name,
+            lambda is_selected, *, _name=name, **_: (
+                is_selected or _name in clicked,
+                False,
+            ),
+            settings_renderer=lambda _name=name: drawn.append(_name),
+            viz_type="image",
+        )
+
+    ui.frame(window.render)
+    clicked.append("a")
+    ui.frame(window.render)
+    clicked.clear()
+    ui.frame(window.render)
+
+    assert drawn == ["b", "b", "a"]
+
+
+def test_the_eye_of_a_collapsed_group_hides_its_layers(
+    ui, overlapping_images_viewer, monkeypatch
+):
+    window = _populate(_window(), overlapping_images_viewer)
+    actors = [viz.actor for viz in overlapping_images_viewer.visualizations]
+    for visible in (False, True):
+        monkeypatch.setattr(
+            manager_module,
+            "render_group_header",
+            lambda *_, _visible=visible, **__: (False, _visible),
+        )
+        ui.frame(window.render)
+        assert [actor.visible for actor in actors] == [visible, visible]
+
+
+def test_a_changed_threshold_applies_while_another_layer_is_selected(
+    ui, tmp_path, monkeypatch
+):
+    lines = [
+        np.array([[4.0 * index, 0.5 * t, 0.25 * t] for t in range(8)])
+        for index in range(4)
+    ]
+    reference = nib.Nifti1Image(np.zeros((20, 8, 8), dtype=np.float32), AFFINE)
+    viewer = skyline(
+        visualizer_type="stealth",
+        tractograms=[(StatefulTractogram(lines, reference, Space.RASMM), "t.trk")],
+        rois=[(np.ones(SHAPE, dtype=np.uint8), AFFINE, "roi.nii.gz")],
+        is_cluster=True,
+        out_dir=str(tmp_path),
+    )
+    cluster = viewer._tractogram_visualizations[0]
+    window = _populate(_window(), viewer)
+    reclustered = []
+    monkeypatch.setattr(
+        cluster, "_perform_clustering", lambda: reclustered.append(cluster.thr)
+    )
+    cluster._pending_thr = 2.0
+    cluster._thr_changed_at = time.monotonic()
+
+    window.selected_section = f"{viewer._roi_visualizations[0].path}:roi.nii.gz"
+    ui.frame(window.render)
+    assert reclustered == []
+    cluster._thr_changed_at -= 1.0
+    ui.frame(window.render)
+    ui.frame(window.render)
+
+    assert reclustered == [2.0]
+
+
+def test_closing_the_color_picker_unchanged_keeps_the_direction_colors(
+    ui, viewer, monkeypatch
+):
+    module = importlib.import_module("dipy.viz.skyline.render.streamline")
+    tracts = viewer._tractogram_visualizations[0]
+    for is_open in (True, False):
+        monkeypatch.setattr(
+            module,
+            "color_picker",
+            lambda *, selected_color, _open=is_open, **_: (
+                False,
+                selected_color,
+                _open,
+            ),
+        )
+        ui.draw(tracts.render_widgets)
+
+    assert tracts.color == "direction"
+
+
+@pytest.mark.parametrize("kind", ["_image_visualizations", "_peak_visualizations"])
+def test_more_stays_open_when_selecting_another_layer(ui, slice_viewer, kind):
+    layers = getattr(slice_viewer, kind)
+    first, last = layers[0], layers[-1]
+
+    def drawn_height(viz):
+        def render():
+            top = imgui.get_cursor_pos_y()
+            viz.render_settings()
+            return imgui.get_cursor_pos_y() - top
+
+        return ui.draw(render)
+
+    closed = drawn_height(first)
+    first._more_open.add(first.viz_type)
+    try:
+        assert drawn_height(first) > closed
+        assert drawn_height(last) == drawn_height(first)
+    finally:
+        first._more_open.clear()
+    assert drawn_height(last) == closed
 
 
 def test_render_draws_sections_with_an_unrecognised_type(ui):
     window = _window()
     calls = []
 
-    def section(is_open, **kwargs):
+    def section(is_selected, **kwargs):
         calls.append(kwargs)
-        return is_open, False, False
+        return is_selected, False
 
     window.add("misc:thing", section, viz_type="not-a-known-group")
 
@@ -697,26 +917,32 @@ def test_render_draws_sections_with_an_unrecognised_type(ui):
     assert window._group_open == {}
 
 
-def _closing_section(is_open, **kwargs):
-    return is_open, True, False
+def _removed_settings():
+    """Settings whose remove button is pressed."""
+    return True
 
 
-def test_render_removes_sections_that_ask_to_close(ui):
+def test_render_removes_the_selected_layer_when_its_settings_ask(ui):
     refreshes = []
     window = _window(render_callback=lambda: refreshes.append("refresh"))
-    window.add("gone:Image", _closing_section, viz_type="image")
+    window.add("kept:Image", _row, viz_type="image")
+    window.add(
+        "gone:Image", _row, settings_renderer=_removed_settings, viz_type="image"
+    )
 
     ui.frame(window.render)
     ui.frame(window.render)
 
-    assert window.sections == {}
-    assert window.section_open_states == {}
+    assert list(window.sections) == ["kept:Image"]
+    assert window.selected_section == "kept:Image"
     assert refreshes == ["refresh"]
 
 
-def test_render_removes_sections_without_a_render_callback(ui):
+def test_render_removes_layers_without_a_render_callback(ui):
     window = _window()
-    window.add("gone:Image", _closing_section, viz_type="image")
+    window.add(
+        "gone:Image", _row, settings_renderer=_removed_settings, viz_type="image"
+    )
 
     ui.frame(window.render)
     ui.frame(window.render)
@@ -734,14 +960,79 @@ def test_render_shows_the_loading_overlay(ui):
     assert window._show_loader is True
 
 
-def test_render_opens_the_file_dialog_popup_on_request(ui):
+def _is_drawn(name):
+    window = imgui.internal.find_window_by_name(name)
+    return window is not None and window.active
+
+
+def test_welcome_panel_is_shown_only_while_files_are_requested(ui):
     window = _window()
     window.request_file_dialog = True
+    ui.frame(window.render)
+    assert _is_drawn("Welcome")
 
+    window.update_loader(show=True)
     for _ in range(2):
         ui.frame(window.render)
+    assert not _is_drawn("Welcome")
 
-    assert window.request_file_dialog is True
+    window.update_loader(show=False)
+    window.request_file_dialog = False
+    for _ in range(2):
+        ui.frame(window.render)
+    assert not _is_drawn("Welcome")
+
+
+def test_escape_ends_roi_drawing(ui):
+    states = []
+    window = _window(draw_roi_callback=states.append)
+    window.add("vol", _row, viz_type="image")
+    window.toggle_roi_drawing()
+    ui.frame(window.render)
+    assert _is_drawn("Drawing ROI")
+
+    ui.io.add_key_event(imgui.Key.escape, True)
+    ui.frame(window.render)
+
+    assert states == [True, False]
+    assert window.roi_drawing is False
+
+
+def test_showing_one_layer_of_a_hidden_group_shows_only_that_layer(
+    ui, overlapping_images_viewer
+):
+    first, second = overlapping_images_viewer._image_visualizations
+    window = _populate(_window(), overlapping_images_viewer)
+    window._group_visible["image"] = False
+    for _ in range(3):
+        ui.frame(window.render)
+    assert not first.actor.visible and not second.actor.visible
+
+    row = {}
+    render_row = first.render_row
+
+    def spy(is_selected, **kwargs):
+        start = imgui.get_cursor_screen_pos()
+        row["eye"] = (start.x + imgui.get_content_region_avail().x - 14, start.y + 14)
+        return render_row(is_selected, **kwargs)
+
+    first.render_row = spy
+    try:
+        name = f"{first.path}:{first.name}"
+        _, settings, viz_type = window._sections[name]
+        window._sections[name] = (spy, settings, viz_type)
+        for _ in range(2):
+            ui.frame(window.render)
+        for _ in range(3):
+            ui.frame(window.render, mouse=row["eye"])
+        ui.frame(window.render, mouse=row["eye"], press=True)
+        ui.frame(window.render, mouse=row["eye"])
+    finally:
+        del first.render_row
+
+    assert window._group_visible["image"] is True
+    assert first.actor.visible
+    assert not second.actor.visible
 
 
 def test_render_tracks_the_background_color_picker_state(ui):
@@ -772,7 +1063,7 @@ def slice_viewer(tmp_path):
 
 @pytest.mark.parametrize("synchronized", [True, False])
 def test_global_slices_remain_interactive_with_collapsed_groups(
-    ui, slice_viewer, synchronized
+    ui, slice_viewer, synchronized, monkeypatch
 ):
     viewer = slice_viewer
     first, second = viewer._image_visualizations
@@ -784,43 +1075,34 @@ def test_global_slices_remain_interactive_with_collapsed_groups(
     before = [np.array(viz.state).copy() for viz in viewer.visualizations]
     geometry = {}
 
-    def controls():
-        result = viewer._get_global_slice_controls()
+    draw_slices = manager_module.slice_controls
+
+    def spy(*args, **kwargs):
         start = imgui.get_cursor_screen_pos()
-        spacing = imgui.get_style().item_spacing.y
-        message = (
-            f"{icons_fontawesome_6.ICON_FA_CROSSHAIRS} Reference: {result[0]}"
-            if result[0] is not None
-            else "Enable Synchronize Slices to adjust positions."
+        width = imgui.get_content_region_avail().x
+        geometry["eye"] = (start.x + width - 14, start.y + 14)
+        # Rows are: name (76), track, value (one digit and 8), eye (28), with
+        # gaps of 4. The thumb stays 6 inside the track.
+        value_width = imgui.calc_text_size("0").x + 8
+        geometry["track"] = (
+            start.x + 80 + 6,
+            start.x + width - 32 - value_width - 4 - 6,
         )
-        message_height = imgui.calc_text_size(
-            message, wrap_width=imgui.get_content_region_avail().x
-        ).y
-        geometry["row_y"] = (
-            start.y
-            + imgui.get_text_line_height_with_spacing()
-            + message_height
-            + 5 * spacing
-        )
-        icon_width = imgui.calc_text_size(icons_fontawesome_6.ICON_FA_TOGGLE_ON).x
-        geometry["toggle_x"] = start.x + icon_width / 2
-        geometry["slider_x"] = (
-            start.x + icon_width + 8 + imgui.calc_text_size("Y").x + 16 + 7
-        )
-        geometry["slider_end"] = start.x + imgui.get_content_region_avail().x - 57
-        geometry["row_step"] = 20 + spacing
+        result = draw_slices(*args, **kwargs)
+        geometry["row_step"] = (imgui.get_cursor_screen_pos().y - start.y) / 3
         return result
 
+    monkeypatch.setattr(manager_module, "slice_controls", spy)
     window = _populate(
         _window(
-            slice_controls_callback=controls,
+            slice_controls_callback=viewer._get_global_slice_controls,
             slice_position_callback=viewer._set_global_slice_position,
             slice_visibility_callback=viewer._set_global_slice_visibility,
         ),
         viewer,
     )
     window._group_open.update(image=False, peak=False, sh_glyph=False)
-    expansion = window.section_open_states.copy()
+    selection = window.selected_section
     groups = window._group_open.copy()
 
     def render():
@@ -850,7 +1132,7 @@ def test_global_slices_remain_interactive_with_collapsed_groups(
     for _ in range(3):
         ui.frame(render)
     assert_visibility([True, True, True])
-    toggle_position = (geometry["toggle_x"], geometry["row_y"] + 8)
+    toggle_position = geometry["eye"]
     click(toggle_position)
     assert_visibility([False, True, True])
     first.set_slice_visibility([True, True, True])
@@ -863,10 +1145,10 @@ def test_global_slices_remain_interactive_with_collapsed_groups(
     click(toggle_position)
     assert_visibility([True, True, True])
 
+    track_left, track_right = geometry["track"]
     slider_position = (
-        geometry["slider_x"]
-        + (geometry["slider_end"] - geometry["slider_x"]) / SHAPE[1],
-        geometry["row_y"] + geometry["row_step"] + 10,
+        track_left + (track_right - track_left) / SHAPE[1],
+        geometry["eye"][1] + geometry["row_step"],
     )
     click(slider_position)
     if synchronized:
@@ -881,14 +1163,12 @@ def test_global_slices_remain_interactive_with_collapsed_groups(
     np.testing.assert_array_equal(peak.state, before[2])
     for chunk in peak.actor.children:
         np.testing.assert_array_equal(chunk.cross_section, np.round(before[2]))
-    assert window.section_open_states == expansion
+    assert window.selected_section == selection
     assert window._group_open == groups
 
 
 def _add_image_section(window):
-    window.add(
-        "vol.nii.gz:vol", lambda *a, **k: (False, False, False), viz_type="image"
-    )
+    window.add("vol.nii.gz:vol", _row, viz_type="image")
 
 
 def test_toggle_roi_drawing_needs_a_loaded_image(ui):
@@ -917,7 +1197,7 @@ def test_removing_the_last_image_turns_roi_drawing_off(ui):
     states = []
     window = _window(draw_roi_callback=states.append)
     _add_image_section(window)
-    window.add("roi:roi", lambda *a, **k: (False, False, False), viz_type="roi")
+    window.add("roi:roi", _row, viz_type="roi")
     window.toggle_roi_drawing()
 
     window.remove("roi:roi")
@@ -938,7 +1218,7 @@ def test_synchronized_views_hide_their_own_slice_sliders(ui, slice_viewer, kind)
     def drawn_height():
         def render():
             top = imgui.get_cursor_pos_y()
-            viz.render_widgets()
+            viz.render_more_widgets()
             return imgui.get_cursor_pos_y() - top
 
         return ui.draw(render)

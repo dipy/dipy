@@ -9,6 +9,7 @@ import gc
 import logging
 import os
 import time
+from types import SimpleNamespace
 import weakref
 
 import nibabel as nib
@@ -41,6 +42,7 @@ else:
     from fury.lib import PointerEvent
 
     from dipy.viz import skyline, skyline_from_files
+    from dipy.viz.skyline.UI.theme import SIDEBAR_WIDTH
     from dipy.viz.skyline.app import Skyline
     from dipy.viz.skyline.render.image import Image3D
     from dipy.viz.skyline.render.peak import Peak3D
@@ -1632,6 +1634,43 @@ def test_global_reference_excludes_removed_and_unsynchronized_datasets(make_skyl
     viewer._remove_visualization(peak)
     viewer._remove_visualization(glyph)
     assert viewer._get_global_slice_controls() is None
+
+
+@pytest.mark.parametrize(
+    "axis, right, up",
+    [
+        (0, (0, -1, 0), (0, 0, 1)),
+        (1, (1, 0, 0), (0, 0, 1)),
+        (2, (1, 0, 0), (0, 1, 0)),
+    ],
+)
+def test_facing_a_slice_never_mirrors_the_view(image_skyline, axis, right, up):
+    camera = image_skyline.window.screens[0].camera
+
+    for _ in range(2):
+        image_skyline._face_slice(axis)
+        npt.assert_allclose(camera.world.right, right, atol=1e-5)
+        npt.assert_allclose(camera.world.up, up, atol=1e-5)
+
+
+def test_hiding_or_showing_the_sidebar_keeps_the_view(image_skyline):
+    image_skyline.UI_window = SimpleNamespace(size=None, width=SIDEBAR_WIDTH)
+    image_skyline.window.resize_callback(image_skyline.handle_resize)
+    width = image_skyline.size[0]
+    screen = image_skyline.window.screens[0]
+    rect = screen.viewport.rect
+    screen.controller.rotate((0.9, 0.7), rect)
+    screen.controller.rotate((-0.5, 0.8), rect)
+    screen.controller.pan((30, 10), rect)
+    screen.controller.zoom((0.5, 0.5), rect)
+    before = screen.camera.get_state()
+
+    for sidebar_width in (0, SIDEBAR_WIDTH):
+        image_skyline.UI_window.width = sidebar_width
+        image_skyline._fit_view_to_sidebar()
+
+        assert screen.viewport.rect[2] == width - sidebar_width
+        npt.assert_equal(screen.camera.get_state(), before)
 
 
 def test_new_slice_datasets_inherit_aggregate_visibility(make_skyline):
