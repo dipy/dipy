@@ -551,23 +551,113 @@ cdef inline double _sample_extended(const double* v, Py_ssize_t X, Py_ssize_t Y,
     return acc
 
 
+cdef inline Py_ssize_t _mirror_index(Py_ssize_t k, Py_ssize_t N) noexcept nogil:
+    """Mirror-reflect index ``k`` into ``[0, N - 1]`` (matching scipy ``mode='mirror'``)."""
+    if N <= 1:
+        return 0
+    while k < 0 or k >= N:
+        if k < 0:
+            k = -k
+        if k >= N:
+            k = 2 * (N - 1) - k
+    return k
+
+
+cdef inline double _sample_cubic_extended(const double* c, Py_ssize_t X,
+                                          Py_ssize_t Y, Py_ssize_t Z,
+                                          double x, double y,
+                                          double z) noexcept nogil:
+    """Cubic B-spline sample of prefiltered coefficients ``c`` at (x, y, z).
+
+    Out-of-bounds coordinates are clamped to ``[0, N - 1]`` and stencil taps
+    are mirror-reflected, matching
+    ``scipy.ndimage.map_coordinates(raw, clipped_coords, order=3, mode="mirror")``
+    when ``c = scipy.ndimage.spline_filter(raw, order=3, mode="mirror")``."""
+    cdef Py_ssize_t i, j, k, a, b, row_base
+    cdef Py_ssize_t ix[4]
+    cdef Py_ssize_t iy[4]
+    cdef Py_ssize_t iz[4]
+    cdef double wx[4]
+    cdef double wy[4]
+    cdef double wz[4]
+    cdef double t, om, acc, acc_y, acc_z
+    x = 0.0 if x < 0.0 else (<double> (X - 1) if x > X - 1 else x)
+    y = 0.0 if y < 0.0 else (<double> (Y - 1) if y > Y - 1 else y)
+    z = 0.0 if z < 0.0 else (<double> (Z - 1) if z > Z - 1 else z)
+
+    i = <Py_ssize_t> floor(x)
+    t = x - i
+    om = 1.0 - t
+    wx[0] = (om * om * om) / 6.0
+    wx[1] = (3.0 * t * t * t - 6.0 * t * t + 4.0) / 6.0
+    wx[2] = (-3.0 * t * t * t + 3.0 * t * t + 3.0 * t + 1.0) / 6.0
+    wx[3] = (t * t * t) / 6.0
+    ix[0] = _mirror_index(i - 1, X)
+    ix[1] = _mirror_index(i, X)
+    ix[2] = _mirror_index(i + 1, X)
+    ix[3] = _mirror_index(i + 2, X)
+
+    j = <Py_ssize_t> floor(y)
+    t = y - j
+    om = 1.0 - t
+    wy[0] = (om * om * om) / 6.0
+    wy[1] = (3.0 * t * t * t - 6.0 * t * t + 4.0) / 6.0
+    wy[2] = (-3.0 * t * t * t + 3.0 * t * t + 3.0 * t + 1.0) / 6.0
+    wy[3] = (t * t * t) / 6.0
+    iy[0] = _mirror_index(j - 1, Y)
+    iy[1] = _mirror_index(j, Y)
+    iy[2] = _mirror_index(j + 1, Y)
+    iy[3] = _mirror_index(j + 2, Y)
+
+    k = <Py_ssize_t> floor(z)
+    t = z - k
+    om = 1.0 - t
+    wz[0] = (om * om * om) / 6.0
+    wz[1] = (3.0 * t * t * t - 6.0 * t * t + 4.0) / 6.0
+    wz[2] = (-3.0 * t * t * t + 3.0 * t * t + 3.0 * t + 1.0) / 6.0
+    wz[3] = (t * t * t) / 6.0
+    iz[0] = _mirror_index(k - 1, Z)
+    iz[1] = _mirror_index(k, Z)
+    iz[2] = _mirror_index(k + 1, Z)
+    iz[3] = _mirror_index(k + 2, Z)
+
+    acc = 0.0
+    for a in range(4):
+        acc_y = 0.0
+        for b in range(4):
+            row_base = (ix[a] * Y + iy[b]) * Z
+            acc_z = (
+                c[row_base + iz[0]] * wz[0]
+                + c[row_base + iz[1]] * wz[1]
+                + c[row_base + iz[2]] * wz[2]
+                + c[row_base + iz[3]] * wz[3]
+            )
+            acc_y += wy[b] * acc_z
+        acc += wx[a] * acc_y
+    return acc
+
+
 def joint_resample(const double[:, :, ::1] raw, const double[:, :, ::1] field,
                    const double[:, :, ::1] field_grad, const double[:, ::1] motion,
                    int pe_axis, double[:, :, ::1] out,
                    const double[:, :, ::1] eddy=None,
-                   const double[:, :, ::1] eddy_grad=None):
+                   const double[:, :, ::1] eddy_grad=None,
+                   int order=1):
     """Correct a raw volume for eddy, motion and susceptibility in one
-    trilinear interpolation.
+    interpolation.
 
     Each voxel x of the output is moved along PE by ``eddy`` (if given) to x',
     then by ``motion`` (if given) to x1, then along the PE axis by ``field``
     at x1; the raw volume is sampled there and multiplied by
-    ``|1 + field_grad(x1)| * |1 + eddy_grad(x)|``.
+    ``|1 + field_grad(x1)| * |1 + eddy_grad(x)|``. Negative values (including
+    cubic spline undershoot) are clamped to zero.
 
     Parameters
     ----------
     raw : array, shape (X, Y, Z)
-        Raw volume.
+        Raw volume when ``order=1``, or cubic B-spline coefficients
+        (``scipy.ndimage.spline_filter(vol, order=3, mode='mirror')``) when
+        ``order=3``.
     field, field_grad : array, shape (X, Y, Z)
         Susceptibility displacement along PE in voxels, and its PE derivative.
     motion : array, shape (4, 4), or None
@@ -579,21 +669,25 @@ def joint_resample(const double[:, :, ::1] raw, const double[:, :, ::1] field,
         Output.
     eddy, eddy_grad : array, shape (X, Y, Z), optional
         Eddy displacement along PE in voxels, and its PE derivative.
+    order : int, optional
+        Interpolation order for ``raw``: 1 (trilinear) or 3 (cubic B-spline).
     """
     cdef Py_ssize_t X = raw.shape[0], Y = raw.shape[1], Z = raw.shape[2]
     cdef Py_ssize_t i, j, k, idx
     cdef bint moved = motion is not None
     cdef bint has_eddy = eddy is not None
     cdef bint has_eddy_grad = eddy_grad is not None
+    cdef bint cubic = order == 3
     cdef double m[12]
     cdef double x[3]
-    cdef double f, g, e, jac, bx, by, bz, mpe0, mpe1, mpe2
+    cdef double f, g, e, jac, val, bx, by, bz, mpe0, mpe1, mpe2
     cdef const double* pr
     cdef const double* pf
     cdef const double* pg
     cdef const double* pe_ptr = NULL
     cdef const double* peg_ptr = NULL
     _require(0 <= pe_axis <= 2, "pe_axis must be 0, 1 or 2")
+    _require(order == 1 or order == 3, "order must be 1 or 3")
     _require(X >= 1 and Y >= 1 and Z >= 1, "raw must not be empty")
     for i in range(3):
         _require(field.shape[i] == raw.shape[i]
@@ -649,10 +743,11 @@ def joint_resample(const double[:, :, ::1] raw, const double[:, :, ::1] field,
                         if has_eddy_grad:
                             jac *= fabs(1.0 + peg_ptr[idx])
                         x[pe_axis] += f
-                        out[i, j, k] = (
-                            _sample_extended(pr, X, Y, Z, x[0], x[1], x[2])
-                            * jac
-                        )
+                        if cubic:
+                            val = _sample_cubic_extended(pr, X, Y, Z, x[0], x[1], x[2]) * jac
+                        else:
+                            val = _sample_extended(pr, X, Y, Z, x[0], x[1], x[2]) * jac
+                        out[i, j, k] = val if val > 0.0 else 0.0
                     else:
                         if moved:
                             x[0] = bx + m[2] * k
@@ -667,10 +762,12 @@ def joint_resample(const double[:, :, ::1] raw, const double[:, :, ::1] field,
                             f = field[i, j, k]
                             g = field_grad[i, j, k]
                         x[pe_axis] += f
-                        out[i, j, k] = (
-                            _sample_extended(pr, X, Y, Z, x[0], x[1], x[2])
-                            * fabs(1.0 + g)
-                        )
+                        jac = fabs(1.0 + g)
+                        if cubic:
+                            val = _sample_cubic_extended(pr, X, Y, Z, x[0], x[1], x[2]) * jac
+                        else:
+                            val = _sample_extended(pr, X, Y, Z, x[0], x[1], x[2]) * jac
+                        out[i, j, k] = val if val > 0.0 else 0.0
 
 
 def pullback_field(const double[:, ::1] cdf, const double[:, ::1] u,

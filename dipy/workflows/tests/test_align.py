@@ -1776,8 +1776,12 @@ def test_eddy_correction_flow(tmp_path):
     # the field gives where each voxel is read in the raw series: the lone
     # b0, neither moved nor eddy-corrected, is the raw one shifted by a voxel
     npt.assert_allclose(
-        corrected["mm"][:-1, ..., 0], series[1:, ..., 0], rtol=1e-5, atol=1e-3
+        corrected["mm"][:-1, ..., 0],
+        np.maximum(series[1:, ..., 0], 0.0),
+        rtol=1e-5,
+        atol=1e-3,
     )
+    assert corrected["mm"].min() >= 0.0
     npt.assert_allclose(corrected["mm"], corrected["voxels"], atol=1e-3)
 
     out_dir = tmp_path / "voxels"

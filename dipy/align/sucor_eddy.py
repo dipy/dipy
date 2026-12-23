@@ -8,8 +8,10 @@ high-b volume is never registered to a b0. For each volume the code estimates
 a rigid motion and a displacement field along the phase-encoding (PE) axis for
 the eddy currents (linear in space by default, or quadratic). The raw volume is
 corrected for eddy displacement, rigid motion and susceptibility distortion in
-a single composed trilinear interpolation with exact chain-rule Jacobian
-modulation. Prediction and estimation are repeated a few times.
+a single composed interpolation (cubic B-spline on the final pass with
+negatives clamped to zero, trilinear during intermediate rounds) with exact
+chain-rule Jacobian modulation. Prediction and estimation are repeated a few
+times.
 
 The rigid motion is found by least squares, together with a displacement along
 PE that is linear in position. Without that displacement the fit would take
@@ -27,6 +29,7 @@ from concurrent.futures import ProcessPoolExecutor
 import contextlib
 import ctypes
 import ctypes.util
+from itertools import repeat
 import mmap
 import multiprocessing as mp
 from multiprocessing import resource_tracker, shared_memory
@@ -37,7 +40,7 @@ import time
 
 import numpy as np
 from scipy.linalg import cho_solve, polar
-from scipy.ndimage import gaussian_filter, zoom
+from scipy.ndimage import gaussian_filter, spline_filter, zoom
 from scipy.optimize import minimize
 from scipy.spatial.transform import Rotation
 from tqdm import tqdm
@@ -986,14 +989,20 @@ def _context_fields(c):
     return f
 
 
-def _joint_resample(raw_vol, susc, susc_grad, A, pe_axis, *, eddy=None, eddy_grad=None):
+_INTERP_ORDER = {"linear": 1, "cubic": 3}
+
+
+def _joint_resample(
+    raw_vol, susc, susc_grad, A, pe_axis, *, eddy=None, eddy_grad=None, order=1
+):
     """Correct a raw volume for eddy, motion and susceptibility in one interpolation.
 
     Each voxel x of the output grid is moved along PE by ``eddy`` (if given) to x',
     then by the motion ``A`` to x1, then along PE by the susceptibility field at x1.
-    The raw volume is sampled there (trilinear) and multiplied by
-    ``|1 + d(susc)/d(pe)|`` at x1 (and ``|1 + d(eddy)/d(pe)|`` at x if ``eddy_grad``
-    is given); samples outside the volume take its edge values.
+    The raw volume is sampled there (trilinear when ``order=1``, cubic B-spline when
+    ``order=3``) and multiplied by ``|1 + d(susc)/d(pe)|`` at x1 (and
+    ``|1 + d(eddy)/d(pe)|`` at x if ``eddy_grad`` is given); samples outside the
+    volume take its edge values, and negative values are clamped to zero.
 
     Parameters
     ----------
@@ -1009,12 +1018,20 @@ def _joint_resample(raw_vol, susc, susc_grad, A, pe_axis, *, eddy=None, eddy_gra
         Phase-encoding axis.
     eddy, eddy_grad : ndarray, shape (X, Y, Z), optional
         Eddy displacement along PE in voxels, and its PE gradient.
+    order : int, optional
+        Spline interpolation order for ``raw_vol`` (1 or 3).
 
     Returns
     -------
     out : ndarray, shape (X, Y, Z), float64
     """
     raw_vol = np.ascontiguousarray(raw_vol, dtype=np.float64)
+    if order == 3:
+        src = np.ascontiguousarray(
+            spline_filter(raw_vol, order=3, mode="mirror"), dtype=np.float64
+        )
+    else:
+        src = raw_vol
     out = np.empty(raw_vol.shape)
     if A is not None:
         A = np.ascontiguousarray(A, dtype=np.float64)
@@ -1022,7 +1039,7 @@ def _joint_resample(raw_vol, susc, susc_grad, A, pe_axis, *, eddy=None, eddy_gra
         eddy = np.ascontiguousarray(eddy, dtype=np.float64)
     if eddy_grad is not None:
         eddy_grad = np.ascontiguousarray(eddy_grad, dtype=np.float64)
-    joint_resample(raw_vol, susc, susc_grad, A, pe_axis, out, eddy, eddy_grad)
+    joint_resample(src, susc, susc_grad, A, pe_axis, out, eddy, eddy_grad, order)
     return out
 
 
@@ -1206,7 +1223,7 @@ def _correct_volume_susceptibility_only(v, *, sh=_POOL, ctx=_VOL_CTX):
     return v
 
 
-def _correct_volume(c, raw_v, pred_v, sc0_d, b0):
+def _correct_volume(c, raw_v, pred_v, sc0_d, b0, *, order=1):
     """Rigid motion and eddy field of one volume against its prediction.
 
     Parameters
@@ -1219,6 +1236,8 @@ def _correct_volume(c, raw_v, pred_v, sc0_d, b0):
         The downsampled susceptibility-only volume (``correct_motion``).
     b0 : bool
         The volume is a b0: it gets no eddy field.
+    order : int, optional
+        Spline interpolation order (1 or 3) for the returned volume.
 
     Returns
     -------
@@ -1253,7 +1272,12 @@ def _correct_volume(c, raw_v, pred_v, sc0_d, b0):
     R = np.eye(3) if A_vox is None else _bvec_rotation(A_vox, affine)
     motion = np.eye(4) if A_vox is None else A_vox
     if b0:  # no diffusion gradient, no eddy field
-        return _joint_resample(raw_v, susc, grad, A_vox, pe), R, 0.0, motion
+        return (
+            _joint_resample(raw_v, susc, grad, A_vox, pe, order=order),
+            R,
+            0.0,
+            motion,
+        )
     sc = _joint_resample(
         raw_v, susc, grad, A_vox, pe
     )  # rigid+susceptibility for eddy fit
@@ -1263,12 +1287,12 @@ def _correct_volume(c, raw_v, pred_v, sc0_d, b0):
     eddy_vol = np.ascontiguousarray(np.moveaxis(eddy_field, -1, pe))
     eddy_grad = np.ascontiguousarray(np.gradient(eddy_vol, axis=pe, edge_order=2))
     corrected_v = _joint_resample(
-        raw_v, susc, grad, A_vox, pe, eddy=eddy_vol, eddy_grad=eddy_grad
+        raw_v, susc, grad, A_vox, pe, eddy=eddy_vol, eddy_grad=eddy_grad, order=order
     )
     return corrected_v, R, float(np.abs(eddy_field).mean()), motion
 
 
-def _correct_volume_in_worker(v, *, sh=_POOL, ctx=_VOL_CTX):
+def _correct_volume_in_worker(v, order, *, sh=_POOL, ctx=_VOL_CTX):
     """Correct volume ``v`` in-place inside a worker or serial loop.
 
     Reads from and writes to ``sh`` using :func:`_correct_volume`.
@@ -1277,6 +1301,8 @@ def _correct_volume_in_worker(v, *, sh=_POOL, ctx=_VOL_CTX):
     ----------
     v : int
         Volume index in the 4-D series.
+    order : int
+        Spline interpolation order (1 or 3) for the resampled output volume.
     sh : dict, optional
         Shared array mapping (defaults to module-level ``_POOL``).
     ctx : dict, optional
@@ -1295,7 +1321,7 @@ def _correct_volume_in_worker(v, *, sh=_POOL, ctx=_VOL_CTX):
     """
     sc0_d = None if sh["sc0_d"] is None else sh["sc0_d"][v]
     corrected_v, R, mean_u, motion = _correct_volume(
-        ctx, sh["series"][..., v], sh["pred"][v], sc0_d, ctx["is_b0"][v]
+        ctx, sh["series"][..., v], sh["pred"][v], sc0_d, ctx["is_b0"][v], order=order
     )
     sh["corrected"][..., v] = corrected_v  # cast to float32 on assignment
     return v, R, mean_u, motion
@@ -1314,6 +1340,7 @@ def eddy_correct_series(
     num_processes=None,
     correct_motion=True,
     field_model="linear",
+    interpolation="cubic",
     start_method=None,
     verbose=False,
 ):
@@ -1363,6 +1390,10 @@ def eddy_correct_series(
         eddy field is estimated.
     field_model : {'linear', 'quadratic'}, optional
         Form of the eddy field in space.
+    interpolation : {'cubic', 'linear'}, optional
+        Resampling kernel for the final output pass: cubic B-spline with
+        negatives clamped to zero, or trilinear. Intermediate rounds use
+        trilinear.
     start_method : {'fork', 'spawn', 'forkserver'}, optional
         How the worker processes are started. If None, they are forked where
         that is safe, and spawned elsewhere.
@@ -1408,6 +1439,11 @@ def eddy_correct_series(
         raise ValueError(
             f'field_model must be "linear" or "quadratic", not {field_model!r}'
         )
+    if interpolation not in _INTERP_ORDER:
+        raise ValueError(
+            f'interpolation must be "cubic" or "linear", not {interpolation!r}'
+        )
+    final_order = _INTERP_ORDER[interpolation]
     susc = np.ascontiguousarray(susc_field, dtype=np.float64)
 
     n_workers = determine_num_processes(n_workers)
@@ -1427,7 +1463,12 @@ def eddy_correct_series(
         "field_model": field_model,
     }
     _context_fields(ctx)  # the field's PE gradient, once
-    info = {"iter_updates": [], "n_workers": n_workers, "field_model": field_model}
+    info = {
+        "iter_updates": [],
+        "n_workers": n_workers,
+        "field_model": field_model,
+        "interpolation": interpolation,
+    }
 
     # Built once here so that forked workers share it: the polynomial basis.
     sh_last = tuple(np.moveaxis(np.empty((X, Y, Z), dtype=bool), pe_axis, -1).shape)
@@ -1513,9 +1554,15 @@ def eddy_correct_series(
             del loo
             t_gp = time.time() - t0
             t1 = time.time()
+            round_order = final_order if it == n_iter - 1 else 1
             round_name = f"Eddy and motion {it + 1}/{n_iter}"
             if ex is not None:
-                results = ex.map(_correct_volume_in_worker, range(N), chunksize=1)
+                results = ex.map(
+                    _correct_volume_in_worker,
+                    range(N),
+                    repeat(round_order),
+                    chunksize=1,
+                )
                 res = list(progress(results, round_name))
             else:
                 # one BLAS thread per volume, as in the workers; the caller's setting is
@@ -1523,7 +1570,8 @@ def eddy_correct_series(
                 volumes = progress(range(N), round_name)
                 with blas_single_thread():
                     res = [
-                        _correct_volume_in_worker(v, sh=state, ctx=ctx) for v in volumes
+                        _correct_volume_in_worker(v, round_order, sh=state, ctx=ctx)
+                        for v in volumes
                     ]
             upd = 0.0
             affines = np.empty((N, 4, 4))
@@ -1612,6 +1660,7 @@ def eddy_correct_pair(
     minus_affine=None,
     n_iter=2,
     num_processes=None,
+    interpolation="cubic",
     verbose=False,
 ):
     """Eddy-current, motion and susceptibility correction of an opposite-PE pair.
@@ -1656,6 +1705,9 @@ def eddy_correct_pair(
     num_processes : int, optional
         Worker processes, one volume each. If None, as many as there are
         usable CPUs.
+    interpolation : {'cubic', 'linear'}, optional
+        Final-pass resampling kernel (cubic B-spline with negatives clamped
+        to zero, or trilinear).
     verbose : bool, optional
         Show a progress bar that counts the volumes of every round, and log a
         summary of each round.
@@ -1700,6 +1752,7 @@ def eddy_correct_pair(
         "n_iter": n_iter,
         "num_processes": num_processes,
         "correct_motion": True,
+        "interpolation": interpolation,
         "verbose": verbose,
     }
     if verbose:
