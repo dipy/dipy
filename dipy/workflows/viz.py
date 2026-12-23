@@ -40,7 +40,7 @@ class SkylineFlow(Workflow):
         rois=None,
         peaks=None,
         odfs=None,
-        sh_basis="descoteaux07",
+        sh_basis="descoteaux07_legacy",
         cluster=False,
         streamlines_as_tubes=False,
         glass_brain=False,
@@ -82,10 +82,10 @@ class SkylineFlow(Workflow):
             Tuple of path for each ODF file (.pam5, or 4D NIfTI of SH
             coefficients) to be added to the Skyline viewer.
         sh_basis : str, optional
-            Input convention for PAM and NIfTI ODFs: 'descoteaux07' (latest),
-            'descoteaux07_legacy' (old DIPY), 'tournier07' (MRtrix 0.2),
-            or 'tournier19' (MRtrix3).
-            Unsupported values are logged and use latest Descoteaux07.
+            Input convention for PAM and NIfTI ODFs: 'descoteaux07_legacy'
+            (what DIPY writes today), 'descoteaux07' (new DIPY),
+            'tournier07' (MRtrix 0.2), or 'tournier19' (MRtrix3).
+            Unsupported values are logged and use 'descoteaux07_legacy'.
         cluster : bool, optional
             Whether to cluster the tractograms.
         streamlines_as_tubes : bool, optional

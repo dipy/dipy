@@ -201,12 +201,12 @@ def test_load_files_rejects_non_peak_inputs(tmp_path, caplog):
 @pytest.mark.parametrize(
     "sh_basis, source_coeffs",
     [
-        (None, [4, 0, 0.2, 0, -0.1, 0]),
+        (None, [4, 0, -0.2, 0, -0.1, 0]),
         ("descoteaux07", [4, 0, 0.2, 0, -0.1, 0]),
         ("descoteaux07_legacy", [4, 0, -0.2, 0, -0.1, 0]),
         ("tournier07", [4, 0, -0.1 * np.sqrt(2), 0, -0.2 * np.sqrt(2), 0]),
         ("tournier19", [4, 0, -0.1, 0, -0.2, 0]),
-        ("unknown", [4, 0, 0.2, 0, -0.1, 0]),
+        ("unknown", [4, 0, -0.2, 0, -0.1, 0]),
     ],
 )
 def test_load_files_preserves_declared_odfs(
@@ -229,7 +229,8 @@ def test_load_files_preserves_declared_odfs(
     coeffs, affine, coeff_path, basis = loaded["shm_coeffs"][0]
     npt.assert_array_equal(coeffs, data)
     assert coeffs.dtype == data.dtype
-    assert basis == ("descoteaux07" if sh_basis in (None, "unknown") else sh_basis)
+    default = "descoteaux07_legacy"
+    assert basis == (default if sh_basis in (None, "unknown") else sh_basis)
     assert coeff_path == path
     npt.assert_allclose(affine, AFFINE)
     if sh_basis == "unknown":
@@ -381,7 +382,7 @@ def test_load_files_reads_shm_coefficients(tmp_path):
     assert coeffs.shape == (2, 2, 2, 45)
     npt.assert_allclose(affine, AFFINE)
     assert coeff_path == path
-    assert basis == "descoteaux07"
+    assert basis == "descoteaux07_legacy"
 
 
 @pytest.mark.parametrize("extension", [".nii", ".nii.gz"])

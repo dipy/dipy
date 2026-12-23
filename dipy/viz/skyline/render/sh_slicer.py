@@ -22,11 +22,17 @@ from dipy.reconst.shm import (
 from dipy.utils.optpkg import optional_package
 from dipy.viz.skyline.UI.elements import (
     create_numeric_input,
+    dropdown,
     render_group,
     thin_slider,
     toggle_button,
 )
-from dipy.viz.skyline.io import _validate_sh_basis
+from dipy.viz.skyline.io import (
+    DEFAULT_SH_BASIS,
+    SH_BASES,
+    SH_BASIS_LABELS,
+    _validate_sh_basis,
+)
 from dipy.viz.skyline.render.renderer import (
     Visualization,
     affine_voxel_sizes,
@@ -35,7 +41,10 @@ from dipy.viz.skyline.render.renderer import (
     slice_slider_values_from_state,
     slice_state_from_slider_values,
 )
-from dipy.viz.skyline.render.sh_billboard import sph_glyph_billboard_sliced
+from dipy.viz.skyline.render.sh_billboard import (
+    release_gpu_buffers,
+    sph_glyph_billboard_sliced,
+)
 
 fury_trip_msg = (
     "Skyline requires Fury version 2.2.0 or higher."
@@ -54,6 +63,8 @@ imgui_bundle, has_imgui, _ = optional_package("imgui_bundle", min_version="1.93.
 if has_imgui:
     imgui = imgui_bundle.imgui
 
+_SH_BASIS_OPTIONS = list(SH_BASIS_LABELS.values())
+
 
 def create_shm_visualization(
     input,
@@ -63,7 +74,7 @@ def create_shm_visualization(
     scale=1.3,
     l_max=8,
     lut_res=8,
-    basis_type="descoteaux07",
+    basis_type=DEFAULT_SH_BASIS,
     color_type="orientation",
     opacity=100,
     mask=None,
@@ -141,7 +152,7 @@ def create_shm_visualization(
     )
 
 
-def _sh_to_fury_standard(coeffs_4d, sh_order, *, basis_type="descoteaux07"):
+def _sh_to_fury_standard(coeffs_4d, sh_order, *, basis_type=DEFAULT_SH_BASIS):
     """Convert the declared source to MRtrix3 harmonics and pad odd orders.
 
     Fury's standard basis is nonlegacy Tournier (MRtrix3), in full ordering.
@@ -197,7 +208,7 @@ class SHSlicer:
         ``"standard"`` for Fury's full basis, otherwise a Skyline input label:
         ``"descoteaux07"``, ``"descoteaux07_legacy"``, ``"tournier07"``
         (MRtrix 0.2), or ``"tournier19"`` (MRtrix3).
-        Unsupported values are logged and use latest Descoteaux07.
+        Unsupported values are logged and use ``"descoteaux07_legacy"``.
     color_type : {"orientation", "sign"}, optional
         Glyph coloring: direction-mapped hue, or a two-color sign split.
     opacity : float, optional
@@ -239,7 +250,7 @@ class SHSlicer:
             ``"standard"`` for Fury's full basis, otherwise a Skyline input label:
             ``"descoteaux07"``, ``"descoteaux07_legacy"``, ``"tournier07"``
             (MRtrix 0.2), or ``"tournier19"`` (MRtrix3).
-            Unsupported values are logged and use latest Descoteaux07.
+            Unsupported values are logged and use ``"descoteaux07_legacy"``.
         color_type : {"orientation", "sign"}, optional
             Glyph coloring: direction-mapped hue, or a two-color sign split.
         opacity : float, optional
@@ -248,9 +259,11 @@ class SHSlicer:
         self.input_basis_type = (
             "standard" if basis_type == "standard" else _validate_sh_basis(basis_type)
         )
+        self._source_coeffs = None
         if self.input_basis_type != "standard":
             data_sh_order = calculate_max_order(coeffs_4d.shape[-1])
             l_max = min(l_max, data_sh_order)
+            self._source_coeffs = coeffs_4d
             coeffs_4d = _sh_to_fury_standard(
                 coeffs_4d, l_max, basis_type=self.input_basis_type
             )
@@ -288,6 +301,45 @@ class SHSlicer:
             if self._opacity < 100:
                 self.set_opacity(self._opacity)
         return self.actor
+
+    def set_input_basis(self, basis_type):
+        """Reinterpret the loaded coefficients in another input basis.
+
+        The glyph actor is rebuilt; slice, visibility and scale state must be
+        reapplied by the caller.
+
+        Parameters
+        ----------
+        basis_type : str
+            One of ``"descoteaux07"``, ``"descoteaux07_legacy"``,
+            ``"tournier07"`` or ``"tournier19"``. Unsupported values are logged
+            and use ``"descoteaux07_legacy"``.
+
+        Raises
+        ------
+        ValueError
+            If the slicer was built from coefficients already in the standard
+            basis.
+        """
+        if self._source_coeffs is None:
+            raise ValueError(
+                "Coefficients given in the standard basis cannot be reinterpreted."
+            )
+        basis_type = _validate_sh_basis(basis_type)
+        if basis_type == self.input_basis_type:
+            return
+        self.input_basis_type = basis_type
+        if self._glyph_actor is not None:
+            self.actor.remove(self._glyph_actor)
+            release_gpu_buffers(self._glyph_actor)
+            self._glyph_actor = None
+        # Drop the old array first so both are never in memory together.
+        self.coeffs_4d = None
+        self.coeffs_4d = _sh_to_fury_standard(
+            self._source_coeffs, self.l_max, basis_type=basis_type
+        )
+        self._cur = {"x": -1, "y": -1, "z": -1}
+        self.build()
 
     def _build_volume_actor(self):
         """Flatten non-zero voxels and build the billboard actor for them.
@@ -448,7 +500,7 @@ class SHGlyph3D(Visualization):
         ``"standard"`` for Fury's full basis, otherwise a Skyline input label:
         ``"descoteaux07"``, ``"descoteaux07_legacy"``, ``"tournier07"``
         (MRtrix 0.2), or ``"tournier19"`` (MRtrix3).
-        Unsupported values are logged and use latest Descoteaux07.
+        Unsupported values are logged and use ``"descoteaux07_legacy"``.
     color_type : {"orientation", "sign"}, optional
         Glyph coloring: direction-mapped hue, or a two-color sign split.
     opacity : int, optional
@@ -497,7 +549,7 @@ class SHGlyph3D(Visualization):
             ``"standard"`` for Fury's full basis, otherwise a Skyline input label:
             ``"descoteaux07"``, ``"descoteaux07_legacy"``, ``"tournier07"``
             (MRtrix 0.2), or ``"tournier19"`` (MRtrix3).
-            Unsupported values are logged and use latest Descoteaux07.
+            Unsupported values are logged and use ``"descoteaux07_legacy"``.
         color_type : {"orientation", "sign"}, optional
             Glyph coloring: direction-mapped hue, or a two-color sign split.
         opacity : int, optional
@@ -576,6 +628,26 @@ class SHGlyph3D(Visualization):
             info += "\n" + format_affine_info(self.affine)
 
         return info
+
+    def set_input_basis(self, basis_type):
+        """Reinterpret the coefficients in another input basis and redraw.
+
+        Parameters
+        ----------
+        basis_type : str
+            One of ``"descoteaux07"``, ``"descoteaux07_legacy"``,
+            ``"tournier07"`` or ``"tournier19"``. Unsupported values are logged
+            and use ``"descoteaux07_legacy"``.
+
+        Raises
+        ------
+        ValueError
+            If the visualization was built from standard-basis coefficients.
+        """
+        self._slicer.set_input_basis(basis_type)
+        self.set_slices()
+        self._apply_slice_visibility()
+        self._info = self._populate_info()
 
     def _voxel_from_world_state(self, world_state):
         """Snap a world-space state vector to the nearest in-bounds voxel index.
@@ -729,6 +801,18 @@ class SHGlyph3D(Visualization):
             self.set_slice_visibility(visibility)
 
         imgui.spacing()
+        if self._slicer.input_basis_type != "standard":
+            changed, label = dropdown(
+                "Input SH basis",
+                _SH_BASIS_OPTIONS,
+                SH_BASIS_LABELS[self._slicer.input_basis_type],
+                height=26,
+            )
+            if changed:
+                self.apply_scene_op(
+                    self.set_input_basis, SH_BASES[_SH_BASIS_OPTIONS.index(label)]
+                )
+            imgui.spacing()
 
 
 if not has_fury_v2:

@@ -12,6 +12,7 @@ if not has_fury:
     pytest.skip("Requires fury>=2.2.0", allow_module_level=True)
 else:
     from fury import window
+    import wgpu
 
     from dipy.viz.skyline.render import sh_billboard
     from dipy.viz.skyline.render.sh_billboard import (
@@ -20,6 +21,7 @@ else:
         _calculate_lut_chunking,
         _get_gpu_max_buffer_size,
         bake_hermite_lut,
+        release_gpu_buffers,
         sph_glyph_billboard_sliced,
     )
 
@@ -71,6 +73,34 @@ def test_rendered_glyphs_are_collected_after_scene_removal(hidden_before_removal
             assert all(ref() is None for ref in watched)
     finally:
         manager.close()
+
+
+def test_release_gpu_buffers_destroys_the_drawn_buffers():
+    manager = window.ShowManager(size=(128, 96), window_type="offscreen", imgui=False)
+    try:
+        actor = sph_glyph_billboard_sliced(*_glyph_inputs(), lut_res=4)
+        manager.screens[0].scene.add(actor)
+        manager._draw_function()
+        buffers = [actor.sh_coeffs_buffer, *actor._sh_hermite_lut_buffers]
+        gpu_buffers = [buffer._wgpu_object for buffer in buffers]
+
+        release_gpu_buffers(actor)
+        release_gpu_buffers(actor)
+
+        for gpu_buffer in gpu_buffers:
+            with pytest.raises(wgpu.GPUValidationError, match="destroyed"):
+                gpu_buffer._device.queue.write_buffer(gpu_buffer, 0, bytes(4))
+    finally:
+        manager.close()
+
+
+def test_release_gpu_buffers_leaves_undrawn_buffers_alone():
+    actor = sph_glyph_billboard_sliced(*_glyph_inputs(), lut_res=4)
+
+    release_gpu_buffers(actor)
+
+    buffers = [actor.sh_coeffs_buffer, *actor._sh_hermite_lut_buffers]
+    assert all(buffer._wgpu_object is None for buffer in buffers)
 
 
 def test_gpu_max_buffer_size_is_positive_and_cached():
@@ -309,6 +339,18 @@ def test_sph_glyph_billboard_sliced_has_no_slice_indices_buffer():
     actor = sph_glyph_billboard_sliced(coeffs, centers, voxel_coords)
 
     assert not hasattr(actor, "slice_indices_buffer")
+
+
+def test_lut_bake_fills_every_batch_of_a_large_glyph_set():
+    n_glyphs = 20000
+    coeffs = np.tile(np.arange(N_COEFFS, dtype=np.float32) / N_COEFFS, (n_glyphs, 1))
+    _, centers, voxel_coords = _glyph_inputs(n_glyphs)
+
+    actor = sph_glyph_billboard_sliced(coeffs, centers, voxel_coords, lut_res=8)
+
+    lut = actor._sh_hermite_lut_buffers[0].data.reshape(n_glyphs, -1, 4)
+    assert np.any(lut[0] != 0)
+    npt.assert_array_equal(lut, np.broadcast_to(lut[0], lut.shape))
 
 
 def test_bake_hermite_lut_creates_buffers():

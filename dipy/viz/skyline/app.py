@@ -20,7 +20,12 @@ from dipy.viz import actor as viz_actor
 from dipy.viz.skyline.UI.manager import UIWindow
 from dipy.viz.skyline.UI.theme import LOGO_SMALL
 from dipy.viz.skyline.compute import process_async_callbacks, run_async
-from dipy.viz.skyline.io import _valid_shm_coeffs, _validate_sh_basis, load_files
+from dipy.viz.skyline.io import (
+    DEFAULT_SH_BASIS,
+    _valid_shm_coeffs,
+    _validate_sh_basis,
+    load_files,
+)
 
 fury_trip_msg = (
     "Skyline requires Fury version 2.2.0 or higher."
@@ -105,11 +110,11 @@ class Skyline:
         fourth tuple element is ``"standard"``. Invalid entries are logged
         and skipped.
     sh_basis : str, optional
-        Input convention for ODF files and unlabelled arrays: ``"descoteaux07"``
-        (latest), ``"descoteaux07_legacy"`` (old DIPY), ``"tournier07"``
-        (MRtrix 0.2), or ``"tournier19"`` (MRtrix3). A fourth tuple element
-        overrides this selection.
-        Unsupported values are logged and use latest Descoteaux07.
+        Input convention for ODF files and unlabelled arrays:
+        ``"descoteaux07_legacy"`` (what DIPY writes today), ``"descoteaux07"``
+        (new DIPY), ``"tournier07"`` (MRtrix 0.2), or ``"tournier19"``
+        (MRtrix3). A fourth tuple element overrides this selection.
+        Unsupported values are logged and use ``"descoteaux07_legacy"``.
     is_cluster : bool, optional
         Whether to cluster the tractograms.
     streamlines_as_tubes : bool, optional
@@ -182,7 +187,7 @@ class Skyline:
         surfaces=None,
         tractograms=None,
         sh_coeffs=None,
-        sh_basis="descoteaux07",
+        sh_basis=DEFAULT_SH_BASIS,
         is_cluster=False,
         streamlines_as_tubes=False,
         glass_brain=False,
@@ -244,11 +249,12 @@ class Skyline:
             fourth tuple element is ``"standard"``. Invalid entries are logged
             and skipped.
         sh_basis : str, optional
-            Input convention for ODF files and unlabelled arrays: ``"descoteaux07"``
-            (latest), ``"descoteaux07_legacy"`` (old DIPY), ``"tournier07"``
-            (MRtrix 0.2), or ``"tournier19"`` (MRtrix3). A fourth tuple element
-            overrides this selection.
-            Unsupported values are logged and use latest Descoteaux07.
+            Input convention for ODF files and unlabelled arrays:
+            ``"descoteaux07_legacy"`` (what DIPY writes today),
+            ``"descoteaux07"`` (new DIPY), ``"tournier07"`` (MRtrix 0.2), or
+            ``"tournier19"`` (MRtrix3). A fourth tuple element overrides this
+            selection.
+            Unsupported values are logged and use ``"descoteaux07_legacy"``.
         is_cluster : bool, optional
             Whether to cluster the tractograms.
         streamlines_as_tubes : bool, optional
@@ -411,7 +417,6 @@ class Skyline:
                     file_dialog_callback=self._append_visualization,
                     bg_color_callback=self._update_background_color,
                     snapshot_callback=self._save_snapshot,
-                    sh_basis=sh_basis,
                     slice_controls_callback=self._get_global_slice_controls,
                     slice_position_callback=self._set_global_slice_position,
                     slice_visibility_callback=self._set_global_slice_visibility,
@@ -1377,7 +1382,7 @@ class Skyline:
             self.UI_window.request_file_dialog = True
 
     def _append_visualization(
-        self, *, filenames=None, rois=None, peaks=None, shm_coeffs=None, sh_basis=None
+        self, *, filenames=None, rois=None, peaks=None, shm_coeffs=None
     ):
         """Load files from disk asynchronously and queue them for display.
 
@@ -1396,12 +1401,7 @@ class Skyline:
             List of ``.pam5`` or NIfTI (.nii, .nii.gz) peak file paths.
         shm_coeffs : list of str, optional
             Paths to spherical harmonic coefficient files to load.
-        sh_basis : str or None, optional
-            Source convention for this batch, or the viewer's input default.
-            Unsupported values are logged and use latest Descoteaux07.
         """
-        batch_sh_basis = self._sh_basis if sh_basis is None else sh_basis
-        batch_sh_basis = _validate_sh_basis(batch_sh_basis)
         total_files = (
             len(filenames or [])
             + len(rois or [])
@@ -1420,7 +1420,7 @@ class Skyline:
                 rois=rois,
                 peaks=peaks,
                 shm_coeffs=shm_coeffs,
-                sh_basis=batch_sh_basis,
+                sh_basis=self._sh_basis,
             )
 
         def on_files_loaded(loaded_files, exception):
@@ -1741,7 +1741,7 @@ def skyline_from_files(
     rois=None,
     peaks=None,
     shm_coeffs=None,
-    sh_basis="descoteaux07",
+    sh_basis=DEFAULT_SH_BASIS,
     is_cluster=False,
     streamlines_as_tubes=False,
     glass_brain=False,
@@ -1787,10 +1787,10 @@ def skyline_from_files(
         File paths for spherical harmonics coefficients (``.pam5``, ``.nii``,
         or ``.nii.gz``). Unsupported extensions are logged and skipped.
     sh_basis : str, optional
-        Input convention for PAM and NIfTI ODFs: ``"descoteaux07"`` (latest),
-        ``"descoteaux07_legacy"`` (old DIPY), ``"tournier07"`` (MRtrix 0.2),
-        or ``"tournier19"`` (MRtrix3).
-        Unsupported values are logged and use latest Descoteaux07.
+        Input convention for PAM and NIfTI ODFs: ``"descoteaux07_legacy"``
+        (what DIPY writes today), ``"descoteaux07"`` (new DIPY),
+        ``"tournier07"`` (MRtrix 0.2), or ``"tournier19"`` (MRtrix3).
+        Unsupported values are logged and use ``"descoteaux07_legacy"``.
     is_cluster : bool, optional
         Whether to cluster the tractograms.
     streamlines_as_tubes : bool, optional
@@ -1882,7 +1882,7 @@ def skyline(
     surfaces=None,
     tractograms=None,
     sh_coeffs=None,
-    sh_basis="descoteaux07",
+    sh_basis=DEFAULT_SH_BASIS,
     is_cluster=False,
     streamlines_as_tubes=False,
     glass_brain=False,
@@ -1944,11 +1944,11 @@ def skyline(
         fourth tuple element is ``"standard"``. Invalid entries are logged
         and skipped.
     sh_basis : str, optional
-        Input convention for ODF files and unlabelled arrays: ``"descoteaux07"``
-        (latest), ``"descoteaux07_legacy"`` (old DIPY), ``"tournier07"``
-        (MRtrix 0.2), or ``"tournier19"`` (MRtrix3). A fourth tuple element
-        overrides this selection.
-        Unsupported values are logged and use latest Descoteaux07.
+        Input convention for ODF files and unlabelled arrays:
+        ``"descoteaux07_legacy"`` (what DIPY writes today), ``"descoteaux07"``
+        (new DIPY), ``"tournier07"`` (MRtrix 0.2), or ``"tournier19"``
+        (MRtrix3). A fourth tuple element overrides this selection.
+        Unsupported values are logged and use ``"descoteaux07_legacy"``.
     is_cluster : bool, optional
         Whether to cluster the tractograms.
     streamlines_as_tubes : bool, optional
