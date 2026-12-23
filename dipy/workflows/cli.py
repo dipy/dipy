@@ -1,4 +1,5 @@
 #!python
+import importlib
 from pathlib import Path
 import sys
 
@@ -100,6 +101,33 @@ cli_extra_args = {
         for method in ("csa", "opdt", "qball")
     },
 }
+
+
+def cli_workflow_class(*, cli):
+    """Workflow class run by a CLI.
+
+    The module of the class is imported on demand, so that listing the CLIs
+    does not import every workflow and its dependencies, such as PyTorch.
+
+    Parameters
+    ----------
+    cli : str
+        CLI name, such as ``dipy_fit_dti``.
+
+    Returns
+    -------
+    type
+        Workflow class of the CLI.
+
+    Raises
+    ------
+    ValueError
+        If ``cli`` is not a DIPY CLI.
+    """
+    if cli not in cli_flows:
+        raise ValueError(f"Unknown CLI: {cli}")
+    module_name, class_name = cli_flows[cli]
+    return getattr(importlib.import_module(module_name), class_name)
 
 
 def run():

@@ -618,6 +618,75 @@ def test_reconst_force_dki_metrics(monkeypatch, tmp_path):
         npt.assert_equal(data_arr.shape, volume.shape[:3])
 
 
+def test_reconst_force_kurtosis_skipped_without_compute_kurtosis(
+    monkeypatch, tmp_path, caplog
+):
+    """Kurtosis asked without compute_kurtosis is skipped, naming the flag."""
+    data_path, bval_path, bvec_path = get_fnames(name="small_64D")
+    volume, affine = load_nifti(data_path)
+    mask_path = tmp_path / "mask.nii.gz"
+    save_nifti(mask_path, np.ones(volume.shape[:3], dtype=np.uint8), affine)
+
+    bvals, _ = read_bvals_bvecs(bval_path, bvec_path)
+    _patch_generate(monkeypatch, _make_fake_simulations(len(bvals)))
+
+    flow = ReconstForceFlow()
+    with caplog.at_level(logging.WARNING, logger="dipy"):
+        flow.run(
+            str(data_path),
+            str(bval_path),
+            str(bvec_path),
+            str(mask_path),
+            n_neighbors=5,
+            engine="serial",
+            save_metrics=["fa", "mk"],
+            out_dir=str(tmp_path),
+        )
+
+    assert flow.last_generated_outputs["out_fa"].exists()
+    assert not flow.last_generated_outputs["out_mk"].exists()
+    assert "Metric 'mk' not saved: kurtosis needs compute_kurtosis=True" in (
+        caplog.text
+    )
+
+
+def test_reconst_force_single_shell_writes_no_kurtosis(tmp_path, caplog):
+    """Single-shell data cannot give kurtosis: no map of NaN is written."""
+    data_path, bval_path, bvec_path = get_fnames(name="small_64D")
+    volume, affine = load_nifti(data_path)
+    mask_path = tmp_path / "mask.nii.gz"
+    save_nifti(mask_path, np.ones(volume.shape[:3], dtype=np.uint8), affine)
+
+    flow = ReconstForceFlow()
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=descoteaux07_legacy_msg,
+            category=PendingDeprecationWarning,
+        )
+        with (
+            pytest.warns(UserWarning, match="non-zero b-value shell"),
+            caplog.at_level(logging.WARNING, logger="dipy"),
+        ):
+            flow.run(
+                str(data_path),
+                str(bval_path),
+                str(bvec_path),
+                str(mask_path),
+                num_simulations=500,
+                use_cache=False,
+                compute_kurtosis=True,
+                engine="serial",
+                out_dir=str(tmp_path),
+            )
+
+    outputs = flow.last_generated_outputs
+    for metric in ["mk", "ak", "rk", "kfa"]:
+        npt.assert_equal(outputs[f"out_{metric}"].exists(), False)
+    assert "kurtosis needs at least two non-zero b-value shells" in caplog.text
+    assert np.isfinite(load_nifti_data(outputs["out_fa"])).all()
+
+
 def test_reconst_force_ray_fallback(monkeypatch, tmp_path):
     """engine='ray' falls back to serial when ray is not available."""
     data_path, bval_path, bvec_path = get_fnames(name="small_64D")

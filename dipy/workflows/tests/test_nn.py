@@ -135,26 +135,27 @@ def test_synb0_syn_flow(tmp_path):
     save_nifti(dwi_path, dwi[..., :2].astype(np.float32), dwi_affine)
 
     flow = Synb0SynFlow()
-    flow.run(dwi_path, get_fnames(name="stanford_t1"), out_dir=tmp_path)
+    flow.run(
+        dwi_path,
+        get_fnames(name="stanford_t1"),
+        field_only=True,
+        field_units="voxels",
+        out_dir=tmp_path,
+    )
 
-    corrected, affine = load_nifti(flow.last_generated_outputs["out_corrected"])
-    field = load_nifti_data(flow.last_generated_outputs["out_field"])
-    npt.assert_equal(corrected.shape, (*dwi.shape[:3], 2))
+    npt.assert_(not (tmp_path / "corrected.nii.gz").exists())
+    field, affine = load_nifti(flow.last_generated_outputs["out_field"])
     npt.assert_array_equal(affine, dwi_affine)
     npt.assert_equal(field.shape, dwi.shape[:3])
     npt.assert_(np.all(np.isfinite(field)))
     npt.assert_(np.any(field != 0))
 
 
-def test_synb0_syn_flow_checks_the_phase_encoding_direction(tmp_path):
+def test_synb0_syn_flow_checks_its_options(tmp_path):
     # before anything is loaded
     volume = tmp_path / "volume.nii.gz"
     save_nifti(volume, np.zeros((4, 4, 4), dtype=np.float32), np.eye(4))
-    npt.assert_raises(
-        ValueError,
-        Synb0SynFlow().run,
-        volume,
-        volume,
-        pe_direction="x",
-        out_dir=tmp_path,
-    )
+    for option in ({"pe_direction": "x"}, {"field_units": "cm"}):
+        npt.assert_raises(
+            ValueError, Synb0SynFlow().run, volume, volume, out_dir=tmp_path, **option
+        )

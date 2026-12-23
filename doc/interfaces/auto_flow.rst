@@ -13,15 +13,15 @@ preprocessing, reconstruction, tracking and bundle segmentation chain.
 ====================== ======================================================
 Name                   Stages
 ====================== ======================================================
-``preprocessing``      Denoising, Gibbs unringing, motion correction,
-                       susceptibility distortion correction (SUCOR with an
-                       opposite phase-encoding image, Synb0-SyN with a T1
-                       image), bias field correction, reslicing, b0
+``preprocessing``      Denoising, Gibbs unringing, eddy-current, motion and
+                       susceptibility distortion correction (field from SUCOR
+                       with an opposite phase-encoding image, from Synb0-SyN
+                       with a T1 image), bias field correction, reslicing, b0
                        extraction, brain mask: the preprocessing of ``full``
 ``dti_only``           Denoising, brain mask, DTI fit and tensor metrics
 ``tractography``       Denoising, brain mask, DTI and CSD fits, tracking
-``full``               Full preprocessing with motion and susceptibility
-                       distortion correction, T1
+``full``               Full preprocessing with eddy-current, motion and
+                       susceptibility distortion correction, T1
                        registration to the b0, DTI and FORCE fits, tracking,
                        SLR to an atlas, RecoBundles, bundle labelling, BUAN
                        profiles
@@ -41,7 +41,8 @@ One set of images
 -------------------
 
 Pass the diffusion image and its gradient table; the file types are recognised
-from their extensions::
+from their extensions, and b-value and b-vector files without extension are
+recognised by their names (``bval``/``bvec``, ``bvals``/``bvecs``)::
 
     dipy_auto dwi.nii.gz dwi.bval dwi.bvec --pipeline_type preprocessing \
         --out_dir results --register_skyline
@@ -55,8 +56,10 @@ In ``full``, the T1 image is registered rigidly to the mean b0, giving
 ``t1w_dwispace.nii.gz`` and its transform ``t1w_to_dwi_affine.txt``; without
 ``--t1_file`` that stage is skipped and the rest of the pipeline runs as usual.
 A mask given with ``--mask_file`` must be binary and cover at least a quarter
-of the volume. It replaces the output of every stage that computes a brain
-mask, and those stages are skipped. Pipelines with ``dipy_slr`` or
+of the volume, on the grid of the DWI. It replaces the output of every stage
+that computes a brain mask of the diffusion data, and those stages are skipped;
+a stage reading their skull-stripped data reads the data times the mask. The
+brain mask of the T1 image is still computed. Pipelines with ``dipy_slr`` or
 ``dipy_recobundles`` stages download the HCP 30-bundle atlas on their first
 run, unless ``--atlas_tractogram`` and ``--bundle_atlas_dir`` point at another
 atlas.
@@ -67,9 +70,11 @@ first stage if the output directory lacks that space.
 
 A stage whose outputs are all already on disk is skipped, so re-running a
 command after a failure picks up where it stopped. ``--force`` runs every stage
-again and overwrites its outputs. ``--start <stage>`` skips every stage before
-``<stage>`` without checking for its outputs, and reads them from disk; use it
-to re-run the later stages of a pipeline with different parameters.
+again and overwrites its outputs. ``--start <stage>`` skips the stages before
+``<stage>`` and reads their outputs from disk; use it to re-run the later
+stages of a pipeline with different parameters. An earlier stage still runs
+when ``<stage>`` or a later stage reads one of its outputs that is missing
+from disk.
 
 ``--interactive_mode`` inspects the b-values, suggests a pipeline and offers to
 build one stage by stage.
@@ -90,6 +95,58 @@ Reopen a report, with its images served so the QC buttons work::
 ``--register_skyline`` also registers Skyline as a desktop application, so that
 the *Open in Skyline* buttons of a report work when it is opened by
 double-click; leave it out on clusters and headless machines.
+
+-----------------
+Hard QC rules
+-----------------
+
+After each stage, ``dipy_auto`` checks the stage QC against hard rules, such
+as a minimum neighboring DWI correlation of the raw data or a maximum mean
+framewise displacement after motion correction. When a stage breaks a rule,
+the stages that depend on it are not computed and are marked *Not Computed* in
+the reports, the other stages still run, and ``dipy_auto`` exits with an error
+at the end. The report lists the broken rules and the table of all rules of
+each stage. A stage whose QC could not run at all breaks the ``qc_completed``
+rule, since none of its rules could be checked. Input checks such as
+``dipy_info`` write no file; a rule they break stops every later stage that
+reads one of their inputs.
+
+``--continue_on_error`` computes the dependent stages anyway, and the run then
+succeeds; the reports still show the broken rules. In BIDS mode, an
+acquisition that breaks a rule is marked as failed in the batch summary, at
+the stage that broke it.
+
+Each command has default rules. There are four kinds:
+
+- ``min_<x>`` and ``max_<x>`` bound a measure; a measure holding several
+  values is judged on its worst one, and a NaN or infinite measure breaks the
+  rule;
+- ``<x> = true`` requires a check to pass;
+- ``required_<x>`` lists names that must be found, such as bundles;
+- setting a rule to ``false`` turns it off.
+
+A rule whose measure cannot be computed on the data, such as the neighboring
+DWI correlation of a scan with a single diffusion-weighted volume, is shown as
+not measured and does not stop the run.
+
+Override the defaults of a command for every stage running it with a
+``[qc_rules.<cli>]`` table, or those of one stage with its own ``qc_rules``::
+
+    [qc_rules.dipy_info]
+    min_ndc = 0.25
+
+    [[pipeline]]
+    name = "denoise"
+    cli = "dipy_denoise"
+    input_files = "${io.dwi}"
+    qc_rules = { min_ssim = 0.7 }
+
+A stage's own ``qc_rules`` wins over the table of its command. An unknown rule
+or a limit of the wrong type stops the run before the first stage, and every
+rule set to a limit other than the default is logged as a warning. The
+configurations ``dipy_auto`` writes list the default rules of their stages
+commented out, so a configuration follows the defaults of the DIPY version
+that runs it unless a rule is uncommented.
 
 --------------------
 Writing a pipeline
@@ -157,52 +214,75 @@ registers the T1 image only when one is given::
 
 An optional stage in the middle of a chain can name a ``fallback``: what its
 outputs stand for when it is skipped. The stages after it then run on the
-fallback, as if the stage had been left out, and need not be optional. An
+fallback, as if the stage had been left out, and need not be optional. A
+skipped stage whose fallback reads the output of a stage that broke a hard QC
+rule is not computed either, nor are the stages after it. An
 optional stage can also name, with ``unless``, ``[io]`` entries that make it
 unnecessary: it is skipped when all of them have a value.
 
-This is how ``preprocessing`` and ``full`` correct the susceptibility
-distortion. With an image acquired with the opposite phase encoding,
-``dipy_correct_sucor`` estimates the field from the pair. Without one,
-``dipy_correct_synb0_syn`` estimates it from the T1 image. With neither, the
-motion-corrected data are passed on::
+This is how ``preprocessing`` and ``full`` correct eddy currents, head motion
+and susceptibility distortion. A field is estimated first: with an image
+acquired with the opposite phase encoding, ``dipy_correct_sucor`` estimates it
+from the pair; without one, ``dipy_correct_synb0_syn`` estimates it from the T1
+image (``field_only`` skips its own correction of the series).
+``dipy_correct_eddy`` then corrects every volume for its eddy field, its
+motion and that field in one interpolation. With neither image, the fallbacks
+hand it no field, and it corrects eddy currents and motion only.
+``dipy_correct_motion`` is not part of these pipelines::
 
     [[pipeline]]
     name = "synb0_correction"
     cli = "dipy_correct_synb0_syn"
-    dwi_files = "${motion_correction.out_moved}"
+    dwi_files = "${gibbs.out_unring}"
     t1_files = "${io.t1w}"
     bvalues_files = "${io.bvals}"
     pe_direction = "${io.pe_dir}"
+    field_only = true
+    field_units = "voxels"
+    out_field = "synb0_field.nii.gz"
     optional = true
     unless = "${io.dwi_opp_phase}"
-    fallback = { out_corrected = "${motion_correction.out_moved}" }
+    fallback = { out_field = "" }
 
     [[pipeline]]
     name = "distortion_correction"
     cli = "dipy_correct_sucor"
-    input_files_plus = "${motion_correction.out_moved}"
+    input_files_plus = "${gibbs.out_unring}"
     input_files_minus = "${io.dwi_opp_phase}"
     bvalues_files_plus = "${io.bvals}"
     pe_direction = "${io.pe_dir}"
     optional = true
-    fallback = { out_plus = "${synb0_correction.out_corrected}" }
+    fallback = { out_field = "${synb0_correction.out_field}" }
+
+    [[pipeline]]
+    name = "eddy_correction"
+    cli = "dipy_correct_eddy"
+    input_files = "${gibbs.out_unring}"
+    bvalues_files = "${io.bvals}"
+    bvectors_files = "${io.bvecs}"
+    field_file = "${distortion_correction.out_field}"
+    field_units = "voxels"
+    pe_direction = "${io.pe_dir}"
 
     [[pipeline]]
     name = "bias_correction"
     cli = "dipy_correct_biasfield"
-    input_files = "${distortion_correction.out_plus}"
+    input_files = "${eddy_correction.out_corrected}"
 
-Both corrections need the phase-encoding axis, ``${io.pe_dir}``, and are
-skipped without it. With ``--bids`` it comes from the dataset, with the
-opposite-PE image and the T1 image. Otherwise give the images with
-``--dwi_opp_phase_file`` and ``--t1_file``; the axis is taken from ``pe_dir``
-in the ``[io]`` section of a configuration file, or else read from the JSON
-sidecar of the DWI file (``PhaseEncodingDirection`` or ``PhaseEncodingAxis``)
-and, with an opposite-PE image, from that image's sidecar and the NIfTI
-headers of the two. The b-values tell each correction which volume is a b0:
-the first b0 is used when volume 0 is not one. The opposite-PE image can be a
-single b0 volume and has to be on the grid of the DWI.
+The three corrections work along the phase-encoding axis, ``${io.pe_dir}``.
+With ``--bids`` it comes from the dataset; otherwise it is taken from ``pe_dir``
+in the ``[io]`` section of a configuration file. Without a value there, it is
+read from the JSON sidecar of the DWI file (``PhaseEncodingDirection`` or
+``PhaseEncodingAxis``), from the sidecar of the opposite-PE image, and from the
+NIfTI headers. Found nowhere, ``j`` (anterior-posterior, the axis of most axial
+acquisitions) is assumed, with a warning in the terminal and at the top of the
+report: set ``pe_dir`` if the data were acquired along another axis. SUCOR and
+Synb0-SyN also need their image, given with ``--dwi_opp_phase_file`` and
+``--t1_file`` or found in the BIDS dataset. The b-values tell each correction
+which volume is a b0: the first b0 is used when volume 0 is not one. The
+opposite-PE image can be a single b0 volume and has to be on the grid of the
+DWI. The two fields are estimated on the series ``dipy_correct_eddy`` corrects,
+so they are on its grid.
 
 Run it with::
 

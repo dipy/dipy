@@ -119,17 +119,17 @@ def test_bvec_rotation():
     # corrected(x) = raw(R x): the gradient turns by the inverse rotation, as
     # in dipy.core.gradients.reorient_bvecs
     las = np.diag([-2.0, 2.0, 2.0, 1.0])
-    assert_allclose(sucor_eddy._bvec_rotation(R, las) @ g, [c, -s, 0], atol=1e-12)
+    assert_allclose(sucor_eddy.bvec_rotation(R, las) @ g, [c, -s, 0], atol=1e-12)
     # b-vector files have the first component negated for a positive
     # determinant
     ras = np.diag([2.0, 2.0, 2.0, 1.0])
-    assert_allclose(sucor_eddy._bvec_rotation(R, ras) @ g, [c, s, 0], atol=1e-12)
+    assert_allclose(sucor_eddy.bvec_rotation(R, ras) @ g, [c, s, 0], atol=1e-12)
     # anisotropic voxels: a rotation in millimetres is not one between voxels
     aniso = np.diag([-1.0, 1.0, 3.0, 1.0])
     Rx = np.eye(4)
     Rx[1:3, 1:3] = [[c, -s], [s, c]]
     A_vox = np.linalg.inv(aniso) @ Rx @ aniso
-    assert_allclose(sucor_eddy._bvec_rotation(A_vox, aniso), Rx[:3, :3].T, atol=1e-12)
+    assert_allclose(sucor_eddy.bvec_rotation(A_vox, aniso), Rx[:3, :3].T, atol=1e-12)
 
 
 def test_joint_resample():
@@ -456,6 +456,45 @@ def test_bvecs_follow_the_rotation_of_their_volume():
     )  # fmt: skip
 
 
+def test_transforms_correct_another_series_of_the_grid():
+    shape = (24, 24, 16)
+    bvals = np.array([0.0, 0.0] + [1000.0] * 8)
+    rng = np.random.default_rng(7)
+    bvecs = rng.standard_normal((3, 10))
+    bvecs[:, :2] = 0.0
+    series = _dwi_series(shape, bvals)
+    series[..., 5] = _moved(series[..., 5], _rotation_about_center(shape, 5.0))
+    coords = np.indices(shape, dtype=np.float64)
+    coords[0] += 0.7
+    series[..., 7] = map_coordinates(series[..., 7], coords, order=1, mode="nearest")
+    field = 0.6 * np.exp(-(((np.indices(shape)[0] - 12.0) / 6.0) ** 2))
+    affine = np.diag([-1.25, 1.25, 1.25, 1.0])
+    mask = np.zeros(shape, dtype=bool)
+    mask[4:-4, 4:-4, 3:-3] = True
+    for model, k in (("linear", 4), ("quadratic", 10)):
+        corrected, _, info = sucor_eddy.eddy_correct_series(
+            series, bvals, bvecs, field, 0, affine=affine, n_iter=1,
+            num_processes=1, field_model=model,
+        )  # fmt: skip
+        assert_equal(info["eddy_coefs"].shape, (10, k))
+        assert_equal(info["eddy_coefs"][:2], 0)
+        assert np.abs(info["eddy_coefs"][7]).max() > 0.1
+        again = sucor_eddy.apply_eddy_correction(
+            series, field, 0, info["affines"], info["eddy_coefs"], affine=affine
+        )
+        assert_allclose(again, corrected, atol=1e-4)
+        inside = sucor_eddy.apply_eddy_correction(
+            series, field, 0, info["affines"], info["eddy_coefs"], affine=affine,
+            mask=mask,
+        )  # fmt: skip
+        assert_allclose(inside, corrected[mask], atol=1e-4)
+    assert_raises(
+        ValueError,
+        sucor_eddy.apply_eddy_correction,
+        series, field, 0, info["affines"], info["eddy_coefs"][:, :3],
+    )  # fmt: skip
+
+
 def test_lone_b0_is_not_moved():
     # predicted from the DWIs alone, a lone b0 was warped to their contrast
     shape = (24, 24, 16)
@@ -635,7 +674,7 @@ def test_bvec_rotation_reflection_and_positive_det():
     # Reflection matrix triggers det(R) < 0 guard; positive det affine flips X
     aff = np.diag([2.0, 2.0, 2.0, 1.0])
     refl = np.diag([-1.0, 1.0, 1.0, 1.0])
-    R = sucor_eddy._bvec_rotation(refl, aff)
+    R = sucor_eddy.bvec_rotation(refl, aff)
     assert_allclose(R @ R.T, np.eye(3), atol=1e-12)
     assert np.linalg.det(R) > 0.0
 

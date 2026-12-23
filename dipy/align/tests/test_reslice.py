@@ -3,7 +3,12 @@ import numpy as np
 from numpy.testing import assert_, assert_almost_equal, assert_equal, assert_raises
 import pytest
 
-from dipy.align.reslice import _lanczos_kernel, isotropic_voxel_size, reslice
+from dipy.align.reslice import (
+    _lanczos_kernel,
+    isotropic_voxel_size,
+    reslice,
+    resliced_grid,
+)
 from dipy.data import get_fnames
 from dipy.denoise.noise_estimate import estimate_sigma
 from dipy.io.image import load_nifti
@@ -208,6 +213,19 @@ def test_reslice_auto_new_zooms():
 
     data_l, _ = reslice(data, affine, (1.0, 1.0, 3.0), order="lanczos")
     assert_equal(data_l.shape, (20, 20, 20))
+
+
+@pytest.mark.parametrize(
+    "zooms, new_zooms",
+    [((2.0, 2.0, 2.0), (3.0, 3.0, 3.0)), ((1.0, 1.0, 3.0), None), ((2.0, 2.0, 2.0), 3)],
+)
+def test_resliced_grid_matches_reslice(zooms, new_zooms):
+    data = np.zeros((7, 7, 5, 2), dtype=np.float32)
+    affine = np.diag(list(zooms) + [1.0])
+    shape, voxel = resliced_grid(data.shape, zooms, new_zooms=new_zooms)
+    data2, affine2 = reslice(data, affine, zooms, new_zooms=new_zooms)
+    assert_equal(shape + (2,), data2.shape)
+    assert_almost_equal(voxel, np.sqrt((affine2[:3, :3] ** 2).sum(0)))
 
 
 def test_reslice_positional_new_zooms_warns():

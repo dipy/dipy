@@ -1,14 +1,18 @@
 from datetime import UTC, date, datetime, time, timedelta, timezone
 import hashlib
+import html
 import json
 import logging
 import os
+from pathlib import Path
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import tomllib
 import warnings
 
+import nibabel as nib
 import numpy as np
 import numpy.testing as npt
 import pytest
@@ -28,19 +32,23 @@ from dipy.workflows.combined_workflow import (
     _load_timing_cache,
     _pipeline_fingerprint,
     _planned_stage_outputs,
+    _raise_on_qc_stops,
     _resolve_atlas_paths,
     _save_timing_cache,
     _stage_params_fingerprint,
+    _stages_missing_outputs,
     _validate_io_refs,
     _validate_mask_file,
     _write_bids_derivative_links,
+    _write_pipeline_config,
+    _write_resolved_config,
     build_dependency_graph,
     check_start_stage,
     detect_output_conflicts,
     discover_stage_outputs,
+    estimate_pipeline_disk_usage,
     execute_semantic_pipeline,
     extract_variable_references,
-    format_toml_config,
     optional_stages_to_skip,
     resolve_output_conflicts,
     resolve_stage_parameters,
@@ -49,8 +57,11 @@ from dipy.workflows.combined_workflow import (
     visualize_pipeline_dag,
 )
 from dipy.workflows.denoise import NLMeansFlow
+from dipy.workflows.qc_rules import default_rules
 from dipy.workflows.stage_isolation import execute_stage_isolated
 from dipy.workflows.tests.test_qc import _phantom
+from dipy.workflows.tests.test_qc_rules import _uncommented
+from dipy.workflows.toml_io import format_toml_config
 
 
 def _denoise_mask_config():
@@ -509,6 +520,181 @@ def test_format_toml_config_roundtrip():
 
     npt.assert_equal(tomllib.loads(format_toml_config(config)), config)
 
+    config["qc_rules"] = {
+        "dipy_track": {"min_streamlines": 10, "min_long_fraction": False},
+        "dipy_recobundles": {"required_bundles": ["CST_L"]},
+    }
+    text = format_toml_config(config)
+    assert "[qc_rules.dipy_track]" in text
+    npt.assert_equal(tomllib.loads(text), config)
+
+
+def _rules_config(*, denoise_rules):
+    """Denoising feeding a mask, next to a mask of the raw data."""
+    return {
+        "General": {"name": "rules"},
+        "pipeline": [
+            {
+                "name": "denoise",
+                "cli": "dipy_denoise_nlmeans",
+                "input_files": "${io.dwi}",
+                "qc_rules": denoise_rules,
+            },
+            {
+                "name": "mask",
+                "cli": "dipy_mask",
+                "input_files": "${denoise.out_denoised}",
+                "lb": 15,
+            },
+            {
+                "name": "raw_mask",
+                "cli": "dipy_mask",
+                "input_files": "${io.dwi}",
+                "lb": 15,
+                "out_mask": "raw_mask.nii.gz",
+            },
+        ],
+    }
+
+
+def test_broken_qc_rule_stops_the_dependent_stages_only(tmp_path):
+    paths = _phantom(tmp_path)
+    io_config = {**paths, "out_dir": str(tmp_path)}
+    # SSIM is at most 1: this rule always breaks
+    unreachable = {"min_ssim": 1.5, "min_snr_ratio": False}
+
+    info = execute_semantic_pipeline(
+        config=_rules_config(denoise_rules=unreachable), io_config=io_config
+    )
+    npt.assert_equal(list(info["qc_stops"]), ["denoise"])
+    assert info["qc_stops"]["denoise"][0].startswith("min_ssim: ")
+    npt.assert_equal(info["blocked"], {"mask": "denoise"})
+    assert not (tmp_path / "mask.nii.gz").exists()
+    assert (tmp_path / "raw_mask.nii.gz").exists()
+
+    reports = tmp_path / "reports"
+    denoise_page = (reports / "01_denoise.html").read_text(encoding="utf-8")
+    assert "This stage broke hard QC rule." in denoise_page
+    assert "[qc_rules.dipy_denoise_nlmeans]" in denoise_page
+    index = info["execution_order"].index("mask") + 1
+    mask_page = (reports / f"{index:02d}_mask.html").read_text(encoding="utf-8")
+    assert "Not Computed" in mask_page
+    assert "stage &#x27;denoise&#x27; broke its hard QC rule(s)" in mask_page
+    assert "--continue_on_error" in mask_page
+
+    with pytest.raises(PipelineError, match="--continue_on_error") as error:
+        _raise_on_qc_stops(execution_info=info, continue_on_error=False)
+    npt.assert_equal(error.value.stage, "denoise")
+    _raise_on_qc_stops(execution_info=info, continue_on_error=True)
+
+    # relaxing the rule unblocks the stage without running denoising again
+    info = execute_semantic_pipeline(
+        config=_rules_config(denoise_rules={"min_ssim": 0.0, "min_snr_ratio": False}),
+        io_config=io_config,
+    )
+    npt.assert_equal(info["qc_stops"], {})
+    npt.assert_equal(info["blocked"], {})
+    stages = {s["name"]: s for s in info["stages"]}
+    npt.assert_equal(stages["denoise"].get("skipped"), "restart")
+    assert (tmp_path / "mask.nii.gz").exists()
+
+
+def test_broken_qc_rule_blocks_the_stages_skipped_by_start(tmp_path):
+    paths = _phantom(tmp_path)
+    io_config = {**paths, "out_dir": str(tmp_path)}
+    config = _rules_config(denoise_rules={"min_ssim": 0.0, "min_snr_ratio": False})
+    config["pipeline"].append(
+        {
+            "name": "mask_again",
+            "cli": "dipy_mask",
+            "input_files": "${mask.out_mask}",
+            "lb": 0.5,
+            "out_mask": "mask_again.nii.gz",
+        }
+    )
+    execute_semantic_pipeline(config=config, io_config=io_config)
+    assert (tmp_path / "mask.nii.gz").exists()
+
+    config["pipeline"][0]["qc_rules"]["min_ssim"] = 1.5
+    info = execute_semantic_pipeline(
+        config=config, io_config=io_config, start="mask_again"
+    )
+    npt.assert_equal(list(info["qc_stops"]), ["denoise"])
+    npt.assert_equal(info["blocked"], {"mask": "denoise", "mask_again": "denoise"})
+    stages = {s["name"]: s for s in info["stages"]}
+    npt.assert_equal(stages["mask"]["skipped"], "blocked")
+    npt.assert_equal(stages["raw_mask"]["skipped"], "restart")
+
+
+def test_continue_on_error_computes_the_dependent_stages(tmp_path):
+    paths = _phantom(tmp_path)
+    info = execute_semantic_pipeline(
+        config=_rules_config(denoise_rules={"min_ssim": 1.5}),
+        io_config={**paths, "out_dir": str(tmp_path)},
+        continue_on_error=True,
+    )
+    assert "denoise" in info["qc_stops"]
+    npt.assert_equal(info["blocked"], {})
+    assert (tmp_path / "mask.nii.gz").exists()
+
+
+def test_broken_input_check_stops_the_stages_reading_its_inputs(tmp_path):
+    paths = _phantom(tmp_path)
+    t1 = tmp_path / "t1.nii.gz"
+    shutil.copy(paths["dwi"], t1)
+    config = {
+        "General": {"name": "input_check"},
+        "pipeline": [
+            {
+                "name": "data_info",
+                "cli": "dipy_info",
+                "input_files": ["${io.dwi}", "${io.bvals}", "${io.bvecs}"],
+                "qc_rules": {"min_directions": 1000},
+            },
+            {
+                "name": "denoise",
+                "cli": "dipy_denoise_nlmeans",
+                "input_files": "${io.dwi}",
+                "qc_rules": {"min_snr_ratio": False},
+            },
+            {
+                "name": "mask",
+                "cli": "dipy_mask",
+                "input_files": "${denoise.out_denoised}",
+                "lb": 15,
+            },
+            {
+                "name": "t1_mask",
+                "cli": "dipy_mask",
+                "input_files": "${io.t1}",
+                "lb": 15,
+                "out_mask": "t1_mask.nii.gz",
+            },
+        ],
+    }
+    io_config = {**paths, "t1": str(t1), "out_dir": str(tmp_path)}
+
+    info = execute_semantic_pipeline(config=config, io_config=io_config)
+    npt.assert_equal(list(info["qc_stops"]), ["data_info"])
+    npt.assert_equal(info["blocked"], {"denoise": "data_info", "mask": "data_info"})
+    assert not (tmp_path / "mask.nii.gz").exists()
+    assert (tmp_path / "t1_mask.nii.gz").exists()
+
+    info = execute_semantic_pipeline(
+        config=config, io_config=io_config, continue_on_error=True
+    )
+    npt.assert_equal(info["blocked"], {})
+    assert (tmp_path / "mask.nii.gz").exists()
+
+
+def test_invalid_qc_rules_fail_validation(tmp_path):
+    paths = _phantom(tmp_path)
+    with pytest.raises(PipelineError, match="unknown rule 'min_ssimm'"):
+        execute_semantic_pipeline(
+            config=_rules_config(denoise_rules={"min_ssimm": 0.5}),
+            io_config={**paths, "out_dir": str(tmp_path)},
+        )
+
 
 def test_timing_cache():
     with TemporaryDirectory() as tmp:
@@ -550,6 +736,15 @@ def test_classify_inputs():
         npt.assert_equal(found["bvals"], "dwi.BVAL")
         npt.assert_equal(found["bvecs"], "dwi.bvecs")
         npt.assert_equal(found["output_dir"], None)
+
+        # TractoFlow, HCP and plain-text names carry no gradient extension
+        for bval, bvec in [
+            ("bval", "bvec"),
+            ("data/bvals", "data/bvecs"),
+            ("sub_bvals.txt", "sub_bvecs.txt"),
+        ]:
+            found = _classify_inputs(input_files=[bval, bvec], bids_mode=False)
+            npt.assert_equal((found["bvals"], found["bvecs"]), (bval, bvec))
 
         report = _classify_inputs(
             input_files=["a_report.html", "dwi.nii.gz"], bids_mode=False
@@ -815,7 +1010,7 @@ def test_execute_pipeline_runs_and_resumes():
         io_config = {"dwi": paths["dwi"], "out_dir": out_dir}
 
         info = execute_semantic_pipeline(
-            config=_denoise_mask_config(), io_config=io_config
+            continue_on_error=True, config=_denoise_mask_config(), io_config=io_config
         )
 
         npt.assert_equal([s["name"] for s in info["stages"]], ["denoise", "mask"])
@@ -843,7 +1038,7 @@ def test_execute_pipeline_runs_and_resumes():
         # existing outputs are reused instead of recomputed
         mtime = os.path.getmtime(mask_file)
         info = execute_semantic_pipeline(
-            config=_denoise_mask_config(), io_config=io_config
+            continue_on_error=True, config=_denoise_mask_config(), io_config=io_config
         )
         npt.assert_equal(
             [s.get("skipped") for s in info["stages"]], ["restart", "restart"]
@@ -852,13 +1047,17 @@ def test_execute_pipeline_runs_and_resumes():
 
         # --start runs its stage even though its outputs exist
         info = execute_semantic_pipeline(
-            config=_denoise_mask_config(), io_config=io_config, start="mask"
+            continue_on_error=True,
+            config=_denoise_mask_config(),
+            io_config=io_config,
+            start="mask",
         )
         npt.assert_equal([s.get("skipped") for s in info["stages"]], ["restart", None])
         npt.assert_equal(os.path.getmtime(mask_file) > mtime, True)
 
         # --start skips earlier stages and wires their outputs from disk
         info = execute_semantic_pipeline(
+            continue_on_error=True,
             config=_denoise_mask_config(),
             io_config=io_config,
             start="mask",
@@ -873,6 +1072,25 @@ def test_execute_pipeline_runs_and_resumes():
         npt.assert_equal(info["execution_order"], ["denoise", "mask"])
 
 
+def test_start_reruns_earlier_stages_with_missing_outputs(tmp_path):
+    paths = _phantom(tmp_path)
+    io_config = {**paths, "out_dir": str(tmp_path)}
+    execute_semantic_pipeline(
+        continue_on_error=True, config=_denoise_mask_config(), io_config=io_config
+    )
+    denoised = tmp_path / "dwi_nlmeans.nii.gz"
+    denoised.unlink()
+
+    info = execute_semantic_pipeline(
+        continue_on_error=True,
+        config=_denoise_mask_config(),
+        io_config=io_config,
+        start="mask",
+    )
+    npt.assert_equal([s.get("skipped") for s in info["stages"]], [None, None])
+    assert denoised.exists()
+
+
 def test_execute_pipeline_uses_user_mask():
     with TemporaryDirectory() as tmp:
         paths = _phantom(tmp)
@@ -882,6 +1100,7 @@ def test_execute_pipeline_uses_user_mask():
         save_nifti(user_mask, np.ones((24, 24, 16), np.uint8), np.diag([2.5] * 3 + [1]))
 
         info = execute_semantic_pipeline(
+            continue_on_error=True,
             config=_denoise_mask_config(),
             io_config={"dwi": paths["dwi"], "mask": user_mask, "out_dir": out_dir},
         )
@@ -957,6 +1176,183 @@ def test_execute_pipeline_reslices_user_mask_after_reslice():
         npt.assert_array_almost_equal(mask_affine, dwi_affine)
 
 
+def test_user_mask_replaces_the_masks_of_the_dwi_only(tmp_path):
+    paths = _phantom(tmp_path)
+    data, affine = load_nifti(paths["dwi"])
+    t1w = tmp_path / "t1w.nii.gz"
+    save_nifti(t1w, data[..., 0], affine)
+    mask = np.zeros(data.shape[:3], np.uint8)
+    mask[:12] = 1
+    user_mask = tmp_path / "user_mask.nii.gz"
+    save_nifti(user_mask, mask, affine)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    # the mask stages of the full template and the stages reading them
+    config = {
+        "pipeline": [
+            {
+                "name": "brain_mask",
+                "cli": "dipy_median_otsu",
+                "input_files": "${io.dwi}",
+                "bvalues_files": "${io.bvals}",
+                "save_masked": True,
+            },
+            {
+                "name": "b0_extraction",
+                "cli": "dipy_extract_b0",
+                "input_files": "${brain_mask.out_masked}",
+                "bvalues_files": "${io.bvals}",
+            },
+            {
+                "name": "t1_brain_mask",
+                "cli": "dipy_median_otsu",
+                "input_files": "${io.t1w}",
+                "save_masked": True,
+                "out_mask": "t1w_brain_mask.nii.gz",
+                "out_masked": "t1w_brain.nii.gz",
+            },
+            {
+                "name": "t1_threshold",
+                "cli": "dipy_mask",
+                "input_files": "${t1_brain_mask.out_masked}",
+                "lb": 15,
+                "out_mask": "t1w_threshold.nii.gz",
+            },
+        ]
+    }
+
+    info = execute_semantic_pipeline(
+        config=config,
+        io_config={
+            **paths,
+            "t1w": str(t1w),
+            "mask": str(user_mask),
+            "out_dir": str(out_dir),
+        },
+        continue_on_error=True,
+    )
+
+    stages = {s["name"]: s for s in info["stages"]}
+    npt.assert_equal(stages["brain_mask"]["skipped"], "user_mask")
+    npt.assert_equal(stages["brain_mask"]["outputs"]["out_mask"], str(user_mask))
+    masked, _ = load_nifti(stages["brain_mask"]["outputs"]["out_masked"])
+    npt.assert_array_equal(masked, data * mask[..., None])
+    b0, _ = load_nifti(stages["b0_extraction"]["outputs"]["out_b0"])
+    npt.assert_equal(np.any(b0[:12]), True)
+    npt.assert_array_equal(b0[12:], 0)
+    # the T1 mask is not on the grid of the DWI, nor of the same image
+    npt.assert_equal("skipped" in stages["t1_brain_mask"], False)
+    assert (out_dir / "t1w_brain_mask.nii.gz").exists()
+    assert (out_dir / "t1w_threshold.nii.gz").exists()
+
+
+def test_skipped_optional_stage_is_blocked_by_its_fallback(tmp_path):
+    paths = _phantom(tmp_path)
+    config = {
+        "pipeline": [
+            {
+                "name": "denoise",
+                "cli": "dipy_denoise_nlmeans",
+                "input_files": "${io.dwi}",
+                "qc_rules": {"min_ssim": 1.5, "min_snr_ratio": False},
+            },
+            {
+                "name": "distortion",
+                "cli": "dipy_extract_b0",
+                "input_files": "${io.other}",
+                "bvalues_files": "${io.bvals}",
+                "optional": True,
+                "fallback": {"out_b0": "${denoise.out_denoised}"},
+            },
+            {
+                "name": "mask",
+                "cli": "dipy_mask",
+                "input_files": "${distortion.out_b0}",
+                "lb": 15,
+            },
+            {
+                "name": "field",
+                "cli": "dipy_extract_b0",
+                "input_files": "${denoise.out_denoised}",
+                "bvalues_files": "${io.other}",
+                "optional": True,
+                "fallback": {"out_b0": "${io.dwi}"},
+            },
+            {
+                "name": "raw_mask",
+                "cli": "dipy_mask",
+                "input_files": "${field.out_b0}",
+                "lb": 15,
+                "out_mask": "raw_mask.nii.gz",
+            },
+        ]
+    }
+    io_config = {**paths, "other": "", "out_dir": str(tmp_path)}
+
+    for start in (None, "mask"):
+        info = execute_semantic_pipeline(
+            config=config, io_config=io_config, start=start
+        )
+        npt.assert_equal(list(info["qc_stops"]), ["denoise"])
+        npt.assert_equal(info["blocked"], {"distortion": "denoise", "mask": "denoise"})
+        assert not (tmp_path / "mask.nii.gz").exists()
+        assert (tmp_path / "raw_mask.nii.gz").exists()
+
+
+def test_start_reruns_no_skipped_optional_stage():
+    stages = [
+        {"name": "denoise", "cli": "dipy_denoise_nlmeans", "input_files": "${io.dwi}"},
+        {
+            "name": "b0",
+            "cli": "dipy_extract_b0",
+            "input_files": "${io.dwi}",
+            "bvalues_files": "${io.bvals}",
+        },
+        {
+            "name": "distortion",
+            "cli": "dipy_extract_b0",
+            "input_files": "${b0.out_b0}",
+            "bvalues_files": "${io.other}",
+            "optional": True,
+            "fallback": {"out_b0": "${denoise.out_denoised}"},
+        },
+        {"name": "mask", "cli": "dipy_mask", "input_files": "${distortion.out_b0}"},
+    ]
+    kwargs = {
+        "pipeline_stages": stages,
+        "execution_order": [s["name"] for s in stages],
+        "start": "mask",
+        "optional_skips": {"distortion": "no value for io.other"},
+    }
+    npt.assert_equal(_stages_missing_outputs(**kwargs, discovered={}), ["denoise"])
+    discovered = {"denoise": {"out_denoised": "dwi_nlmeans.nii.gz"}}
+    npt.assert_equal(_stages_missing_outputs(**kwargs, discovered=discovered), [])
+
+
+def test_written_configs_list_the_default_rules_commented_out(tmp_path):
+    config = _denoise_mask_config()
+    path = _write_pipeline_config(
+        config=config, out_dir=str(tmp_path), timestamp="t", pipeline_name="p"
+    )
+    text = Path(path).read_text(encoding="utf-8")
+    npt.assert_equal(tomllib.loads(text), config)
+    npt.assert_equal(
+        tomllib.loads(_uncommented(text))["qc_rules"],
+        default_rules(clis=["dipy_denoise_nlmeans", "dipy_mask"]),
+    )
+
+    config["qc_rules"] = {"dipy_denoise_nlmeans": {"min_ssim": 0.5}}
+    path = _write_resolved_config(
+        config=config, config_file_path=path, out_dir=str(tmp_path), overwrite=True
+    )
+    text = Path(path).read_text(encoding="utf-8")
+    npt.assert_equal(tomllib.loads(text), config)
+    npt.assert_equal(
+        tomllib.loads(_uncommented(text))["qc_rules"],
+        config["qc_rules"],
+    )
+
+
 def test_execute_pipeline_passes_only_set_parameters():
     with TemporaryDirectory() as tmp:
         paths = _phantom(tmp)
@@ -975,7 +1371,9 @@ def test_execute_pipeline_passes_only_set_parameters():
         with warnings.catch_warnings():
             warnings.simplefilter("error", ArgsDeprecationWarning)
             info = execute_semantic_pipeline(
-                config=config, io_config={**paths, "out_dir": tmp}
+                continue_on_error=True,
+                config=config,
+                io_config={**paths, "out_dir": tmp},
             )
         npt.assert_equal(os.path.exists(info["stages"][0]["outputs"]["out_mask"]), True)
 
@@ -986,7 +1384,9 @@ def test_execute_pipeline_stage_failure():
 
         with pytest.raises(PipelineError) as error:
             execute_semantic_pipeline(
-                config=_denoise_mask_config(), io_config=io_config
+                continue_on_error=True,
+                config=_denoise_mask_config(),
+                io_config=io_config,
             )
 
         npt.assert_equal(error.value.stage, "denoise")
@@ -1003,6 +1403,7 @@ def test_execute_pipeline_failed_rerun_hides_previous_reports():
         reports_dir = os.path.join(out_dir, "reports")
 
         execute_semantic_pipeline(
+            continue_on_error=True,
             config=_denoise_mask_config(),
             io_config={"dwi": paths["dwi"], "out_dir": out_dir},
         )
@@ -1013,6 +1414,7 @@ def test_execute_pipeline_failed_rerun_hides_previous_reports():
 
         with pytest.raises(PipelineError):
             execute_semantic_pipeline(
+                continue_on_error=True,
                 config=_denoise_mask_config(),
                 io_config={
                     "dwi": os.path.join(tmp, "missing.nii.gz"),
@@ -1056,7 +1458,9 @@ def test_execute_pipeline_turns_a_workflow_exit_into_a_stage_failure():
 
         with pytest.raises(PipelineError, match="exited with code 1") as error:
             execute_semantic_pipeline(
-                config=config, io_config={**paths, "out_dir": tmp}
+                continue_on_error=True,
+                config=config,
+                io_config={**paths, "out_dir": tmp},
             )
 
         npt.assert_equal(error.value.stage, "mask")
@@ -1130,7 +1534,7 @@ def test_execute_pipeline_keeps_only_written_outputs():
         }
 
         info = execute_semantic_pipeline(
-            config=config, io_config={**paths, "out_dir": tmp}
+            continue_on_error=True, config=config, io_config={**paths, "out_dir": tmp}
         )
 
         outputs = info["stages"][0]["outputs"]
@@ -1147,20 +1551,19 @@ def test_full_pipeline_skips_t1_registration_without_t1():
     with TemporaryDirectory() as tmp:
         paths = _phantom(tmp)
         config = tomllib.loads(templates.get_predefined_pipeline(pipeline_name="full"))
-        io_config = {**config["io"], **paths, "out_dir": tmp}
+        io_config = {**config["io"], **paths, "pe_dir": "j", "out_dir": tmp}
 
         info = execute_semantic_pipeline(
             config=config, io_config=io_config, dry_run=True
         )
-        no_opposite_pe = {
-            "distortion_correction": "no value for io.dwi_opp_phase, io.pe_dir"
-        }
+        no_opposite_pe = {"distortion_correction": "no value for io.dwi_opp_phase"}
         npt.assert_equal(
             info["optional_skips"],
             {
                 **no_opposite_pe,
-                "synb0_correction": "no value for io.pe_dir, io.t1w",
-                "t1_registration": "no value for io.t1w",
+                "synb0_correction": "no value for io.t1w",
+                "t1_brain_mask": "no value for io.t1w",
+                "t1_registration": "needs the skipped stage(s) t1_brain_mask",
             },
         )
 
@@ -1168,10 +1571,7 @@ def test_full_pipeline_skips_t1_registration_without_t1():
         info = execute_semantic_pipeline(
             config=config, io_config=io_config, dry_run=True
         )
-        npt.assert_equal(
-            info["optional_skips"],
-            {**no_opposite_pe, "synb0_correction": "no value for io.pe_dir"},
-        )
+        npt.assert_equal(info["optional_skips"], no_opposite_pe)
 
 
 def test_phase_encoding_is_looked_up_as_the_sucor_flow_does(tmp_path):
@@ -1183,24 +1583,31 @@ def test_phase_encoding_is_looked_up_as_the_sucor_flow_does(tmp_path):
 
     def filled(**io):
         io_config = {"dwi": dwi, **io}
-        _fill_phase_encoding(io_config=io_config)
-        return io_config.get("pe_dir")
+        warning = _fill_phase_encoding(io_config=io_config)
+        return io_config["pe_dir"], warning is not None
 
-    # nothing says it
-    npt.assert_equal(filled(dwi_opp_phase=opposite), None)
-    npt.assert_equal(filled(t1w=t1), None)
-    # the axis alone, as dcm2niix writes it when it cannot tell the polarity
+    # nothing says it: 'j' is assumed, with a warning
+    npt.assert_equal(filled(dwi_opp_phase=opposite), ("j", True))
+    npt.assert_equal(filled(t1w=t1), ("j", True))
+    npt.assert_equal(filled(), ("j", True))
+    # the axis alone, as dcm2niix writes it when it cannot tell the polarity;
+    # the eddy-current correction needs it without a second image too
     (tmp_path / "AP_dwi.json").write_text('{"PhaseEncodingAxis": "i"}')
-    npt.assert_equal(filled(t1w=t1), "i")
-    npt.assert_equal(filled(dwi_opp_phase=opposite), "i")
-    # a value in the [io] section is kept, and nothing is read without a
-    # second image
-    npt.assert_equal(filled(t1w=t1, pe_dir="k-"), "k-")
-    npt.assert_equal(filled(), None)
-    # the sidecar of the other image of the pair is enough
+    npt.assert_equal(filled(t1w=t1), ("i", False))
+    npt.assert_equal(filled(dwi_opp_phase=opposite), ("i", False))
+    npt.assert_equal(filled(), ("i", False))
+    # a value in the [io] section is kept
+    npt.assert_equal(filled(t1w=t1, pe_dir="k-"), ("k-", False))
+    # the phase dimension of the NIfTI header of the DWI alone
     (tmp_path / "AP_dwi.json").unlink()
-    (tmp_path / "PA_dwi.json").write_text('{"PhaseEncodingDirection": "j-"}')
-    npt.assert_equal(filled(dwi_opp_phase=opposite).rstrip("-"), "j")
+    img = nib.load(dwi)
+    img.header.set_dim_info(phase=2)
+    nib.save(nib.Nifti1Image(img.get_fdata(), affine, img.header), dwi)
+    npt.assert_equal(filled(), ("k", False))
+    save_nifti(dwi, np.zeros((4, 4, 4), "f4"), affine)
+    # the sidecar of the other image of the pair is enough
+    (tmp_path / "PA_dwi.json").write_text('{"PhaseEncodingDirection": "i-"}')
+    npt.assert_equal(filled(dwi_opp_phase=opposite), ("i", False))
     # an annexed (DataLad) image: its sidecar is next to the link
     annexed = tmp_path / "annex" / "AP_dwi.nii.gz"
     annexed.parent.mkdir()
@@ -1211,7 +1618,44 @@ def test_phase_encoding_is_looked_up_as_the_sucor_flow_does(tmp_path):
     except OSError:
         pytest.skip("symbolic links are not permitted")
     (tmp_path / "AP_dwi.json").write_text('{"PhaseEncodingAxis": "k"}')
-    npt.assert_equal(filled(t1w=t1), "k")
+    npt.assert_equal(filled(t1w=t1), ("k", False))
+
+
+def test_pipeline_warnings_reach_the_report(tmp_path):
+    paths = _phantom(tmp_path)
+    config = {
+        "pipeline": [
+            {
+                "name": "data_info",
+                "cli": "dipy_info",
+                "input_files": ["${io.dwi}", "${io.bvals}", "${io.bvecs}"],
+            },
+            {"name": "mask", "cli": "dipy_mask", "input_files": "${io.dwi}", "lb": 15},
+            {"name": "mask2", "cli": "dipy_mask", "input_files": "${io.dwi}", "lb": 9},
+        ]
+    }
+    warning = "Phase encoding <unknown>: 'j' is assumed."
+    report_path = tmp_path / "report.html"
+
+    info = execute_semantic_pipeline(
+        config=config,
+        io_config={**paths, "out_dir": str(tmp_path)},
+        report_path=str(report_path),
+        warnings=[warning],
+    )
+
+    # renaming the clashing outputs keeps the input warnings
+    npt.assert_equal(info["warnings"], [warning])
+    npt.assert_equal(len(info["renamed_outputs"]), 2)
+    page = report_path.read_text(encoding="utf-8")
+    summary = page.index('<section id="summary">')
+    shown = page.index("Phase encoding &lt;unknown&gt;: &#x27;j&#x27; is assumed.")
+    assert summary < shown < page.index('<section id="configuration">')
+    # the renamed outputs are information, under the references
+    renamed = page.index(html.escape(info["renamed_outputs"][0]))
+    assert page.index("<h2>Information</h2>") < renamed
+    assert page.index("<h2>References</h2>") < page.index("<h2>Information</h2>")
+    npt.assert_equal(page.count("<strong>Warning:</strong>"), 1)
 
 
 @pytest.mark.parametrize("pipeline_name", ["preprocessing", "full"])
@@ -1236,7 +1680,9 @@ def test_pipelines_correct_distortion_with_an_opposite_pe_image(pipeline_name):
             },
         )
 
-        # with an opposite-PE image SUCOR runs, and Synb0-SyN is left out
+        # with an opposite-PE image SUCOR estimates the field, Synb0-SyN is
+        # left out, and the eddy-current correction applies the field and
+        # corrects the motion
         io_config["pe_dir"] = "j-"
         info = execute_semantic_pipeline(
             config=config, io_config=io_config, dry_run=True
@@ -1245,16 +1691,26 @@ def test_pipelines_correct_distortion_with_an_opposite_pe_image(pipeline_name):
             info["optional_skips"],
             {"synb0_correction": "not needed with io.dwi_opp_phase"},
         )
+        npt.assert_equal("dipy_correct_motion" in json.dumps(config), False)
         order = info["execution_order"]
         npt.assert_equal(
-            order.index("motion_correction")
+            order.index("gibbs")
             < order.index("synb0_correction")
             < order.index("distortion_correction")
+            < order.index("eddy_correction")
             < order.index("bias_correction"),
             True,
         )
+        # the fields are estimated on the raw grid the eddy correction reads
+        stages = {stage["name"]: stage for stage in config["pipeline"]}
+        for name, key in (
+            ("synb0_correction", "dwi_files"),
+            ("distortion_correction", "input_files_plus"),
+            ("eddy_correction", "input_files"),
+        ):
+            npt.assert_equal(stages[name][key], "${gibbs.out_unring}")
 
-        # without one, Synb0-SyN corrects the distortion from the T1 image
+        # without one, Synb0-SyN estimates the field from the T1 image
         io_config["dwi_opp_phase"] = ""
         info = execute_semantic_pipeline(
             config=config, io_config=io_config, dry_run=True
@@ -1262,6 +1718,22 @@ def test_pipelines_correct_distortion_with_an_opposite_pe_image(pipeline_name):
         npt.assert_equal(
             info["optional_skips"],
             {"distortion_correction": "no value for io.dwi_opp_phase"},
+        )
+
+        # with neither, eddy currents and motion are corrected without a field
+        io_config["t1w"] = ""
+        info = execute_semantic_pipeline(
+            config=config, io_config=io_config, dry_run=True
+        )
+        no_field = {"synb0_correction": "no value for io.t1w"}
+        if pipeline_name == "full":
+            no_field.update(
+                t1_brain_mask="no value for io.t1w",
+                t1_registration="needs the skipped stage(s) t1_brain_mask",
+            )
+        npt.assert_equal(
+            info["optional_skips"],
+            {**no_field, "distortion_correction": "no value for io.dwi_opp_phase"},
         )
 
 
@@ -1293,6 +1765,7 @@ def test_execute_pipeline_optional_t1_registration():
         skipped_dir = os.path.join(tmp, "no_t1")
         os.makedirs(skipped_dir)
         info = execute_semantic_pipeline(
+            continue_on_error=True,
             config=config,
             io_config={**paths, "t1w": "", "out_dir": skipped_dir},
         )
@@ -1308,7 +1781,9 @@ def test_execute_pipeline_optional_t1_registration():
         out_dir = os.path.join(tmp, "with_t1")
         os.makedirs(out_dir)
         info = execute_semantic_pipeline(
-            config=config, io_config={**paths, "t1w": t1w, "out_dir": out_dir}
+            continue_on_error=True,
+            config=config,
+            io_config={**paths, "t1w": t1w, "out_dir": out_dir},
         )
         npt.assert_equal("skipped" in info["stages"][1], False)
         # the 2.5 mm voxels of the phantom turn the voxel shift into millimetres
@@ -1564,7 +2039,9 @@ def test_execute_pipeline_user_mask_wins_over_previous_outputs():
         }
 
         info = execute_semantic_pipeline(
-            config=config, io_config={**paths, "out_dir": out_dir}
+            continue_on_error=True,
+            config=config,
+            io_config={**paths, "out_dir": out_dir},
         )
         auto_mask = info["stages"][0]["outputs"]["out_mask"]
         npt.assert_equal(os.path.exists(auto_mask), True)
@@ -1575,7 +2052,9 @@ def test_execute_pipeline_user_mask_wins_over_previous_outputs():
         user_mask = os.path.join(tmp, "user_mask.nii.gz")
         save_nifti(user_mask, np.ones(data.shape[:3], dtype=np.uint8), affine)
         info = execute_semantic_pipeline(
-            config=config, io_config={**paths, "mask": user_mask, "out_dir": out_dir}
+            continue_on_error=True,
+            config=config,
+            io_config={**paths, "mask": user_mask, "out_dir": out_dir},
         )
 
         npt.assert_equal(info["stages"][0]["skipped"], "user_mask")
@@ -1592,14 +2071,16 @@ def test_execute_pipeline_reruns_stages_downstream_of_a_rerun():
         os.makedirs(out_dir)
         io_config = {"dwi": paths["dwi"], "out_dir": out_dir}
 
-        execute_semantic_pipeline(config=_denoise_mask_config(), io_config=io_config)
+        execute_semantic_pipeline(
+            continue_on_error=True, config=_denoise_mask_config(), io_config=io_config
+        )
 
         # the denoised volume is gone: denoise runs again, and so must mask
         mask_file = os.path.join(out_dir, "mask.nii.gz")
         mtime = os.path.getmtime(mask_file)
         os.remove(os.path.join(out_dir, "dwi_nlmeans.nii.gz"))
         info = execute_semantic_pipeline(
-            config=_denoise_mask_config(), io_config=io_config
+            continue_on_error=True, config=_denoise_mask_config(), io_config=io_config
         )
         npt.assert_equal([s.get("skipped") for s in info["stages"]], [None, None])
         npt.assert_equal(os.path.getmtime(mask_file) > mtime, True)
@@ -1607,10 +2088,14 @@ def test_execute_pipeline_reruns_stages_downstream_of_a_rerun():
         # a stage whose parameters changed runs again, its inputs do not
         changed = _denoise_mask_config()
         changed["pipeline"][1]["lb"] = 10
-        info = execute_semantic_pipeline(config=changed, io_config=io_config)
+        info = execute_semantic_pipeline(
+            continue_on_error=True, config=changed, io_config=io_config
+        )
         npt.assert_equal([s.get("skipped") for s in info["stages"]], ["restart", None])
 
-        info = execute_semantic_pipeline(config=changed, io_config=io_config)
+        info = execute_semantic_pipeline(
+            continue_on_error=True, config=changed, io_config=io_config
+        )
         npt.assert_equal(
             [s.get("skipped") for s in info["stages"]], ["restart", "restart"]
         )
@@ -1619,7 +2104,9 @@ def test_execute_pipeline_reruns_stages_downstream_of_a_rerun():
         nested = _denoise_mask_config()
         nested["pipeline"][0]["out_dir"] = "${io.out_dir}/denoised"
         for expected in ([None, None], ["restart", "restart"]):
-            info = execute_semantic_pipeline(config=nested, io_config=io_config)
+            info = execute_semantic_pipeline(
+                continue_on_error=True, config=nested, io_config=io_config
+            )
             npt.assert_equal([s.get("skipped") for s in info["stages"]], expected)
 
 
@@ -1730,19 +2217,32 @@ def test_interactive_pipeline_config_is_valid():
 
     npt.assert_equal(validate_pipeline_config(stages), (True, []))
     npt.assert_equal(
-        [s["name"] for s in stages[:6]],
-        ["denoise_patch2self", "gibbs", "motion", "bias", "reslice", "mask"],
+        [s["name"] for s in stages[:7]],
+        [
+            "data_info",
+            "denoise_patch2self",
+            "gibbs",
+            "motion",
+            "bias",
+            "reslice",
+            "mask",
+        ],
     )
     # the order documented in the full template, after denoising; the
-    # interactive builder takes no opposite-PE image, so it has no distortion
-    # correction
+    # interactive builder takes no phase encoding, so it has no distortion
+    # correction, and corrects the motion where the template corrects eddy
+    # currents and motion
     full = tomllib.loads(templates.get_predefined_pipeline(pipeline_name="full"))
     distortion = ("synb0_correction", "distortion_correction")
-    full_clis = [s["cli"] for s in full["pipeline"] if s["name"] not in distortion]
-    npt.assert_equal([s["cli"] for s in stages[1:5]], full_clis[1:5])
+    full_clis = [
+        "dipy_correct_motion" if s["cli"] == "dipy_correct_eddy" else s["cli"]
+        for s in full["pipeline"]
+        if s["name"] not in distortion
+    ]
+    npt.assert_equal([s["cli"] for s in stages[2:6]], full_clis[2:6])
 
     # every stage after motion correction reads the rotated b-vectors
-    after_motion = stages[3:]
+    after_motion = stages[4:]
     for stage in after_motion:
         for key in ("bvec", "bvectors_files", "bvecs_files"):
             if key in stage:
@@ -1936,7 +2436,7 @@ def test_execute_pipeline_resumes_stages_with_unpredictable_outputs():
         io_config = {**paths, "out_dir": out_dir}
 
         info = execute_semantic_pipeline(
-            config=_three_stage_config(), io_config=io_config
+            continue_on_error=True, config=_three_stage_config(), io_config=io_config
         )
         npt.assert_equal([s.get("skipped") for s in info["stages"]], [None] * 4)
         outputs = {s["name"]: s["outputs"] for s in info["stages"]}
@@ -1957,14 +2457,17 @@ def test_execute_pipeline_resumes_stages_with_unpredictable_outputs():
         b0 = os.path.join(out_dir, "b0.nii.gz")
         mtime = os.path.getmtime(b0)
         info = execute_semantic_pipeline(
-            config=_three_stage_config(), io_config=io_config
+            continue_on_error=True, config=_three_stage_config(), io_config=io_config
         )
         npt.assert_equal([s.get("skipped") for s in info["stages"]], ["restart"] * 4)
         npt.assert_equal(info["stages"][2]["outputs"]["out_resliced"], denoised)
         npt.assert_equal(os.path.getmtime(b0), mtime)
 
         info = execute_semantic_pipeline(
-            config=_three_stage_config(), io_config=io_config, start="b0"
+            continue_on_error=True,
+            config=_three_stage_config(),
+            io_config=io_config,
+            start="b0",
         )
         npt.assert_equal(
             [s.get("skipped") for s in info["stages"]], ["restart"] * 3 + [None]
@@ -1974,7 +2477,7 @@ def test_execute_pipeline_resumes_stages_with_unpredictable_outputs():
         # a recorded output deleted since is computed again
         os.remove(denoised)
         info = execute_semantic_pipeline(
-            config=_three_stage_config(), io_config=io_config
+            continue_on_error=True, config=_three_stage_config(), io_config=io_config
         )
         npt.assert_equal(
             [s.get("skipped") for s in info["stages"]], ["restart", None, None, None]
@@ -2015,7 +2518,9 @@ def test_execute_pipeline_reruns_stages_left_behind_by_a_failed_run():
         denoised = os.path.join(out_dir, "dwi_nlmeans.nii.gz")
 
         execute_semantic_pipeline(
-            config=_denoise_dti_config(patch_radius=1, mask=mask), io_config=io_config
+            continue_on_error=True,
+            config=_denoise_dti_config(patch_radius=1, mask=mask),
+            io_config=io_config,
         )
 
         # denoise runs again with new parameters, then dti fails
@@ -2025,6 +2530,7 @@ def test_execute_pipeline_reruns_stages_left_behind_by_a_failed_run():
             f.write("garbage\n")
         with pytest.raises(PipelineError) as error:
             execute_semantic_pipeline(
+                continue_on_error=True,
                 config=_denoise_dti_config(patch_radius=2, mask=mask),
                 io_config=io_config,
             )
@@ -2036,14 +2542,18 @@ def test_execute_pipeline_reruns_stages_left_behind_by_a_failed_run():
         with open(paths["bvecs"], "w", encoding="utf-8") as f:
             f.write(bvecs)
         info = execute_semantic_pipeline(
-            config=_denoise_dti_config(patch_radius=2, mask=mask), io_config=io_config
+            continue_on_error=True,
+            config=_denoise_dti_config(patch_radius=2, mask=mask),
+            io_config=io_config,
         )
         npt.assert_equal([s.get("skipped") for s in info["stages"]], ["restart", None])
         npt.assert_equal(os.path.getmtime(fa) > os.path.getmtime(denoised), True)
         npt.assert_equal("invalid" in _load_stage_state(out_dir=out_dir)["dti"], False)
 
         info = execute_semantic_pipeline(
-            config=_denoise_dti_config(patch_radius=2, mask=mask), io_config=io_config
+            continue_on_error=True,
+            config=_denoise_dti_config(patch_radius=2, mask=mask),
+            io_config=io_config,
         )
         npt.assert_equal(
             [s.get("skipped") for s in info["stages"]], ["restart", "restart"]
@@ -2067,20 +2577,25 @@ def test_execute_pipeline_refuses_to_overwrite_its_inputs():
     }
     with TemporaryDirectory() as tmp:
         paths = _phantom(tmp)
-        execute_semantic_pipeline(config=config, io_config={**paths, "out_dir": tmp})
+        execute_semantic_pipeline(
+            continue_on_error=True, config=config, io_config={**paths, "out_dir": tmp}
+        )
         denoised = os.path.join(tmp, "dwi_nlmeans.nii.gz")
         before = digest(denoised)
 
         # the denoised volume fed back as the input of the same pipeline
         with pytest.raises(PipelineError, match="would overwrite its input file"):
             execute_semantic_pipeline(
-                config=config, io_config={**paths, "dwi": denoised, "out_dir": tmp}
+                continue_on_error=True,
+                config=config,
+                io_config={**paths, "dwi": denoised, "out_dir": tmp},
             )
         npt.assert_equal(digest(denoised), before)
 
         # an [io] file the stage does not read is protected as well
         with pytest.raises(PipelineError, match="io.bvals"):
             execute_semantic_pipeline(
+                continue_on_error=True,
                 config=config,
                 io_config={**paths, "bvals": denoised, "out_dir": tmp},
             )
@@ -2121,13 +2636,15 @@ def test_execute_pipeline_trusts_no_output_after_an_unreadable_state():
         paths = _phantom(tmp)
         out_dir = os.path.join(tmp, "out")
         io_config = {"dwi": paths["dwi"], "out_dir": out_dir}
-        execute_semantic_pipeline(config=_denoise_mask_config(), io_config=io_config)
+        execute_semantic_pipeline(
+            continue_on_error=True, config=_denoise_mask_config(), io_config=io_config
+        )
 
         state = os.path.join(out_dir, "pipeline_state.json")
         with open(state, "w", encoding="utf-8") as f:
             f.write('{"stages": {"denoise": ')
         info = execute_semantic_pipeline(
-            config=_denoise_mask_config(), io_config=io_config
+            continue_on_error=True, config=_denoise_mask_config(), io_config=io_config
         )
         npt.assert_equal([s.get("skipped") for s in info["stages"]], [None, None])
         npt.assert_equal(
@@ -2136,8 +2653,92 @@ def test_execute_pipeline_trusts_no_output_after_an_unreadable_state():
         npt.assert_equal([f for f in os.listdir(out_dir) if f.endswith(".tmp")], [])
 
         info = execute_semantic_pipeline(
-            config=_denoise_mask_config(), io_config=io_config
+            continue_on_error=True, config=_denoise_mask_config(), io_config=io_config
         )
         npt.assert_equal(
             [s.get("skipped") for s in info["stages"]], ["restart", "restart"]
         )
+
+
+def test_disk_estimate_follows_the_grid_and_the_tracking(tmp_path):
+    paths = _phantom(tmp_path)
+    stages = tomllib.loads(templates.get_predefined_pipeline(pipeline_name="full"))[
+        "pipeline"
+    ]
+    io_config = {"dwi": paths["dwi"]}
+    total, itemized = estimate_pipeline_disk_usage(
+        pipeline_stages=stages, io_config=io_config
+    )
+    sizes = {(stage, name): size for stage, name, size in itemized}
+    npt.assert_equal(total, sum(sizes.values()))
+    tractogram = sizes[("tracking", "out_tractogram.trx")]
+    npt.assert_equal(sizes[("register", "moved.trx")], tractogram)
+    npt.assert_equal(tractogram, max(sizes.values()))
+    # the phantom is float32: reslicing its 2.5 mm voxels to 2.5 mm keeps size
+    npt.assert_equal(
+        sizes[("reslice", "resliced.nii.gz")], sizes[("gibbs", "dwi_unring.nii.gz")]
+    )
+
+    def tracking_size(**options):
+        changed = [{**s, **options} if s["name"] == "tracking" else s for s in stages]
+        _, items = estimate_pipeline_disk_usage(
+            pipeline_stages=changed, io_config=io_config
+        )
+        return {(a, b): c for a, b, c in items}[("tracking", "out_tractogram.trx")]
+
+    npt.assert_equal(tracking_size(seed_density=1) * 8, tractogram)
+    npt.assert_equal(tracking_size(step_size=0.25), 2 * tractogram)
+
+    resliced = [
+        {**s, "new_vox_size": 1.25} if s["name"] == "reslice" else s for s in stages
+    ]
+    _, items = estimate_pipeline_disk_usage(
+        pipeline_stages=resliced, io_config=io_config
+    )
+    finer = {(a, b): c for a, b, c in items}
+    npt.assert_allclose(
+        finer[("reslice", "resliced.nii.gz")] / sizes[("reslice", "resliced.nii.gz")],
+        8,
+        rtol=0.01,
+    )
+    npt.assert_equal(
+        estimate_pipeline_disk_usage(pipeline_stages=stages, io_config={}), (0, [])
+    )
+
+
+def test_disk_estimate_reads_the_parameter_tables(tmp_path):
+    paths = _phantom(tmp_path)
+    stages = tomllib.loads(templates.get_predefined_pipeline(pipeline_name="full"))[
+        "pipeline"
+    ]
+
+    def estimate(changed):
+        _, items = estimate_pipeline_disk_usage(
+            pipeline_stages=changed, io_config={"dwi": paths["dwi"]}
+        )
+        return {(a, b): c for a, b, c in items}
+
+    def nest(name, params):
+        return [
+            {
+                **{k: v for k, v in s.items() if k not in params},
+                "params": params,
+            }
+            if s["name"] == name
+            else s
+            for s in stages
+        ]
+
+    flat = estimate(stages)
+    tracking = estimate(
+        nest("tracking", {"seed_density": 1, "out_tractogram": "t.trx"})
+    )
+    npt.assert_equal(
+        tracking[("tracking", "t.trx")] * 8, flat[("tracking", "out_tractogram.trx")]
+    )
+    resliced = estimate(nest("reslice", {"new_vox_size": 1.25}))
+    npt.assert_allclose(
+        resliced[("reslice", "resliced.nii.gz")] / flat[("reslice", "resliced.nii.gz")],
+        8,
+        rtol=0.01,
+    )
