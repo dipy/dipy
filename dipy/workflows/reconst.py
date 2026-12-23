@@ -3851,11 +3851,16 @@ class ReconstForceFlow(Workflow):
                     logger.warning(f"Unknown metric '{metric}', skipping.")
                     continue
                 out_path, data_arr = output_map[metric]
-                if data_arr is None:
-                    logger.warning(
-                        f"Metric '{metric}' not available for this configuration, "
-                        "skipping."
+                # A metric the model did not compute comes back as None from
+                # every voxel, which the multi-voxel fit gathers into an object
+                # array, not None: casting it writes a map of NaN only.
+                if data_arr is None or not np.issubdtype(data_arr.dtype, np.number):
+                    reason = (
+                        "kurtosis needs at least two non-zero b-value shells"
+                        if metric in ("mk", "ak", "rk", "kfa")
+                        else "not computed for this configuration"
                     )
+                    logger.warning(f"Metric '{metric}' not saved: {reason}.")
                     continue
                 save_nifti(out_path, data_arr.astype(np.float32), affine)
 
