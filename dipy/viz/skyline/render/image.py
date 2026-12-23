@@ -41,7 +41,7 @@ if has_fury_v2:
         show_slices,
         volume_slicer,
     )
-    from fury.colormap import distinguishable_colormap
+    from fury.colormap import distinguishable_colormap, rgb2lab
     from fury.lib import gfx
 
 imgui_bundle, has_imgui, _ = optional_package("imgui_bundle", min_version="1.93.0")
@@ -152,6 +152,35 @@ def _lift(polygon, axis, position):
     points[:, [(axis + 1) % 3, (axis + 2) % 3]] = polygon
     points[:, axis] = position
     return points
+
+
+def contrasting_color(candidates, background, *, min_contrast=60):
+    """Pick the first color that stands out against background colors.
+
+    Parameters
+    ----------
+    candidates : iterable of array-like
+        RGB(A) colors in ``[0, 1]``, by preference; consumed up to the pick.
+    background : ndarray, shape (N, 3)
+        RGB colors in ``[0, 1]`` to stand out from.
+    min_contrast : float, optional
+        CIE-Lab distance to every background color from which a color stands out.
+
+    Returns
+    -------
+    array-like
+        The first candidate that stands out, else the farthest one.
+    """
+    background = rgb2lab(background)
+    best, best_distance = None, -1.0
+    for color in candidates:
+        lab = rgb2lab(np.asarray(color, dtype=float)[None, :3])
+        distance = np.linalg.norm(background - lab, axis=1).min()
+        if distance >= min_contrast:
+            return color
+        if distance > best_distance:
+            best, best_distance = color, distance
+    return best
 
 
 class Image3D(Visualization):
@@ -654,6 +683,29 @@ class Image3D(Visualization):
             (directional) axis and RGB mode is disabled, otherwise ``dwi``.
         """
         return self.dwi[..., self._volume_idx] if self._has_directions else self.dwi
+
+    @property
+    def display_colors(self):
+        """Colors the slices are drawn with.
+
+        Returns
+        -------
+        ndarray, shape (N, 3)
+            The colormap's RGB colors in ``[0, 1]``, or for an RGB image a sample
+            of its voxel colors.
+        """
+        if self.rgb:
+            volume = self.active_volume
+            shape = volume.shape[:3]
+            sample = np.unravel_index(
+                np.linspace(0, np.prod(shape) - 1, 4096).astype(int), shape
+            )
+            low, high = self.value_range
+            return np.clip((volume[sample][:, :3] - low) / max(high - low, 1e-6), 0, 1)
+        colormap = self._slicer.children[0].material.map
+        if colormap is None:
+            return np.repeat(np.linspace(0, 1, 256)[:, None], 3, axis=1)
+        return colormap.texture.data[:, :3]
 
     def _populate_info(self):
         """Build the informational text describing the loaded volume.

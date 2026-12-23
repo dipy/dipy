@@ -28,6 +28,7 @@ if not (has_fury and has_imgui):
     )
 else:
     from fury.actor import show_slices
+    from fury.colormap import distinguishable_colormap
     from fury.utils import create_sh_basis_matrix
     from imgui_bundle import icons_fontawesome_6, imgui
 
@@ -41,6 +42,7 @@ else:
         _error_dialog_text,
     )
     from dipy.viz.skyline.app import skyline
+    from dipy.viz.skyline.render.roi import ROI3D
 
 AFFINE = np.eye(4)
 SHAPE = (8, 9, 10)
@@ -129,6 +131,111 @@ def _finish_loading(viewer):
         process_async_callbacks()
         viewer._drain_pending_visualizations()
         time.sleep(0.01)
+
+
+def test_only_hand_drawn_rois_offer_saving_beside_the_color(ui, viewer):
+    loaded = viewer._roi_visualizations[0]
+    drawn = ROI3D("drawn_roi_0", loaded.roi, affine=AFFINE, outline=np.zeros((3, 3)))
+    drawn._reference_callback = lambda: viewer.active_image
+
+    def last_item_position(roi):
+        def widgets():
+            roi.render_widgets()
+            return imgui.get_item_rect_min()
+
+        return ui.draw(widgets)
+
+    color = last_item_position(loaded)
+    save = last_item_position(drawn)
+
+    assert save.y == color.y
+    assert save.x > color.x
+
+
+def test_roi_header_shows_the_roi_color(ui, viewer):
+    loaded = viewer._roi_visualizations[0]
+    roi = ROI3D("colored", loaded.roi, affine=AFFINE, color=(0.0, 1.0, 0.0))
+
+    def header():
+        roi.renderer(False)
+        return {vertex.col for vertex in imgui.get_window_draw_list().vtx_buffer}
+
+    green = imgui.color_convert_float4_to_u32(imgui.ImVec4(0.0, 1.0, 0.0, 1.0))
+
+    assert green in ui.draw(header)
+
+
+@pytest.mark.parametrize("has_image", [False, True])
+def test_drawn_roi_save_is_disabled_without_an_image(ui, viewer, has_image):
+    image = viewer.active_image if has_image else None
+    loaded = viewer._roi_visualizations[0]
+    drawn = ROI3D("drawn_roi_0", loaded.roi, affine=AFFINE, outline=np.zeros((3, 3)))
+    drawn._reference_callback = lambda: image
+    dimmed = round(255 * imgui.get_style().disabled_alpha)
+
+    def alphas():
+        drawn.render_widgets()
+        return {vertex.col >> 24 for vertex in imgui.get_window_draw_list().vtx_buffer}
+
+    ui.draw(alphas)  # The first ImGui frame draws less than the following ones.
+
+    assert (dimmed in ui.draw(alphas)) is not has_image
+
+
+def test_drawing_colors_stand_out_from_the_active_colormap(
+    ui, overlapping_images_viewer
+):
+    viewer = overlapping_images_viewer
+    viewer.UI_window = _window()
+    image = viewer.active_image
+    viewer.set_roi_drawing(True)
+    assert viewer.window._stroke_color[:3] == (1, 1, 0)
+
+    image._apply_colormap("Hot")
+    ui.draw(viewer.draw_ui)
+    viewer._show_roi_preview(np.array([[0.0, 0, 0], [1, 0, 0]]))
+
+    stroke = viewer.window._stroke_color[:3]
+    npt.assert_allclose(viewer._roi_preview.geometry.colors.data[0][:3], stroke)
+    assert np.linalg.norm(image.display_colors - stroke, axis=1).min() > 0.4
+
+
+def test_drawing_color_follows_the_rgb_intensity_range(ui, tmp_path):
+    yellow = np.zeros((*SHAPE, 3), dtype=np.float32)
+    yellow[..., :2] = 1
+    viewer = skyline(
+        visualizer_type="stealth",
+        images=[(yellow, AFFINE, "rgb.nii.gz")],
+        rgb=True,
+        out_dir=str(tmp_path),
+    )
+    viewer.UI_window = _window()
+    viewer.set_roi_drawing(True)
+    assert viewer.window._stroke_color[:3] != (1, 1, 0)
+
+    # A wider range darkens the voxels, so yellow stands out again.
+    viewer.active_image.value_range = (0, 10)
+    ui.draw(viewer.draw_ui)
+
+    assert viewer.window._stroke_color[:3] == (1, 1, 0)
+
+
+def test_drawn_roi_color_avoids_the_image_colors(tmp_path):
+    first_choice = next(distinguishable_colormap())
+    volume = np.full((*SHAPE, 3), first_choice, dtype=np.float32)
+    viewer = skyline(
+        visualizer_type="stealth",
+        images=[(volume, AFFINE, "rgb.nii.gz")],
+        rgb=True,
+        out_dir=str(tmp_path),
+    )
+    mask = np.zeros(SHAPE, dtype=np.uint8)
+    mask[2:5, 2:5, 3] = 1
+
+    viewer._add_drawn_roi(viewer.active_image, mask, np.zeros((3, 3)))
+
+    color = viewer._roi_visualizations[0].color
+    assert np.linalg.norm(color[:3] - first_choice) > 0.4
 
 
 def test_ui_manager_registers_windows_by_name(ui):

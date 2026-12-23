@@ -293,6 +293,17 @@ class Visualization:
             return "sh_glyph"
         return None
 
+    @property
+    def header_color(self):
+        """Color of the square identifying this layer in its sidebar header.
+
+        Returns
+        -------
+        array-like or None
+            RGB(A) color in ``[0, 1]``, or None for no square.
+        """
+        return None
+
     def renderer(self, is_open, *, group_visible=True):
         """Draw the sidebar header and optional widget body for this layer.
 
@@ -326,6 +337,7 @@ class Visualization:
             is_visible=effective_visible,
             info=self._info,
             type=viz_type,
+            swatch_color=self.header_color,
         )
 
         should_enable_group = False

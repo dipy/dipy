@@ -63,11 +63,11 @@ def _set_last_dir(path):
 
     Parameters
     ----------
-    path : str or pathlib.Path
-        Selected file path returned by the file dialog.
+    path : str, pathlib.Path or list of str
+        The path from a save dialog, or the paths from an open one.
     """
     global _LAST_DIR
-    _LAST_DIR = Path(path).parent
+    _LAST_DIR = Path(path[0] if isinstance(path, list) else path).parent
 
 
 def colors_equal(color_a, color_b):
@@ -187,7 +187,7 @@ def render_file_dialog(
                 callback(shm_coeffs=selected_files)
             elif type == "buan_pvals":
                 callback(selected_files)
-        _set_last_dir(selected_files[0])
+        _set_last_dir(selected_files)
     if not dialog.result() and dialog.kill() and callback is not None:
         if type == "buan_pvals":
             callback(None)
@@ -525,6 +525,7 @@ def render_section_header(
     info=None,
     show_close=True,
     show_info=True,
+    swatch_color=None,
 ):
     """Draw a custom section header with a toggle arrow.
 
@@ -551,6 +552,8 @@ def render_section_header(
         Whether to show the close/remove button.
     show_info : bool, optional
         Whether to show the info button.
+    swatch_color : array-like, shape (3,) or (4,), optional
+        RGB color in ``[0, 1]`` of a square drawn before the visibility toggle.
 
     Returns
     -------
@@ -619,6 +622,8 @@ def render_section_header(
     show_icon_size = imgui.calc_text_size(show_icon)
     arrow_icon_size = imgui.calc_text_size(arrow_icon)
     icon_size_x = show_icon_size.x + arrow_icon_size.x + (padding_x * 2)
+    if swatch_color is not None:
+        icon_size_x += arrow_icon_size.y + padding_x
     if show_close:
         icon_size_x += close_icon_size.x + padding_x
     if show_info:
@@ -651,6 +656,15 @@ def render_section_header(
 
     pos_x = end[0] - icon_size.x
     pos_y = start.y + (height - icon_size.y) * 0.6
+
+    if swatch_color is not None:
+        side = arrow_icon_size.y
+        draw_list.add_rect_filled(
+            (pos_x, pos_y),
+            (pos_x + side, pos_y + side),
+            imgui.get_color_u32(imgui.ImVec4(*map(float, swatch_color[:3]), 1.0)),
+        )
+        pos_x += side + padding_x
 
     show_icon_min, show_icon_max = _calculate_hit_box((pos_x, pos_y), show_icon_size)
     show_icon_hovered = imgui.is_mouse_hovering_rect(show_icon_min, show_icon_max)
