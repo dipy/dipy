@@ -14,6 +14,12 @@
      -
      - bundle_file_formats_example
      - Rheault, F. (2019). Bundles for tractography file format testing and example (Version 1.0) [Data set]. Zenodo. https://doi.org/10.5281/zenodo.3352379
+   * - BOLD5000 fMRI and spin-echo fieldmap
+     - Human
+     - 3-volume gradient-echo BOLD EPI (PA) and matched opposite-PE (AP and PA) spin-echo fieldmaps (2 mm isotropic) with BIDS JSON sidecars (OpenNeuro ds001499, sub-CSI1, ses-01)
+     - Siemens Verio 3 T
+     - bold5000_fmri
+     - Chang, N., Pyles, J.A., Marcus, A., Gupta, A., Tarr, M.J., and Aminoff, E.M. (2019). BOLD5000, a public fMRI dataset while viewing 5000 visual images. Scientific Data 6, 49. doi:10.1038/s41597-019-0052-3
    * - CENIR HCP-like dataset
      -
      - Multi-shell data: b-vals: [200, 400, 1000, 2000, 3000] (s/mm^2); [20, 20, 202, 204, 206] gradient directions; Corrected for Eddy currents

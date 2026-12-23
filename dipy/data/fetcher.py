@@ -2150,6 +2150,44 @@ fetch_qtab_dwi = _make_fetcher(
     data_size="36 MB",
 )
 
+fetch_bold5000_fmri = _make_fetcher(
+    "fetch_bold5000_fmri",
+    dipy_home / "bold5000_fmri",
+    "https://s3.amazonaws.com/openneuro.org/ds001499/sub-CSI1/ses-01/fmap/",
+    [
+        "sub-CSI1_ses-01_acq-PA_epi.nii.gz",
+        "sub-CSI1_ses-01_acq-PA_epi.json",
+        "sub-CSI1_ses-01_acq-spinechopf68_dir-AP_epi.nii.gz",
+        "sub-CSI1_ses-01_acq-spinechopf68_dir-AP_epi.json",
+        "sub-CSI1_ses-01_acq-spinechopf68_dir-PA_epi.nii.gz",
+        "sub-CSI1_ses-01_acq-spinechopf68_dir-PA_epi.json",
+    ],
+    [
+        Path("sub-CSI1_ses-01_acq-PA_epi.nii.gz"),
+        Path("sub-CSI1_ses-01_acq-PA_epi.json"),
+        Path("sub-CSI1_ses-01_acq-spinechopf68_dir-AP_epi.nii.gz"),
+        Path("sub-CSI1_ses-01_acq-spinechopf68_dir-AP_epi.json"),
+        Path("sub-CSI1_ses-01_acq-spinechopf68_dir-PA_epi.nii.gz"),
+        Path("sub-CSI1_ses-01_acq-spinechopf68_dir-PA_epi.json"),
+    ],
+    md5_list=[
+        "bb099958e80759eb8dc3bb729baeebb2",
+        "04ef21d4d13404b14db78ff0fa8f0eff",
+        "1deccfecc62233921406f45750821ce9",
+        "ca1f9b1b5aea43cc92dd6cf5416b55ea",
+        "d7a8a20439000f270f45551ecc3f1c79",
+        "6ed1dda0b2744f2c8419f99b035c0334",
+    ],
+    doc=(
+        "Download a 3-volume gradient-echo BOLD EPI scan (PA) and matched "
+        "opposite phase-encoding (AP and PA) spin-echo fieldmaps (2 mm "
+        "isotropic) with BIDS JSON sidecars from subject sub-CSI1 (ses-01) "
+        "of the BOLD5000 dataset (OpenNeuro ds001499, CC0). See Chang et al., "
+        "Scientific Data 6, 49 (2019)."
+    ),
+    data_size="7.5 MB",
+)
+
 
 def fetch_disco_dataset(*, include_optional=False):
     """Download All DISCO datasets.
@@ -2198,6 +2236,9 @@ def get_fnames(*, name="small_64D", include_optional=False):
           (400 parcels, 7 networks, 1mm resolution)
         - 'qtab_dwi' opposite phase-encoding (AP and PA) multi-shell DWI pair
           from OpenNeuro ds004146 (QTAB sub-0001, ses-01, run-01)
+        - 'bold5000_fmri' 3-volume BOLD EPI (PA) and opposite-PE (AP and PA)
+          spin-echo fieldmaps from OpenNeuro ds001499 (BOLD5000 sub-CSI1,
+          ses-01)
     include_optional : bool, optional
         If True, include optional datasets.
 
@@ -2509,6 +2550,16 @@ def get_fnames(*, name="small_64D", include_optional=False):
         pa_bval = Path(folder) / "sub-0001_ses-01_dir-PA_run-01_dwi.bval"
         pa_bvec = Path(folder) / "sub-0001_ses-01_dir-PA_run-01_dwi.bvec"
         return ap_nii, ap_bval, ap_bvec, pa_nii, pa_bval, pa_bvec
+    if name == "bold5000_fmri":
+        _, folder = fetch_bold5000_fmri()
+        bold_nii = Path(folder) / "sub-CSI1_ses-01_acq-PA_epi.nii.gz"
+        fmap_ap_nii = (
+            Path(folder) / "sub-CSI1_ses-01_acq-spinechopf68_dir-AP_epi.nii.gz"
+        )
+        fmap_pa_nii = (
+            Path(folder) / "sub-CSI1_ses-01_acq-spinechopf68_dir-PA_epi.nii.gz"
+        )
+        return bold_nii, fmap_ap_nii, fmap_pa_nii
 
 
 def read_qtdMRI_test_retest_2subjects():

@@ -13,6 +13,7 @@ from dipy.core.sphere import HemiSphere, Sphere
 from dipy.data.fetcher import (
     fetch_30_bundle_atlas_hcp842,
     fetch_atlas_schaefer_2018,
+    fetch_bold5000_fmri,
     fetch_bundle_atlas_hcp842,
     fetch_bundle_fa_hcp,
     fetch_bundle_warp_dataset,
@@ -90,6 +91,7 @@ from dipy.utils.deprecator import warning_for_keywords
 __all__ = [
     "fetch_30_bundle_atlas_hcp842",
     "fetch_atlas_schaefer_2018",
+    "fetch_bold5000_fmri",
     "fetch_bundle_atlas_hcp842",
     "fetch_bundle_fa_hcp",
     "fetch_bundle_warp_dataset",
