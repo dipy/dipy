@@ -27,25 +27,36 @@ The Skyline window
 ------------------
 
 Every command in this tutorial opens the same window: the 3D scene on the
-right and a control panel on the left. The top of the panel has three buttons:
+right and a control panel on the left. The top of the panel has the **Open**
+button and a row of icons; hover an icon to see its name:
 
-* **Add Visualization** opens a menu to load *3D/4D Images*, *Peaks*, *ODFs*,
-  *Surfaces*, *Tractograms* or *ROIs* through a file dialog. For *ODFs*, pick
-  the *Input SH basis* before *Select files...*.
-* **Change Background Color** sets the scene background.
-* **Take Snapshot** saves the current view as a PNG file.
+* **Open** opens a menu to load *Images*, *Tractograms*, *Peaks*, *ODFs*,
+  *ROIs* or *Surfaces* through a file dialog. For *ODFs*, pick the *Input SH
+  basis* before *Select files...*.
+* **Draw ROI** turns the pointer into a pencil: hold the left mouse button and
+  outline a region on an image slice. Press ``Esc`` or *Done* to stop.
+* **Snapshot** saves the current view as a PNG file.
+* **Background** sets the color behind the scene.
+* **Hide panel**, or the ``Tab`` key, gives the whole window to the scene. The
+  arrows in the corner, or ``Tab`` again, bring the panel back.
 
-Below them, the **Global Slices** block moves the X, Y and Z slices of every
-dataset whose *Synchronize Slices* toggle is on, and the toggle next to each
-axis shows or hides that axis for all datasets at once. The dataset that
-defines the slice coordinates is shown as *Reference*.
+Below them, **Slices** moves the sagittal (X), coronal (Y) and axial (Z) slices
+of every layer whose *Synchronize slices* toggle is on. Drag a slider, scroll
+over it to move one slice at a time, or click its value to type a position. The
+eye of each axis shows or hides that axis for all layers at once, and
+clicking the name of a slice turns the camera to face it, with left on the left.
+Hover the name to see which layer defines the slice coordinates.
 
-Loaded datasets are grouped as *Images*, *Tractograms*, *Peaks*, *ODFs*,
-*ROIs* and *Surfaces*. Each group can be collapsed or hidden, and each dataset
-opens its own controls and can be removed from the scene.
+Below, the layer list shows what is loaded. The icon next to each name tells the
+kind of layer, as in the *Open* menu, in the colors that layer has in the scene;
+hover it to read the kind. The eye shows or hides the layer. Several layers
+of the same kind are grouped under a heading, such as *Images*, that collapses
+or hides them together. Click a layer to see its settings below the list; less
+used settings are under *More*. The bin next to the name removes the layer from
+the scene.
 
-You can also start with an empty window and load everything from the menu,
-which opens automatically. ::
+You can also start with an empty window, which lists the kinds of files you can
+open. ::
 
   dipy_skyline
 
@@ -130,15 +141,15 @@ Let's load the T1 and T2 templates together.
 
 Skyline reads ``.nii`` and ``.nii.gz`` images. Each image has these controls:
 
-* *Synchronize Slices* links the image to the Global Slices.
-* *Opacity* and the *Slice* sliders for the X, Y and Z planes, each with a
-  visibility toggle. The *Slice* sliders appear only while *Synchronize Slices*
-  is off.
-* *Intensities* sets the displayed intensity range by percentiles.
+* *Voxel* and *Intensity* read the voxel you click in the scene.
+* *Opacity*.
+* *Intensity range* sets the displayed intensity range by percentiles.
 * *Colormap* picks one of Gray, Inferno, Magma, Plasma, Viridis, Cool, Hot,
   Bone, Copper, Pink, Spring, Summer, Autumn, Winter, Jet, Cividis, Distinct
   or Divergent.
-* *Interpolation* switches between Linear and Nearest.
+* Under *More*, *Interpolation* switches between Linear and Nearest, and
+  *Synchronize slices* links the image to the shared slices. While it is off,
+  the image has its own sliders and eyes for the three planes.
 
 Instead of listing files one by one, you can pass a quoted glob pattern or a
 folder. Skyline then loads every matching file and skips the formats it does
@@ -174,7 +185,7 @@ This dataset has a NIfTI file with 160 volumes.
 
   dipy_skyline "\$home/.dipy/stanford_hardi/HARDI150.nii.gz"
 
-For 4D images, the *Directions* slider selects which volume is shown.
+For 4D images, the *Direction* slider selects which volume is shown.
 
 Color images, such as the DEC map that ``dipy_fit_dti`` saves as
 ``rgb.nii.gz``, are shown in RGB automatically when the file uses the NIfTI
@@ -244,21 +255,21 @@ cluster is drawn as its centroid. These options control the clustering:
 * ``--cluster_length_thr`` hides clusters whose average length in mm is below
   this value. By default it is the 25th percentile of the cluster lengths.
 
-The same values can be changed in the tractogram controls (*Threshold*,
-*Size* and *Length*). Click a centroid to select or deselect its cluster,
-then use these keys:
+The same values can be changed in the tractogram settings (*Threshold*, and
+*Min. size* and *Min. length* under *More*). Click a centroid to select or
+deselect its cluster, then use the buttons of the settings or these keys:
 
 * ``e`` expands the selected clusters into their streamlines.
 * ``c`` collapses them back into centroids.
 * ``a`` selects all clusters and ``d`` deselects all.
 * ``h`` hides the deselected clusters and ``s`` shows all clusters again.
 
-The download button in the cluster controls saves the selected clusters as a
-new ``.trx`` tractogram.
+*Save selected streamlines* saves the selected clusters as a new ``.trx``
+tractogram.
 
 Without ``--cluster``, every streamline is drawn. Opening a large tractogram
-this way can be computationally expensive. The *Cluster* toggle in the
-tractogram controls switches between both modes at any time.
+this way can be computationally expensive. The *Group into clusters* toggle in
+the tractogram settings switches between both modes at any time.
 
 **Colors.** By default, streamlines are colored by their local direction. Use
 ``--tract_colors random`` to give each tractogram its own distinguishable
@@ -267,12 +278,12 @@ color, or three numbers between 0 and 1 for a single RGB color. ::
   dipy_skyline ~/.dipy/bundle_atlas_hcp842/Atlas_80_Bundles/bundles/AF_L.trk ~/.dipy/bundle_atlas_hcp842/Atlas_80_Bundles/bundles/CST_L.trk --tract_colors random
   dipy_skyline ~/.dipy/bundle_atlas_hcp842/Atlas_80_Bundles/bundles/AF_L.trk --tract_colors "1 0 0"
 
-The color picker in the tractogram controls changes the color afterwards.
+*Color* in the tractogram settings changes the color afterwards.
 
 **Lines or tubes.** Streamlines are drawn as lines by default, which stays
 fast even for large tractograms. ``--streamlines_as_tubes`` draws them as
-tubes instead. The *Line Type* switch in the tractogram controls changes this
-at any time, and *Opacity* and *Thickness* adjust the lines.
+tubes instead. The *Draw as* switch, under *More* in the tractogram settings,
+changes this at any time, and *Opacity* and *Thickness* adjust the lines.
 
 **Tractograms with anatomy.** The atlas is in MNI space, so it lines up with
 the MNI template. ::
@@ -285,9 +296,9 @@ along its length. ::
 
   dipy_skyline AF_L.trk --buan_pvals AF_L_fa_pvalues.npy
 
-The *Hue*, *Saturation* and *Value* sliders tune the colors. *Upload BUAN P
-values* in the tractogram controls loads a p-values file into a running
-window. See :ref:`buan_flow` for how these files are produced.
+The *Hue*, *Saturation* and *Value* sliders tune the colors. *Color by BUAN
+p-values*, under *More* in the tractogram settings, loads a p-values file into a
+running window. See :ref:`buan_flow` for how these files are produced.
 
 
 -------------------------
@@ -320,9 +331,8 @@ DIPY), ``tournier07`` (MRtrix 0.2) or ``tournier19`` (MRtrix3). ::
 
   dipy_skyline --odfs wm_fod.nii.gz --sh_basis tournier19
 
-Peaks and ODFs have *Synchronize Slices*, *Scale*, *Opacity* and *Slice*
-controls (*Slice* appears only while *Synchronize Slices* is off), so you can
-step through them together with an image such as FA.
+Peaks and ODFs have *Scale*, *Opacity* and *Synchronize slices* controls, so you
+can step through them together with an image such as FA.
 
 
 -----------------------
@@ -377,7 +387,7 @@ the same effect without changing the command, which is convenient on servers
 and in scripts.
 
 ``--bg_color`` sets the background as three numbers between 0 and 1, for
-example ``--bg_color 1 1 1`` for white. In an open window, the *Take Snapshot*
+example ``--bg_color 1 1 1`` for white. In an open window, the *Snapshot*
 button saves the current view.
 
 
