@@ -233,6 +233,11 @@ def test_choose_denoising_method(rng=None):
     npt.assert_equal(
         choose_denoising_method(data=data[..., 0], bvals=None)[0], "nlmeans"
     )
+    method, reason = choose_denoising_method(
+        data=data, bvals=np.r_[np.zeros(15), np.full(25, 1000.0)]
+    )
+    npt.assert_equal(method, "mppca")
+    npt.assert_equal(reason, "25 diffusion-weighted volumes < 30")
     method, reason = choose_denoising_method(data=data, bvals=bvals, method="NLMeans")
     npt.assert_equal(method, "nlmeans")
     npt.assert_equal(reason, "requested in the configuration")

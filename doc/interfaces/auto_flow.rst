@@ -56,8 +56,10 @@ In ``full``, the T1 image is registered rigidly to the mean b0, giving
 ``t1w_dwispace.nii.gz`` and its transform ``t1w_to_dwi_affine.txt``; without
 ``--t1_file`` that stage is skipped and the rest of the pipeline runs as usual.
 A mask given with ``--mask_file`` must be binary and cover at least a quarter
-of the volume. It replaces the output of every stage that computes a brain
-mask, and those stages are skipped. Pipelines with ``dipy_slr`` or
+of the volume, on the grid of the DWI. It replaces the output of every stage
+that computes a brain mask of the diffusion data, and those stages are skipped;
+a stage reading their skull-stripped data reads the data times the mask. The
+brain mask of the T1 image is still computed. Pipelines with ``dipy_slr`` or
 ``dipy_recobundles`` stages download the HCP 30-bundle atlas on their first
 run, unless ``--atlas_tractogram`` and ``--bundle_atlas_dir`` point at another
 atlas.
@@ -212,7 +214,9 @@ registers the T1 image only when one is given::
 
 An optional stage in the middle of a chain can name a ``fallback``: what its
 outputs stand for when it is skipped. The stages after it then run on the
-fallback, as if the stage had been left out, and need not be optional. An
+fallback, as if the stage had been left out, and need not be optional. A
+skipped stage whose fallback reads the output of a stage that broke a hard QC
+rule is not computed either, nor are the stages after it. An
 optional stage can also name, with ``unless``, ``[io]`` entries that make it
 unnecessary: it is skipped when all of them have a value.
 

@@ -841,7 +841,7 @@ def pipeline_config_from_choices(
                 "pam_files": f"${{{method}_fit.out_pam}}",
                 "stopping_files": out_fa,
                 "seeding_files": mask_output,
-                "tracking_method": "eudx",
+                "tracking_method": "deterministic",
             }
         )
 

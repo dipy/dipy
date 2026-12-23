@@ -8,6 +8,7 @@ import numpy as np
 import numpy.testing as npt
 import pytest
 from scipy import ndimage
+from scipy.linalg import polar
 
 from dipy.align.sucor import apply_field, field_compression
 from dipy.align.tests.test_imwarp import get_synthetic_warped_circle
@@ -850,6 +851,14 @@ def test_motion_correction(tmp_path, metric, metric_kwargs):
     )
     npt.assert_(
         not np.allclose(new_bvecs.T[~gtab.b0s_mask], gtab.bvecs[~gtab.b0s_mask])
+    )
+
+    affine_path = motion_correction_flow.last_generated_outputs["out_affine"]
+    affines = np.loadtxt(affine_path).reshape(4, 4, 10)
+    rotations = [polar(affines[:3, :3, i])[0] for i in range(10)]
+    expected = np.array([rot.T @ vec for rot, vec in zip(rotations, gtab.bvecs)])
+    npt.assert_allclose(
+        new_bvecs.T[~gtab.b0s_mask], expected[~gtab.b0s_mask], atol=1e-4
     )
 
 

@@ -132,7 +132,8 @@ def choose_denoising_method(
     b0_threshold : float, optional
         b-value at or below which a volume counts as a b0.
     method : str, optional
-        Requested method. Anything but ``'auto'`` is returned as is.
+        Requested method, case-insensitive. Anything but ``'auto'`` is
+        returned lowercased, without checking that it names a method.
     min_volumes : int, optional
         See :func:`select_denoising_method`.
     min_directions : int, optional
@@ -143,7 +144,9 @@ def choose_denoising_method(
     Returns
     -------
     method : str
-        One of ``'patch2self'``, ``'mppca'`` or ``'nlmeans'``.
+        Lowercased method: for ``'auto'``, one of ``'patch2self'``,
+        ``'mppca'`` or ``'nlmeans'``; otherwise the requested one, such as
+        ``'lpca'``.
     reason : str
         Human readable justification of the choice.
     """

@@ -1105,8 +1105,8 @@ def skyline_files(*, root):
 def _output_items(*, outputs, page_dir):
     """Output list of a stage, with one button opening them all in Skyline.
 
-    Every file Skyline can display is loaded by a single button at the top
-    of the list, in one Skyline window where the viewer switches between
+    Every file Skyline can display, up to ``MAX_LINK_FILES``, is loaded by a
+    single button at the top of the list, in one Skyline window where the viewer switches between
     them; launching it needs the report to be served. Every other file is
     opened by the browser through a plain link.
 
@@ -1141,7 +1141,7 @@ def _output_items(*, outputs, page_dir):
         )
     if not viewable:
         return items
-    viewable = viewable[:MAX_LINK_FILES]
+    total, viewable = len(viewable), viewable[:MAX_LINK_FILES]
     targets = [skyline_key(path=path, page_dir=page_dir) for path in viewable]
     command = skyline_command(paths=[Path(path).absolute() for path in viewable])
     url = skyline_url(paths=viewable)
@@ -1149,11 +1149,12 @@ def _output_items(*, outputs, page_dir):
         f"{json.dumps(targets)}, {json.dumps(command)}, {json.dumps(url)}",
         quote=True,
     )
-    label = (
-        "Open in Skyline"
-        if len(viewable) == 1
-        else f"Open all {len(viewable)} files in Skyline"
-    )
+    if total > len(viewable):
+        label = f"Open the first {len(viewable)} of {total} files in Skyline"
+    elif total == 1:
+        label = "Open in Skyline"
+    else:
+        label = f"Open all {total} files in Skyline"
     button = f'<button class="qc-open" onclick="qcOpen({arguments})">{label}</button>'
     return button + items
 

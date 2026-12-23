@@ -3855,11 +3855,12 @@ class ReconstForceFlow(Workflow):
                 # every voxel, which the multi-voxel fit gathers into an object
                 # array, not None: casting it writes a map of NaN only.
                 if data_arr is None or not np.issubdtype(data_arr.dtype, np.number):
-                    reason = (
-                        "kurtosis needs at least two non-zero b-value shells"
-                        if metric in ("mk", "ak", "rk", "kfa")
-                        else "not computed for this configuration"
-                    )
+                    if metric not in ("mk", "ak", "rk", "kfa"):
+                        reason = "not computed for this configuration"
+                    elif compute_kurtosis:
+                        reason = "kurtosis needs at least two non-zero b-value shells"
+                    else:
+                        reason = "kurtosis needs compute_kurtosis=True"
                     logger.warning(f"Metric '{metric}' not saved: {reason}.")
                     continue
                 save_nifti(out_path, data_arr.astype(np.float32), affine)

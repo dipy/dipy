@@ -223,3 +223,15 @@ def test_non_finite_measures_break_their_rule():
     npt.assert_equal([r["ok"] for r in reversed_scale], [False, False])
     # an empty sequence holds no measure
     npt.assert_equal(results["max_short_fraction"]["ok"], None)
+
+
+def test_eddy_rules_are_tuned_apart_from_the_motion_rules():
+    eddy = QC_RULES["dipy_correct_eddy"]
+    npt.assert_equal(eddy is QC_RULES["dipy_correct_motion"], False)
+    # the eddy-current correction estimates a rigid motion, with no scale
+    npt.assert_equal({"min_scale", "max_scale"} & set(eddy), set())
+    rules = stage_rules(
+        cli="dipy_correct_eddy",
+        config_rules={"dipy_correct_motion": {"max_mean_fd_mm": 9.0}},
+    )
+    npt.assert_equal(rules["max_mean_fd_mm"], eddy["max_mean_fd_mm"])

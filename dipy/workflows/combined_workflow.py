@@ -74,6 +74,7 @@ from dipy.workflows.qc import apply_rules, qc_result, run_stage_qc
 from dipy.workflows.qc_rules import (
     config_rule_errors,
     format_rule,
+    format_rules_toml,
     rule_overrides,
     stage_rules,
 )
@@ -347,6 +348,33 @@ def format_toml_config(config):
             lines.append("")
 
     return "\n".join(lines)
+
+
+def _format_config_with_rules(*, config):
+    """Format a configuration followed by the default rules of its stages.
+
+    Parameters
+    ----------
+    config : dict
+        Pipeline configuration.
+
+    Returns
+    -------
+    str
+        :func:`format_toml_config` text, then the commented-out default
+        rules of the CLIs of its stages whose ``[qc_rules.<cli>]`` table it
+        does not hold, see :func:`~dipy.workflows.qc_rules.format_rules_toml`.
+    """
+    text = format_toml_config(config)
+    tables = config.get("qc_rules", {})
+    rules = format_rules_toml(
+        clis=[
+            stage.get("cli", "")
+            for stage in config.get("pipeline", [])
+            if stage.get("cli", "") not in tables
+        ]
+    )
+    return f"{text}\n{rules}\n" if rules else text
 
 
 # =============================================================================
@@ -1790,11 +1818,11 @@ def _dwi_geometry(*, dwi_path):
     )
 
 
-def _resliced_grid(*, shape, zooms, stage):
-    """Grid and voxel size after a ``dipy_reslice`` stage."""
-    new = stage.get("new_vox_size")
-    if new is None and stage.get("vox_factor"):
-        new = zooms * float(stage["vox_factor"])
+def _resliced_grid(*, shape, zooms, params):
+    """Grid and voxel size after a ``dipy_reslice`` stage run with ``params``."""
+    new = params.get("new_vox_size")
+    if new is None and params.get("vox_factor"):
+        new = zooms * float(params["vox_factor"])
     elif new is None:
         new = [isotropic_voxel_size(tuple(zooms))] * 3
     new = np.broadcast_to(np.asarray(new, dtype=float), (3,))
@@ -1869,7 +1897,11 @@ def estimate_pipeline_disk_usage(*, pipeline_stages, io_config):
     except Exception as exc:
         logger.debug(f"Could not read DWI header for disk estimation: {exc}")
         return 0, []
-    tracking = next((s for s in pipeline_stages if s.get("cli") == "dipy_track"), {})
+    tracking = _stage_run_params(
+        resolved_config=next(
+            (s for s in pipeline_stages if s.get("cli") == "dipy_track"), {}
+        )
+    )
 
     itemized = []
     for stage in pipeline_stages:
@@ -1884,8 +1916,9 @@ def estimate_pipeline_disk_usage(*, pipeline_stages, io_config):
         except Exception as exc:
             logger.debug(f"Could not introspect {cli_name} for disk estimation: {exc}")
             continue
+        params = _stage_run_params(resolved_config=stage)
         if cli_name == "dipy_reslice":
-            grid, zooms = _resliced_grid(shape=grid, zooms=zooms, stage=stage)
+            grid, zooms = _resliced_grid(shape=grid, zooms=zooms, params=params)
 
         kinds = _OUTPUT_KINDS.get(cli_name, {})
         for param_name, param in sig.parameters.items():
@@ -1894,7 +1927,7 @@ def estimate_pipeline_disk_usage(*, pipeline_stages, io_config):
             if param.default is inspect.Parameter.empty:
                 filename = f"{param_name.replace('out_', '', 1)}.nii.gz"
             else:
-                filename = str(stage.get(param_name, param.default))
+                filename = str(params.get(param_name, param.default))
             kind = kinds.get(param_name)
             if kind is None:
                 kind = (
@@ -1973,7 +2006,7 @@ def _write_resolved_config(*, config, config_file_path, out_dir, overwrite):
         os.makedirs(out_dir, exist_ok=True)
 
     with open(target, "w", encoding="utf-8") as f:
-        f.write(format_toml_config(config))
+        f.write(_format_config_with_rules(config=config))
     return target
 
 
@@ -2130,9 +2163,43 @@ def _check_user_mask_grid(*, mask_file, io_config):
         )
 
 
-def _user_mask_on_grid(
-    *, mask_file, stage_name, stage_config, resolved_outputs, io_config
-):
+def _reads_the_dwi(*, pipeline_stages):
+    """Stages whose data traces back to the input DWI.
+
+    Only the ``input_files*`` entries are followed, so that a T1 brain mask,
+    or a mask of a T1 moved to diffusion space, is not taken for a DWI one.
+
+    Parameters
+    ----------
+    pipeline_stages : list of dict
+        Stage configurations from the ``[[pipeline]]`` sections.
+
+    Returns
+    -------
+    set of str
+        Names of the stages whose ``input_files*`` entries lead to ``io.dwi``.
+    """
+    stage_map = {stage["name"]: stage for stage in pipeline_stages}
+    memo = {}
+
+    def reads(name):
+        if name not in memo:
+            memo[name] = False
+            params = _stage_run_params(
+                resolved_config=_stage_inputs(stage=stage_map[name])
+            )
+            data = {k: v for k, v in params.items() if k.startswith("input_files")}
+            memo[name] = any(
+                ref == "io.dwi"
+                or (ref.split(".", 1)[0] in stage_map and reads(ref.split(".", 1)[0]))
+                for ref in _stage_references(stage=data)
+            )
+        return memo[name]
+
+    return {name for name in stage_map if reads(name)}
+
+
+def _user_mask_on_grid(*, mask_file, data_file, stage_name, out_dir):
     """Bring a user-provided mask onto the grid of the data of a mask stage.
 
     The user mask is on the grid of the input DWI; when an earlier stage
@@ -2142,30 +2209,19 @@ def _user_mask_on_grid(
     ----------
     mask_file : str
         Path to the user-provided mask.
+    data_file : str
+        Data the replaced mask stage reads.
     stage_name : str
         Name of the mask stage the user mask replaces.
-    stage_config : dict
-        Configuration of that stage.
-    resolved_outputs : dict
-        Mapping of stage_name -> {output_param -> file_path}.
-    io_config : dict
-        IO configuration.
+    out_dir : str
+        Directory the resampled mask is written to.
 
     Returns
     -------
     str
-        ``mask_file`` when it is already on the grid of the data, or when the
-        input of the stage is not a single file. Otherwise the resampled mask,
-        written to the output directory as ``<mask name>_<stage name>``.
+        ``mask_file`` when it is already on the grid of ``data_file``.
+        Otherwise the resampled mask, ``<mask name>_<stage name>``.
     """
-    params = _stage_run_params(
-        resolved_config=resolve_stage_parameters(
-            stage_config, resolved_outputs, io_config
-        )
-    )
-    data_file = params.get("input_files")
-    if not isinstance(data_file, (str, os.PathLike)) or not Path(data_file).is_file():
-        return mask_file
     if is_header_compatible(mask_file, data_file):
         return mask_file
 
@@ -2180,7 +2236,7 @@ def _user_mask_on_grid(
         codomain_grid2world=mask_affine,
     ).transform(mask.astype(np.float64), interpolation="nearest")
     name, ext = split_filename_extension(mask_file)
-    out_file = str(Path(io_config.get("out_dir", ".")) / f"{name}_{stage_name}{ext}")
+    out_file = str(Path(out_dir) / f"{name}_{stage_name}{ext}")
     save_nifti(out_file, (on_grid > 0).astype(np.uint8), data_affine)
     logger.info(
         f"Resampled the user-provided mask onto the grid of {data_file}: {out_file}"
@@ -2188,9 +2244,72 @@ def _user_mask_on_grid(
     return out_file
 
 
-def _stages_missing_outputs(*, pipeline_stages, execution_order, start, discovered):
-    """Stages before ``start`` that must run again: a later stage reads an
-    output of theirs that is not on disk.
+def _user_mask_outputs(
+    *, mask_file, stage_name, stage_config, resolved_outputs, io_config, masked
+):
+    """Outputs of a mask stage replaced by a user-provided mask.
+
+    Parameters
+    ----------
+    mask_file : str
+        Path to the user-provided mask.
+    stage_name : str
+        Name of the mask stage the user mask replaces.
+    stage_config : dict
+        Configuration of that stage.
+    resolved_outputs : dict
+        Mapping of stage_name -> {output_param -> file_path}.
+    io_config : dict
+        IO configuration.
+    masked : bool
+        Whether to write the data of the stage times the mask, for a later
+        stage reading its ``out_masked``.
+
+    Returns
+    -------
+    dict
+        ``out_mask``, the user mask on the grid of the data of the stage,
+        and with ``masked`` its ``out_masked``, written to the output
+        directory as ``<data name>_masked_<stage name>``. ``out_mask`` is
+        ``mask_file`` alone when the input of the stage is not a single file.
+    """
+    params = _stage_run_params(
+        resolved_config=resolve_stage_parameters(
+            stage_config, resolved_outputs, io_config
+        )
+    )
+    data_file = params.get("input_files")
+    if not isinstance(data_file, (str, os.PathLike)) or not Path(data_file).is_file():
+        return {"out_mask": mask_file}
+    out_dir = io_config.get("out_dir", ".")
+    outputs = {
+        "out_mask": _user_mask_on_grid(
+            mask_file=mask_file,
+            data_file=data_file,
+            stage_name=stage_name,
+            out_dir=out_dir,
+        )
+    }
+    if masked:
+        data, affine, img = load_nifti(data_file, return_img=True)
+        mask = load_nifti_data(outputs["out_mask"]) > 0
+        name, ext = split_filename_extension(data_file)
+        out_file = str(Path(out_dir) / f"{name}_masked_{stage_name}{ext}")
+        mask = mask.reshape(mask.shape + (1,) * (data.ndim - mask.ndim))
+        save_nifti(out_file, data * mask, affine, hdr=img.header)
+        outputs["out_masked"] = out_file
+    return outputs
+
+
+def _stages_missing_outputs(
+    *, pipeline_stages, execution_order, start, discovered, optional_skips
+):
+    """Stages before ``start`` that must run again for their missing outputs.
+
+    A stage runs again when a later stage reads one of its outputs that is
+    not on disk, transitively: the outputs it reads in turn must be there
+    too. A skipped optional stage never runs; the stages its ``fallback``
+    refers to stand for it.
 
     Parameters
     ----------
@@ -2203,6 +2322,8 @@ def _stages_missing_outputs(*, pipeline_stages, execution_order, start, discover
     discovered : dict
         Mapping of each stage before ``start`` to the outputs found on disk,
         see :func:`discover_stage_outputs`.
+    optional_skips : collection of str
+        Names of the skipped optional stages.
 
     Returns
     -------
@@ -2210,7 +2331,12 @@ def _stages_missing_outputs(*, pipeline_stages, execution_order, start, discover
         Names of the stages to run again, in execution order.
     """
     start_idx = execution_order.index(start)
-    refs = {s["name"]: _stage_references(stage=s) for s in pipeline_stages}
+    refs = {
+        s["name"]: _stage_references(stage={"fallback": s.get("fallback")})
+        if s["name"] in optional_skips
+        else _stage_references(stage=_stage_inputs(stage=s))
+        for s in pipeline_stages
+    }
     readers = set(execution_order[start_idx:])
     rerun = []
     for name in reversed(execution_order[:start_idx]):
@@ -2220,7 +2346,11 @@ def _stages_missing_outputs(*, pipeline_stages, execution_order, start, discover
             for ref in refs[reader]
             if ref.split(".", 1)[0] == name
         }
-        if needed - discovered.get(name, {}).keys():
+        if not needed:
+            continue
+        if name in optional_skips:
+            readers.add(name)
+        elif needed - discovered.get(name, {}).keys():
             rerun.append(name)
             readers.add(name)
     return rerun[::-1]
@@ -2602,9 +2732,59 @@ def execute_semantic_pipeline(
             "--continue_on_error."
         )
 
+    def blocking_origins(*, upstreams):
+        """Stages that broke a hard QC rule and stop a reader of ``upstreams``."""
+        return sorted(
+            {
+                blocked.get(upstream, upstream)
+                for upstream in upstreams
+                if upstream in blocked
+                or (upstream in qc_stops and not continue_on_error)
+            }
+        )
+
+    def block(*, stage_name, origin):
+        """Record a stage not computed since ``origin`` broke a hard QC rule."""
+        blocked[stage_name] = origin
+        reason = (
+            f"Not computed: stage '{origin}' broke its hard QC rule(s) "
+            f"({'; '.join(qc_stops[origin])}). Check its report, or "
+            "force it with the flag --continue_on_error."
+        )
+        logger.warning(f"Stage '{stage_name}' {reason[0].lower()}{reason[1:]}")
+        resolved_outputs.pop(stage_name, None)
+        stage_state[stage_name] = {**stage_state.get(stage_name, {}), "invalid": True}
+        _save_stage_state(out_dir=out_dir, stage_state=stage_state)
+        stages_info.append(
+            {
+                "name": stage_name,
+                "cli": stage_map[stage_name].get("cli"),
+                "duration": 0.0,
+                "success": False,
+                "outputs": {},
+                "skipped": "blocked",
+                "reason": reason,
+                "blocked_by": origin,
+            }
+        )
+        write_qc(record=stages_info[-1])
+
     def skip_optional(*, stage_name):
-        """Record a skipped optional stage, its fallback standing for its outputs."""
+        """Record a skipped optional stage, its fallback standing for its outputs.
+
+        The stages the fallback refers to stand for it, so it is blocked when
+        one of them is.
+        """
         fallback = stage_map[stage_name].get("fallback")
+        origins = blocking_origins(
+            upstreams={
+                ref.split(".", 1)[0]
+                for ref in _stage_references(stage={"fallback": fallback})
+            }
+        )
+        if origins:
+            block(stage_name=stage_name, origin=origins[0])
+            return
         if fallback:
             resolved_outputs[stage_name] = resolve_stage_parameters(
                 fallback, resolved_outputs, io_config, known_stages=stage_names
@@ -2640,6 +2820,7 @@ def execute_semantic_pipeline(
             execution_order=execution_order,
             start=start,
             discovered=discovered_outputs,
+            optional_skips=optional_skips,
         )
         skipped_stages = [s for s in execution_order[:start_idx] if s not in rerun]
 
@@ -2698,42 +2879,33 @@ def execute_semantic_pipeline(
         logger.info(f"Executing stages: {' → '.join(execution_order)}")
         logger.info("")
 
-    # =====================================================================
-    # User-provided mask priority injection
-    # Pre-populate resolved_outputs for any stage that produces out_mask so
-    # those stages are transparently skipped in favour of the user's mask.
-    # This runs AFTER the --start block so it always wins over discovered
-    # outputs as well.
-    # =====================================================================
-
+    # The user mask replaces the DWI mask stages after the --start block, so
+    # that it wins over their outputs found on disk too.
     user_mask_stages = set()
     user_mask = io_config.get("mask")
     if user_mask:
         _check_user_mask_grid(mask_file=user_mask, io_config=io_config)
-        for stage in pipeline_stages:
-            cli_name = stage.get("cli", "")
-            if not cli_name:
-                continue
+        read_refs = set().union(*(_stage_references(stage=s) for s in pipeline_stages))
+        for sname in sorted(_reads_the_dwi(pipeline_stages=pipeline_stages)):
             try:
-                stage_outputs = introspect_workflow_outputs(cli_name)
+                stage_outputs = introspect_workflow_outputs(stage_map[sname]["cli"])
             except Exception:
                 continue
-            if "out_mask" in stage_outputs:
-                sname = stage["name"]
-                mask = user_mask
-                if sname not in execution_order:  # skipped by --start: data on disk
-                    mask = _user_mask_on_grid(
-                        mask_file=user_mask,
-                        stage_name=sname,
-                        stage_config=stage,
-                        resolved_outputs=resolved_outputs,
-                        io_config=io_config,
-                    )
-                resolved_outputs.setdefault(sname, {})["out_mask"] = mask
-                user_mask_stages.add(sname)
-                logger.info(
-                    f"Skipping stage '{sname}' — using user-provided mask: {user_mask}"
+            if "out_mask" not in stage_outputs:
+                continue
+            user_mask_stages.add(sname)
+            if sname not in execution_order:  # skipped by --start: data on disk
+                resolved_outputs[sname] = _user_mask_outputs(
+                    mask_file=user_mask,
+                    stage_name=sname,
+                    stage_config=stage_map[sname],
+                    resolved_outputs=resolved_outputs,
+                    io_config=io_config,
+                    masked=f"{sname}.out_masked" in read_refs,
                 )
+            logger.info(
+                f"Skipping stage '{sname}' — using user-provided mask: {user_mask}"
+            )
 
     executed = set()
 
@@ -2745,14 +2917,22 @@ def execute_semantic_pipeline(
             skip_optional(stage_name=stage_name)
             continue
 
+        origins = blocking_origins(
+            upstreams=dependencies.get(stage_name, set()) | gates.get(stage_name, set())
+        )
+        if origins:
+            block(stage_name=stage_name, origin=origins[0])
+            continue
+
         if stage_name in user_mask_stages:
             # the data of the stage exists only now, e.g. a resliced DWI
-            resolved_outputs[stage_name]["out_mask"] = _user_mask_on_grid(
+            resolved_outputs[stage_name] = _user_mask_outputs(
                 mask_file=user_mask,
                 stage_name=stage_name,
                 stage_config=stage_config,
                 resolved_outputs=resolved_outputs,
                 io_config=io_config,
+                masked=f"{stage_name}.out_masked" in read_refs,
             )
             stages_info.append(
                 {
@@ -2760,49 +2940,11 @@ def execute_semantic_pipeline(
                     "cli": stage_config.get("cli"),
                     "duration": 0.0,
                     "success": True,
-                    "outputs": resolved_outputs.get(stage_name, {}),
+                    "outputs": resolved_outputs[stage_name],
                     "skipped": "user_mask",
                 }
             )
             note_rules(stage_name=stage_name, qc=write_qc(record=stages_info[-1]))
-            continue
-
-        origins = sorted(
-            {
-                blocked.get(upstream, upstream)
-                for upstream in dependencies.get(stage_name, set())
-                | gates.get(stage_name, set())
-                if upstream in blocked
-                or (upstream in qc_stops and not continue_on_error)
-            }
-        )
-        if origins:
-            blocked[stage_name] = origins[0]
-            reason = (
-                f"Not computed: stage '{origins[0]}' broke its hard QC rule(s) "
-                f"({'; '.join(qc_stops[origins[0]])}). Check its report, or "
-                "force it with the flag --continue_on_error."
-            )
-            logger.warning(f"Stage '{stage_name}' {reason[0].lower()}{reason[1:]}")
-            resolved_outputs.pop(stage_name, None)
-            stage_state[stage_name] = {
-                **stage_state.get(stage_name, {}),
-                "invalid": True,
-            }
-            _save_stage_state(out_dir=out_dir, stage_state=stage_state)
-            stages_info.append(
-                {
-                    "name": stage_name,
-                    "cli": stage_config.get("cli"),
-                    "duration": 0.0,
-                    "success": False,
-                    "outputs": {},
-                    "skipped": "blocked",
-                    "reason": reason,
-                    "blocked_by": origins[0],
-                }
-            )
-            write_qc(record=stages_info[-1])
             continue
 
         params_fingerprint = _stage_params_fingerprint(
@@ -2991,7 +3133,7 @@ def _raise_on_qc_stops(*, execution_info, continue_on_error, label=None):
 
     Parameters
     ----------
-    execution_info : dict or None
+    execution_info : dict
         Result of ``execute_semantic_pipeline``.
     continue_on_error : bool
         Whether the run computed the stages depending on a stage that broke
@@ -3004,11 +3146,11 @@ def _raise_on_qc_stops(*, execution_info, continue_on_error, label=None):
     PipelineError
         If a stage broke a hard QC rule and ``continue_on_error`` is False.
     """
-    stops = (execution_info or {}).get("qc_stops") or {}
+    stops = execution_info["qc_stops"]
     if not stops or continue_on_error:
         return
     first = next(iter(stops))
-    blocked = (execution_info or {}).get("blocked") or {}
+    blocked = execution_info["blocked"]
     raise PipelineError(
         f"{label + ': ' if label else ''}stage(s) {', '.join(stops)} broke hard "
         "QC rules"
@@ -3245,7 +3387,7 @@ def _write_pipeline_config(*, config, out_dir, timestamp, pipeline_name):
     config_file = os.path.join(out_dir, f"{timestamp}_{pipeline_name}_pipeline.toml")
 
     with open(config_file, "w", encoding="utf-8") as f:
-        f.write(format_toml_config(config))
+        f.write(_format_config_with_rules(config=config))
 
     logger.info(f"Configuration saved to: {config_file}")
     return config_file
@@ -3380,7 +3522,7 @@ def _write_bids_derivative_links(*, run, deriv_root, execution_info):
         Resolved diffusion acquisition.
     deriv_root : str
         Root of the derivative dataset.
-    execution_info : dict or None
+    execution_info : dict
         Return value of :func:`execute_semantic_pipeline`.
 
     Returns
@@ -3398,7 +3540,7 @@ def _write_bids_derivative_links(*, run, deriv_root, execution_info):
 
     linked = [
         (stage, key, os.fspath(value))
-        for stage in (execution_info or {}).get("stages", [])
+        for stage in execution_info.get("stages", [])
         for key, value in (stage.get("outputs") or {}).items()
         if key in _BIDS_DERIVATIVE_MAP
         and isinstance(value, (str, os.PathLike))
@@ -3407,7 +3549,7 @@ def _write_bids_derivative_links(*, run, deriv_root, execution_info):
     producers = Counter(key for _, key, _ in linked)
     stage_files = {
         os.path.realpath(value)
-        for stage in (execution_info or {}).get("stages", [])
+        for stage in execution_info.get("stages", [])
         for value in (stage.get("outputs") or {}).values()
         if isinstance(value, (str, os.PathLike)) and os.path.isfile(value)
     }
@@ -4822,7 +4964,7 @@ sequence of str or None
                     warnings=[pe_warning] if pe_warning else None,
                 )
 
-                record["report"] = (execution_info or {}).get("report")
+                record["report"] = execution_info["report"]
 
                 if not dry_run:
                     try:

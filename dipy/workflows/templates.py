@@ -298,7 +298,7 @@ cli = "dipy_track"
 pam_files = "${csd_fit.out_pam}"
 stopping_files = "${dti_fit.out_fa}"
 seeding_files = "${brain_mask.out_mask}"
-tracking_method = "eudx"
+tracking_method = "deterministic"
 seed_density = 2
 step_size = 0.5
 """)
@@ -500,7 +500,7 @@ cli = "dipy_track"
 pam_files = "${force_fit.out_pam}"
 stopping_files = "${force_fit.out_fa}"
 seeding_files = "${brain_mask.out_mask}"
-tracking_method = "eudx"
+tracking_method = "deterministic"
 seed_density = 2
 
 # Registration (SLR)

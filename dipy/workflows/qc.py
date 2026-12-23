@@ -22,6 +22,7 @@ import nibabel as nib
 import numpy as np
 from scipy import ndimage
 from scipy.linalg import polar
+from scipy.stats import median_abs_deviation
 import trx.trx_file_memmap as tmm
 
 from dipy.align.bundlemin import distance_matrix_mdf
@@ -33,7 +34,8 @@ from dipy.core.gradients import (
     reorient_bvecs,
     unique_bvals_tolerance,
 )
-from dipy.io.bids import _read_json, read_sidecar, split_extension
+from dipy.core.sphere import remove_similar_vertices
+from dipy.io.bids import read_sidecar
 from dipy.io.gradients import read_bvals_bvecs
 from dipy.io.image import load_nifti
 from dipy.io.streamline import load_tractogram
@@ -75,6 +77,7 @@ QC_THRESHOLDS = {
     "min_bundle_streamlines": 10,
     "motion_rotation_deg": 2.0,
     "motion_mean_fd_mm": 0.5,
+    "eddy_mean_fd_mm": 1.0,
     "motion_volume_fd_mm": 0.5,
     "volume_outlier_fraction": 0.03,
     "volume_outlier_ratio": 3.0,
@@ -254,8 +257,10 @@ def flat_face_fraction(*, mask):
     float
         Largest number of voxels leaving the mask between two consecutive
         slices along an axis, the field of view edges included, over the
-        largest cross-section along that axis; 0 for an empty mask. About
-        0.05 to 0.15 for a brain, 1 for a mask cut through its widest part.
+        largest cross-section along that axis; 0 for an empty mask and 1 for
+        a mask cut through its widest part. A brain gives lower values at
+        finer resolutions, whose slices are thinner: about 0.13 at 1.5 mm and
+        0.02 at 0.5 mm.
     """
     largest = 0.0
     for axis in range(3):
@@ -537,7 +542,10 @@ def _load_volume(*, path, volumes=None):
     if volumes is None or img.ndim == 3:
         data = np.asarray(img.dataobj, dtype=np.float32)
     else:
-        data = np.asanyarray(img.dataobj)[..., list(volumes)].astype(np.float32)
+        data = np.stack(
+            [np.asarray(img.dataobj[..., i], dtype=np.float32) for i in volumes],
+            axis=-1,
+        )
     ornt = nib.orientations.io_orientation(img.affine)
     affine = img.affine @ nib.orientations.inv_ornt_aff(ornt, img.shape[:3])
     return nib.orientations.apply_orientation(data, ornt), affine
@@ -637,12 +645,34 @@ def _b0_indices(*, bvals, n_volumes, threshold=B0_THRESHOLD):
 
 
 def _mean_b0(*, path, bvals, b0_threshold=B0_THRESHOLD):
-    """Mean b0 volume of a 3D/4D NIfTI file, read volume by volume."""
+    """Mean of the b0 volumes of a NIfTI file, reoriented to RAS.
+
+    Only the b0 volumes are read. A 3D file is returned as is; the first
+    volume stands in for the b0s when ``bvals`` is missing, does not match
+    the number of volumes or holds no b0.
+
+    Parameters
+    ----------
+    path : str
+        3D or 4D NIfTI file, or anything accepted by ``_first_path``.
+    bvals : ndarray or None
+        b-values, one per volume.
+    b0_threshold : float, optional
+        b-value at or below which a volume counts as a b0.
+
+    Returns
+    -------
+    volume : ndarray
+        RAS-oriented mean b0, as float32.
+    affine : ndarray
+        Matching 4x4 affine.
+    """
     img = nib.load(_first_path(value=path))
     if img.ndim == 3:
-        return _load_volume(path=path)[0]
+        return _load_volume(path=path)
     idx = _b0_indices(bvals=bvals, n_volumes=img.shape[3], threshold=b0_threshold)
-    return _load_volume(path=path, volumes=idx)[0].mean(axis=-1)
+    data, affine = _load_volume(path=path, volumes=idx)
+    return data.mean(axis=-1), affine
 
 
 def _load_mask(*, path):
@@ -1138,8 +1168,8 @@ def _nonfinite_metric(*, path):
 def _before_after(*, before_path, after_path, inputs, io_config, ssim_min):
     """Shared before/after comparison on the mean b0 of two DWI files."""
     bvals, b0_threshold = _bvals(inputs=inputs, io_config=io_config)
-    before = _mean_b0(path=before_path, bvals=bvals, b0_threshold=b0_threshold)
-    after = _mean_b0(path=after_path, bvals=bvals, b0_threshold=b0_threshold)
+    before = _mean_b0(path=before_path, bvals=bvals, b0_threshold=b0_threshold)[0]
+    after = _mean_b0(path=after_path, bvals=bvals, b0_threshold=b0_threshold)[0]
     mask = foreground_mask(volume=before)
     ssim = ssim_3d(a=before, b=after, mask=mask)
     metrics = [
@@ -1166,6 +1196,9 @@ def _denoising_method(*, inputs):
     Only the stage's own b-values are used, as ``dipy_denoise`` does, so
     that the choice matches the one of the run.
     """
+    method = str(inputs.get("method", "auto"))
+    if method.lower() != "auto":
+        return choose_denoising_method(data=None, bvals=None, method=method)
     data, _ = load_nifti(_first_path(value=inputs["input_files"]))
     bval_path = _first_path(value=inputs.get("bvalues_files") or "")
     bvals = read_bvals_bvecs(bval_path, None)[0] if bval_path else None
@@ -1176,9 +1209,7 @@ def _denoising_method(*, inputs):
         for k in ("min_volumes", "min_directions", "min_snr", "b0_threshold")
         if k in inputs
     }
-    return choose_denoising_method(
-        data=data, bvals=bvals, method=str(inputs.get("method", "auto")), **options
-    )
+    return choose_denoising_method(data=data, bvals=bvals, method=method, **options)
 
 
 def qc_denoise(*, outputs, inputs, io_config, method=None):
@@ -1300,10 +1331,10 @@ def qc_bias_correction(*, outputs, inputs, io_config):
     bvals, b0_threshold = _bvals(inputs=inputs, io_config=io_config)
     before = _mean_b0(
         path=inputs["input_files"], bvals=bvals, b0_threshold=b0_threshold
-    )
+    )[0]
     after = _mean_b0(
         path=outputs["out_corrected"], bvals=bvals, b0_threshold=b0_threshold
-    )
+    )[0]
     mask = foreground_mask(volume=before)
     cv_before = float(np.std(before[mask]) / np.mean(before[mask]))
     cv_after = float(np.std(after[mask]) / np.mean(after[mask]))
@@ -1412,12 +1443,12 @@ def qc_reslice(*, outputs, inputs, io_config):
                     path=inputs["input_files"],
                     bvals=bvals,
                     b0_threshold=b0_threshold,
-                ),
+                )[0],
                 _mean_b0(
                     path=outputs["out_resliced"],
                     bvals=bvals,
                     b0_threshold=b0_threshold,
-                ),
+                )[0],
             ],
             labels=["before", "after"],
         )
@@ -1594,7 +1625,7 @@ def qc_brain_mask(*, outputs, inputs, io_config, cli="dipy_brain_mask"):
                     path=inputs["input_files"],
                     bvals=bvals,
                     b0_threshold=b0_threshold,
-                )
+                )[0]
             ],
             labels=[background],
             overlay=mask,
@@ -1705,6 +1736,30 @@ def _scatter(*, values, mask):
     return volume
 
 
+def _ras_components(*, vectors, path):
+    """Vector components of the voxel axes of ``path`` reordered to RAS.
+
+    ``_load_volume`` reorders the voxels of a volume, not the components
+    of the vectors it holds, which stay along the stored voxel axes.
+
+    Parameters
+    ----------
+    vectors : ndarray
+        Vectors, the last axis holding one component per voxel axis.
+    path : str or list of str
+        Image whose voxel axes the components follow.
+
+    Returns
+    -------
+    ndarray
+        Vectors whose last axis holds the R, A and S components.
+    """
+    ornt = nib.orientations.io_orientation(nib.load(_first_path(value=path)).affine)
+    ras = np.empty_like(vectors)
+    ras[..., ornt[:, 0].astype(int)] = vectors * ornt[:, 1]
+    return ras
+
+
 def _corpus_callosum(*, rgb, mask):
     """Corpus callosum: left-right fibers in the middle of the brain.
 
@@ -1771,7 +1826,7 @@ def _cc_snr_metrics(*, signal, bvals, bvecs, b0_threshold, shell_tol=100):
         return []
     b0 = _b0_indices(bvals=bvals, n_volumes=signal.shape[1], threshold=b0_threshold)
     mean_b0 = signal[:, b0].mean(axis=1)
-    sigma = 1.4826 * float(np.median(np.abs(mean_b0 - np.median(mean_b0))))
+    sigma = float(median_abs_deviation(mean_b0, scale="normal"))
     if not sigma > 0:
         return []
     snr_b0 = float(mean_b0.mean()) / sigma
@@ -1854,6 +1909,7 @@ def qc_dti(*, outputs, inputs, io_config):
     if _is_nifti(path=fa_path) and _is_nifti(path=evecs_path):
         fa = np.clip(np.nan_to_num(_load_volume(path=fa_path)[0]), 0, 1) * mask
         rgb = color_fa(fa, _load_volume(path=evecs_path)[0])
+        rgb = np.abs(_ras_components(vectors=rgb, path=evecs_path))
         bright = np.percentile(rgb.max(-1)[mask], 95) if mask.any() else 1.0
         figures.append(
             _mosaic(
@@ -1872,7 +1928,7 @@ def qc_dti(*, outputs, inputs, io_config):
         metrics += _cc_snr_metrics(
             signal=measured[cc[mask]],
             bvals=bvals,
-            bvecs=bvecs,
+            bvecs=_ras_components(vectors=bvecs, path=inputs["input_files"]),
             b0_threshold=b0_threshold,
         )
     evals = _load_volume(path=evals_path)[0][mask]
@@ -1966,7 +2022,7 @@ def _volume_outliers(
     for shell in unique_bvals_tolerance(bvals[dwi], tol=shell_tol):
         idx = get_bval_indices(bvals, shell, tol=shell_tol)
         spread = residual[:, idx]
-        sigma = 1.4826 * float(np.median(np.abs(spread - np.median(spread))))
+        sigma = float(median_abs_deviation(spread, axis=None, scale="normal"))
         if not sigma > 0:
             continue
         fraction[idx] = np.mean(np.abs(spread) > 3 * sigma, axis=0)
@@ -2041,8 +2097,8 @@ def qc_force(*, outputs, inputs, io_config):
     outputs : dict
         Stage outputs, ``out_<param> -> path``; reads the scalar maps
         (``out_fa``, ``out_md``, ``out_rd``, ``out_mk``, ``out_ak``,
-        ``out_rk``), ``out_uncertainty``, ``out_ambiguity`` and
-        ``out_predicted_signal`` when they exist.
+        ``out_rk``), ``out_uncertainty``, ``out_ambiguity``,
+        ``out_num_fibers`` and ``out_predicted_signal`` when they exist.
     inputs : dict
         Resolved stage parameters; reads ``mask_files``, ``input_files`` and,
         when present, ``bvalues_files`` and ``b0_threshold``.
@@ -2567,7 +2623,9 @@ def _info_files(*, inputs, io_config):
 
 
 def _acquisition_metadata(*, dwi_path, io_config):
-    """JSON sidecar of the DWI: BIDS inheritance when known, else its sibling.
+    """JSON sidecar of the DWI, by BIDS inheritance.
+
+    The walk stops at the BIDS root when known, else at the DWI folder.
 
     Returns
     -------
@@ -2576,29 +2634,32 @@ def _acquisition_metadata(*, dwi_path, io_config):
     metadata : dict
         Acquisition parameters, empty without a sidecar.
     """
-    root = io_config.get("bids_folder")
-    if root:
-        try:
-            sidecar, metadata = read_sidecar(root=root, path=dwi_path)
-        except (OSError, ValueError):
-            sidecar, metadata = None, {}
-        if metadata:
-            return sidecar, metadata
-    stem, _ = split_extension(filename=dwi_path)
-    sidecar = Path(dwi_path).with_name(f"{stem}.json")
-    if not sidecar.is_file():
+    root = io_config.get("bids_folder") or Path(dwi_path).parent
+    try:
+        return read_sidecar(root=root, path=dwi_path)
+    except (OSError, ValueError):
         return None, {}
-    return str(sidecar), _read_json(path=sidecar)
 
 
-def _n_directions(*, bvecs, tol_deg=1.0):
-    """Distinct gradient directions, antipodal pairs counted once."""
-    kept = []
-    limit = np.cos(np.radians(tol_deg))
-    for v in bvecs:
-        if all(abs(float(v @ k)) < limit for k in kept):
-            kept.append(v)
-    return len(kept)
+def _trace_volumes(*, bvals, bvecs, b0_threshold):
+    """Trace-weighted volumes: diffusion weighting without a direction.
+
+    Parameters
+    ----------
+    bvals : ndarray
+        b-values, one per volume.
+    bvecs : ndarray
+        b-vectors, one per volume.
+    b0_threshold : float
+        b-value at or below which a volume counts as a b0.
+
+    Returns
+    -------
+    ndarray of bool
+        Volumes above ``b0_threshold`` with a zero b-vector, such as the
+        trace image GE scanners append to the series.
+    """
+    return (np.asarray(bvals) > b0_threshold) & ~np.any(bvecs, axis=1)
 
 
 def _ndc(*, data, mask, bvals, bvecs, b0_threshold):
@@ -2606,7 +2667,8 @@ def _ndc(*, data, mask, bvals, bvecs, b0_threshold):
 
     The b-vectors are normalized first: DSI schemes scale them by the
     q-space radius, which ``gradient_table`` rejects, while the b-values
-    already carry that radius.
+    already carry that radius. Trace-weighted volumes, which have no
+    direction, are left out.
 
     Parameters
     ----------
@@ -2629,11 +2691,11 @@ def _ndc(*, data, mask, bvals, bvecs, b0_threshold):
         ``None`` when there are fewer than two diffusion-weighted volumes or
         head voxels.
     """
-    weighted = bvals > b0_threshold
     norms = np.linalg.norm(bvecs, axis=1)
-    if np.count_nonzero(weighted & (norms > 0)) < 2:
+    if np.count_nonzero((bvals > b0_threshold) & (norms > 0)) < 2:
         return None
     unit = bvecs / np.where(norms > 0, norms, 1)[:, None]
+    bvals = np.where(norms > 0, bvals, 0)
     gtab = gradient_table(bvals, bvecs=unit, b0_threshold=b0_threshold)
     if np.count_nonzero(mask) < 2:
         return None
@@ -2641,7 +2703,7 @@ def _ndc(*, data, mask, bvals, bvecs, b0_threshold):
         return float(neighboring_dwi_correlation(data, gtab, mask=mask))
 
 
-def _slice_outliers(*, data, mask, bvals, shell_tol, axis):
+def _slice_outliers(*, data, mask, bvals, shell_tol, axis, excluded):
     """Slices whose mean signal departs from the other volumes of the shell.
 
     Within a shell, the mean signal of a slice barely changes from one
@@ -2665,6 +2727,8 @@ def _slice_outliers(*, data, mask, bvals, shell_tol, axis):
         b-values closer than this belong to the same shell.
     axis : int
         Voxel axis along which the slices were acquired.
+    excluded : ndarray of bool
+        Volumes left out of their shell, such as trace-weighted ones.
 
     Returns
     -------
@@ -2680,21 +2744,20 @@ def _slice_outliers(*, data, mask, bvals, shell_tol, axis):
     counts = mask.sum(axis=(0, 1))
     slices = np.flatnonzero(counts >= max(20, 0.1 * counts.max()))
     means = (
-        np.einsum(
-            "xyzv,xyz->zv", data[:, :, slices], mask[:, :, slices].astype(data.dtype)
-        )
+        np.einsum("xyzv,xyz->zv", data, mask.astype(data.dtype))[slices]
         / counts[slices, None]
     )
     flagged = np.zeros(means.shape, dtype=bool)
     checked = np.zeros(means.shape[1], dtype=bool)
     for shell in unique_bvals_tolerance(bvals, tol=shell_tol):
         idx = get_bval_indices(bvals, shell, tol=shell_tol)
+        idx = idx[~excluded[idx]]
         if idx.size < 3:
             continue
         checked[idx] = True
         shell_means = means[:, idx]
         median = np.median(shell_means, axis=1, keepdims=True)
-        spread = 1.4826 * np.median(np.abs(shell_means - median), axis=1, keepdims=True)
+        spread = median_abs_deviation(shell_means, axis=1, scale="normal")[:, None]
         with np.errstate(invalid="ignore", divide="ignore"):
             z = np.abs(shell_means - median) / spread
             change = np.abs(shell_means / median - 1)
@@ -2757,7 +2820,12 @@ def _raw_dwi_metrics(*, path, bvals, bvecs, b0_threshold, shell_tol, metadata):
     direction = str(metadata.get("SliceEncodingDirection", "k"))[:1]
     axis = "ijk".index(direction) if direction in ("i", "j", "k") else 2
     slices, flagged, checked = _slice_outliers(
-        data=data, mask=mask, bvals=bvals, shell_tol=shell_tol, axis=axis
+        data=data,
+        mask=mask,
+        bvals=bvals,
+        shell_tol=shell_tol,
+        axis=axis,
+        excluded=_trace_volumes(bvals=bvals, bvecs=bvecs, b0_threshold=b0_threshold),
     )
     if slices.size and checked.any():
         bad = np.flatnonzero(flagged.any(axis=0))
@@ -2801,8 +2869,12 @@ def qc_info(*, outputs, inputs, io_config):
     """Image, gradient scheme and acquisition parameters of the input data.
 
     The same checks as ``dipy_info`` on the DWI, b-values and b-vectors,
-    kept in the report rather than only in the log, plus the acquisition
-    parameters of the JSON sidecar when there is one.
+    kept in the report rather than only in the log, plus the number of
+    distinct gradient directions, the acquisition parameters of the JSON
+    sidecar when there is one and, on the raw DWI, its neighboring DWI
+    correlation (NDC) and the volumes with outlier slices. Trace-weighted
+    volumes, diffusion-weighted without a direction, are counted apart and
+    left out of every other check.
 
     Parameters
     ----------
@@ -2829,6 +2901,9 @@ def qc_info(*, outputs, inputs, io_config):
     bvecs_tol = float(inputs.get("bvecs_tol", 0.01))
     shell_tol = float(inputs.get("bshell_thr", 100))
     metrics, figures, sentences = [], [], []
+    sidecar, metadata = (
+        _acquisition_metadata(dwi_path=dwi, io_config=io_config) if dwi else (None, {})
+    )
 
     n_volumes = None
     if dwi:
@@ -2847,11 +2922,25 @@ def qc_info(*, outputs, inputs, io_config):
             f"voxels ({_fmt(values=zooms)} mm)"
         )
 
-    bvals = None
-    if bval_path:
-        bvals = read_bvals_bvecs(bval_path, None)[0]
-        shells = unique_bvals_tolerance(bvals, tol=shell_tol)
-        counts = [len(get_bval_indices(bvals, b, tol=shell_tol)) for b in shells]
+    bvals = read_bvals_bvecs(bval_path, None)[0] if bval_path else None
+    bvecs = (
+        np.asarray(read_bvals_bvecs(None, bvec_path)[1], dtype=float)
+        if bvec_path
+        else None
+    )
+    paired = bvals is not None and bvecs is not None and len(bvals) == len(bvecs)
+    trace = (
+        _trace_volumes(bvals=bvals, bvecs=bvecs, b0_threshold=b0_threshold)
+        if paired
+        else np.zeros(0 if bvals is None else len(bvals), dtype=bool)
+    )
+    n_trace = int(trace.sum())
+
+    if bvals is not None:
+        shells = unique_bvals_tolerance(bvals[~trace], tol=shell_tol)
+        counts = [
+            len(get_bval_indices(bvals[~trace], b, tol=shell_tol)) for b in shells
+        ]
         n_b0 = int(np.sum(bvals <= b0_threshold))
         layout = ", ".join(f"b={b:g} × {c}" for b, c in zip(shells, counts))
         metrics += [
@@ -2881,20 +2970,36 @@ def qc_info(*, outputs, inputs, io_config):
                 "signal of every model.",
             ),
         ]
-        sentences.append(
-            f"{n_b0} b0 and {len(bvals) - n_b0} diffusion-weighted ({layout})"
-        )
+        n_dwi = len(bvals) - n_b0 - n_trace
+        if n_trace:
+            metrics.append(
+                _metric(
+                    name="Trace-weighted volumes",
+                    value=n_trace,
+                    help="Diffusion-weighted volumes without a gradient "
+                    "direction: the average over directions that GE scanners "
+                    "append to the series. They are left out of the other "
+                    "checks.",
+                    measures={"trace_volumes": n_trace},
+                )
+            )
+            sentences.append(
+                f"{n_b0} b0, {n_dwi} diffusion-weighted and {n_trace} "
+                f"trace-weighted ({layout})"
+            )
+        else:
+            sentences.append(f"{n_b0} b0 and {n_dwi} diffusion-weighted ({layout})")
 
-    if bvec_path:
-        bvecs = np.asarray(read_bvals_bvecs(None, bvec_path)[1], dtype=float)
+    if bvecs is not None:
         norms = np.linalg.norm(bvecs, axis=1)
-        weighted = (
-            bvals > b0_threshold
-            if bvals is not None and len(bvals) == len(bvecs)
-            else norms > 0
-        )
+        weighted = (bvals > b0_threshold) & ~trace if paired else norms > 0
         non_unit = int(np.sum(np.abs(norms[weighted] - 1) > bvecs_tol))
-        n_dirs = _n_directions(bvecs=bvecs[weighted] / norms[weighted, None])
+        directions = bvecs[weighted & (norms > 0)] / norms[weighted & (norms > 0), None]
+        n_dirs = (
+            len(remove_similar_vertices(np.ascontiguousarray(directions), theta=1.0))
+            if len(directions)
+            else 0
+        )
         metrics += [
             _metric(
                 name="b-vectors",
@@ -2933,11 +3038,11 @@ def qc_info(*, outputs, inputs, io_config):
                 bvecs=bvecs,
                 b0_threshold=b0_threshold,
                 shell_tol=shell_tol,
-                metadata=_acquisition_metadata(dwi_path=dwi, io_config=io_config)[1],
+                metadata=metadata,
             )
             metrics += raw_metrics
             figures += raw_figures
-        if bvals is not None and len(bvals) == len(bvecs):
+        if paired:
             figures.append(
                 _gradient_figure(
                     title="Gradient scheme",
@@ -2949,7 +3054,6 @@ def qc_info(*, outputs, inputs, io_config):
             )
 
     if dwi:
-        sidecar, metadata = _acquisition_metadata(dwi_path=dwi, io_config=io_config)
         acquired = []
         for key, label, unit, scale in ACQUISITION_FIELDS:
             value = metadata.get(key)
@@ -3072,18 +3176,28 @@ def _bvecs_reoriented_metric(*, affines, inputs, io_config, out_bvecs, grid=None
     ]
 
 
-def qc_motion(*, outputs, inputs, io_config, bvec_file_frame=False):
+def qc_motion(
+    *,
+    outputs,
+    inputs,
+    io_config,
+    bvec_file_frame=False,
+    mean_fd_key="motion_mean_fd_mm",
+):
     """Head motion estimated by the motion correction, in plain terms.
 
-    Every volume is registered to the first one. Its affine also absorbs
-    eddy-current scaling and shear, which are not head motion: the rotation
-    is the rotation of its polar decomposition, and the translation is the
-    displacement of the center of the image grid, which scaling about that
-    center leaves in place. The volume-to-volume movement is
-    summarized by the framewise displacement of Power et al. (2012): the
-    sum of the absolute changes of the three translations and of the three
-    rotations, the latter turned into millimeters on a 50 mm sphere, the
-    size of a head.
+    ``dipy_correct_motion`` registers the b0 volumes to the first b0 and
+    the diffusion-weighted ones to the mean of the registered b0s. Each
+    affine also absorbs eddy-current scaling and shear, which are not head
+    motion and grow with the distance to the magnet isocenter, the world
+    origin. Head motion is therefore its rigid part, the rotation of its
+    polar decomposition and its translation: the rotation, and the
+    displacement this rigid part gives the head centroid, the centroid of
+    the Otsu foreground of the moved mean b0 (the grid center when there is
+    no foreground). The volume-to-volume movement is summarized by the
+    framewise displacement of Power et al. (2012): the sum of the absolute
+    changes of the three translations and of the three rotations, the latter
+    turned into millimeters on a 50 mm sphere, the size of a head.
 
     Parameters
     ----------
@@ -3097,6 +3211,9 @@ def qc_motion(*, outputs, inputs, io_config, bvec_file_frame=False):
     bvec_file_frame : bool, optional
         The b-vectors were rotated in the frame of ``.bvec`` files, on the
         grid of ``out_moved``, rather than in world coordinates.
+    mean_fd_key : str, optional
+        ``QC_THRESHOLDS`` key of the mean framewise displacement above which
+        the motion is flagged.
 
     Returns
     -------
@@ -3116,13 +3233,20 @@ def qc_motion(*, outputs, inputs, io_config, bvec_file_frame=False):
     if _is_nifti(path=moved):
         img = nib.load(moved)
         voxel = float(max(img.header.get_zooms()[:3]))
-        center = nib.affines.apply_affine(img.affine, (np.array(img.shape[:3]) - 1) / 2)
         grid = img.affine if bvec_file_frame else None
+        bvals, b0_threshold = _bvals(inputs=inputs, io_config=io_config)
+        b0, b0_affine = _mean_b0(path=moved, bvals=bvals, b0_threshold=b0_threshold)
+        head = foreground_mask(volume=b0)
+        center = (
+            nib.affines.apply_affine(b0_affine, np.argwhere(head).mean(axis=0))
+            if head.any()
+            else nib.affines.apply_affine(img.affine, (np.array(img.shape[:3]) - 1) / 2)
+        )
     scales = np.array([decompose_matrix(a)[0] for a in affines])
     rigid = np.tile(np.eye(4), (len(affines), 1, 1))
     rigid[:, :3, :3] = [polar(a[:3, :3])[0] for a in affines]
     rotations = np.degrees(np.array([decompose_matrix(r)[2] for r in rigid]))
-    translations = affines[:, :3, :3] @ center + affines[:, :3, 3] - center
+    translations = rigid[:, :3, :3] @ center + affines[:, :3, 3] - center
     steps = np.abs(np.diff(translations, axis=0)).sum(1) + HEAD_RADIUS_MM * np.abs(
         np.radians(np.diff(rotations, axis=0))
     ).sum(1)
@@ -3130,7 +3254,7 @@ def qc_motion(*, outputs, inputs, io_config, bvec_file_frame=False):
     shift = np.linalg.norm(translations, axis=1)
     turn = np.abs(rotations).max(1)
     rot_max = QC_THRESHOLDS["motion_rotation_deg"]
-    fd_mean_max = QC_THRESHOLDS["motion_mean_fd_mm"]
+    fd_mean_max = QC_THRESHOLDS[mean_fd_key]
     fd_max = QC_THRESHOLDS["motion_volume_fd_mm"]
     jumps = np.flatnonzero(displacement > fd_max) if not rounded else np.array([])
     large_fd = QC_THRESHOLDS["motion_large_fd_mm"]
@@ -3174,7 +3298,7 @@ def qc_motion(*, outputs, inputs, io_config, bvec_file_frame=False):
             rule=f"≤ {fd_mean_max:g} mm",
             help="Average movement from one volume to the next, rotations "
             "counted as the motion of a point on a 50 mm sphere (Power et al. "
-            "2012). Under 0.5 mm is usually considered low motion.",
+            f"2012). Under {fd_mean_max:g} mm is considered low motion here.",
             measures={"mean_fd_mm": None if rounded else mean_fd},
         ),
         _metric(
@@ -3275,7 +3399,8 @@ def qc_align(*, outputs, inputs, io_config):
         when present, ``out_affine``.
     inputs : dict
         Resolved stage parameters; reads ``static_image_files`` and
-        ``moving_image_files``.
+        ``moving_image_files``. A moving file named after a T1 (``t1`` in
+        its name) gets a note on the opposite contrasts of a b0 and a T1.
     io_config : dict
         Pipeline ``[io]`` section; unused.
 
@@ -3362,7 +3487,10 @@ def qc_align(*, outputs, inputs, io_config):
             note="The two images have opposite contrasts: fluid is bright on "
             "the b0 and dark on the T1. With a good alignment the green "
             "ventricles and sulci sit exactly in the dark gaps of the magenta "
-            "brain, with no shift along the brain outline.",
+            "brain, with no shift along the brain outline."
+            if "t1" in moving_name.lower()
+            else "With a good alignment the edges of the green and magenta "
+            "images coincide, with no shift along the brain outline.",
         ),
         _mosaic(
             title=f"{static_name} with the tissue boundaries of the aligned "
@@ -3439,7 +3567,10 @@ def qc_eddy(*, outputs, inputs, io_config):
     """Head motion estimated by the eddy-current correction.
 
     The QC of :func:`qc_motion`, on the transforms of ``dipy_correct_eddy``,
-    which rotates the b-vectors in the frame of ``.bvec`` files.
+    which rotates the b-vectors in the frame of ``.bvec`` files. Its mean
+    framewise displacement is flagged above 1 mm rather than 0.5 mm: on
+    clinical data with few volumes, subjects with all bundles found still
+    move 0.5 to 1 mm between volumes.
 
     Parameters
     ----------
@@ -3466,6 +3597,7 @@ def qc_eddy(*, outputs, inputs, io_config):
         inputs=inputs,
         io_config=io_config,
         bvec_file_frame=True,
+        mean_fd_key="eddy_mean_fd_mm",
     )
 
 
