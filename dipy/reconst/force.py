@@ -1264,6 +1264,14 @@ class FORCEModel(ReconstModel):
             params_arrays["ambiguity"] = A
             params_arrays["entropy"] = np.full(n_vox, np.nan, dtype=np.float32)
 
+        b0s = None if self.gtab is None else self.gtab.b0s_mask
+        if b0s is not None and b0s.any():
+            pred = params_arrays["predicted_signal"]
+            scale = np.einsum("ij,ij->i", data2d, pred, dtype=np.float64) / np.maximum(
+                np.einsum("ij,ij->i", pred, pred, dtype=np.float64), EPSILON
+            )
+            params_arrays["s0"] = (scale * pred[:, b0s].mean(axis=1)).astype(np.float32)
+
         # Per-microstructure uncertainty and ambiguity from posterior density.
         # The FWHM-KDE ambiguity is the dominant serial cost; numpy releases the
         # GIL on its large reductions, so fan the per-parameter loop over threads.
@@ -1425,6 +1433,14 @@ class FORCEFit(ReconstFit):
     def predicted_signal(self):
         """Predicted signal from matched library entry (cleaned DWI)."""
         return self._params.get("predicted_signal", None)
+
+    @property
+    def S0_hat(self):
+        """S0: b0 signal of the matched signal scaled to the data by least squares.
+
+        None when the gradient table has no b0 volumes.
+        """
+        return self._params.get("s0", None)
 
     @property
     def uncertainty(self):

@@ -49,6 +49,7 @@ from dipy.reconst.dti import (
     mode as get_mode,
     radial_diffusivity,
 )
+from dipy.reconst.force import MICRO_PARAMS, FORCEModel, force_peaks
 from dipy.reconst.forecast import ForecastModel
 from dipy.reconst.fwdti import FreeWaterTensorModel, common_fit_methods
 from dipy.reconst.gqi import GeneralizedQSamplingModel
@@ -72,9 +73,10 @@ from dipy.reconst.shm import (
     sph_harm_lookup,
 )
 from dipy.segment.tissue import TissueClassifierHMRF
-from dipy.sims.force import DEFAULT_FORCE_SEED
+from dipy.sims.force import DEFAULT_FORCE_SEED, get_default_diffusivity_config
 from dipy.utils.deprecator import deprecated_params, warning_for_keywords
 from dipy.utils.logging import logger
+from dipy.utils.optpkg import optional_package
 from dipy.workflows.workflow import Workflow
 
 
@@ -3518,6 +3520,7 @@ class ReconstForceFlow(Workflow):
         out_kfa="kfa.nii.gz",
         out_entropy="entropy.nii.gz",
         out_predicted_signal="predicted_signal.nii.gz",
+        out_s0="s0.nii.gz",
         out_pam="peaks.pam5",
         out_micro_uncertainty_dir="microstructure_uncertainty",
         out_micro_ambiguity_dir="microstructure_ambiguity",
@@ -3604,7 +3607,7 @@ class ReconstForceFlow(Workflow):
         save_metrics : variable string, optional
             List of metrics to save. Possible values: fa, md, rd, wm_fraction,
             gm_fraction, csf_fraction, num_fibers, dispersion, nd, ufa, uncertainty,
-            ambiguity, mk, ak, rk, kfa, entropy, predicted_signal.
+            ambiguity, mk, ak, rk, kfa, entropy, predicted_signal, s0.
             If not set, all available metrics are saved.
         verbose : bool, optional
             Whether to print verbose messages during processing.
@@ -3646,6 +3649,8 @@ class ReconstForceFlow(Workflow):
             Name of the entropy volume to be saved (requires use_posterior).
         out_predicted_signal : string, optional
             Name of the predicted signal volume to be saved.
+        out_s0 : string, optional
+            Name of the S0 volume to be saved (requires b0 volumes).
         out_pam : string, optional
             Name of the peaks file to be saved (in .pam5 format).
         out_micro_uncertainty_dir : string, optional
@@ -3664,10 +3669,6 @@ class ReconstForceFlow(Workflow):
         .. footbibliography::
 
         """
-        from dipy.reconst.force import MICRO_PARAMS, FORCEModel
-        from dipy.sims.force import get_default_diffusivity_config
-        from dipy.utils.optpkg import optional_package
-
         use_posterior = not use_exact
         save_metrics = save_metrics or []
 
@@ -3743,6 +3744,7 @@ class ReconstForceFlow(Workflow):
             okfa,
             oentropy,
             opredicted_signal,
+            os0,
             opeaks,
             omicro_unc_dir,
             omicro_amb_dir,
@@ -3794,8 +3796,6 @@ class ReconstForceFlow(Workflow):
                 n_jobs=-1,
                 verbose=verbose,
             )
-            from dipy.io.peaks import save_pam
-            from dipy.reconst.force import force_peaks
 
             logger.info("Extracting peaks...")
             res_peaks = force_peaks(force_fit, mask=mask)
@@ -3822,6 +3822,9 @@ class ReconstForceFlow(Workflow):
                 conditional_metrics.extend(["mk", "ak", "rk", "kfa"])
             if use_posterior:
                 conditional_metrics.append("entropy")
+            has_b0 = gtab.b0s_mask.any()
+            if has_b0:
+                conditional_metrics.append("s0")
 
             metrics_to_save = save_metrics or (always_metrics + conditional_metrics)
 
@@ -3844,6 +3847,7 @@ class ReconstForceFlow(Workflow):
                 "kfa": (okfa, force_fit.kfa),
                 "entropy": (oentropy, force_fit.entropy),
                 "predicted_signal": (opredicted_signal, force_fit.predicted_signal),
+                "s0": (os0, force_fit.S0_hat if has_b0 else None),
             }
 
             for metric in metrics_to_save:
@@ -4109,7 +4113,6 @@ class ReconstOdffpFlow(Workflow):
         .. footbibliography::
 
         """
-        from dipy.utils.optpkg import optional_package
 
         def _as_interval(name, value):
             values = tuple(float(v) for v in value)

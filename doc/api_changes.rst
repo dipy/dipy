@@ -134,6 +134,10 @@ DIPY 1.13.0 changes
 - The ``vox_factor`` parameter of ``ResliceFlow.run`` (``--vox_factor``) is
   deprecated since 1.13.0, ignored, and removed in 1.15.0.
 
+- ``dipy_fit_force`` (``ReconstForceFlow``) saves an S0 map, ``s0.nii.gz``, by
+  default when the data has b0 volumes. Rename it with ``--out_s0``; pass
+  ``--save_metrics`` without ``s0`` to skip it.
+
 - ``dipy_convert_tensors`` (``ConvertTensorsFlow``) now reorients the tensors
   with the image affine: MRtrix3 tensors are in world space, DIPY and ANTs
   tensors in the voxel frame, FSL tensors in the voxel frame with the first axis
@@ -231,6 +235,10 @@ DIPY 1.13.0 changes
 - ``FORCEModel.fit`` no longer searches the library for voxels whose signal is zero
   in every volume; all their parameters are zero. They used to get the parameters
   of an arbitrary library entry, because a zero signal matches every entry equally.
+
+- ``FORCEFit.S0_hat`` gives S0: the matched (or posterior-mean) library signal scaled
+  to the voxel by least squares, read at the b0 volumes. It is ``None`` when the
+  gradient table has no b0 volumes. Other ``FORCEFit`` values are unchanged.
 
 **Core**
 
