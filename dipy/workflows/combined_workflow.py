@@ -11,13 +11,12 @@ and automatic DAG-based wiring. The pipeline:
 
 from collections import Counter, defaultdict, deque
 import copy
-from datetime import date, datetime, time as clock_time
+from datetime import datetime
 import difflib
 from functools import partial
 import hashlib
 import hmac
 import http.server
-import importlib
 import inspect
 import json
 import os
@@ -27,7 +26,7 @@ import os
 # (the same implementation), so duplicate-loading is safe: the second
 # initialisation becomes a no-op and there is no thread-pool corruption risk.
 # This must be set before any import that transitively loads libomp (e.g.
-# importlib.import_module("dipy.workflows.segment") pulls in all of torch).
+# cli_workflow_class(cli="dipy_brain_mask") imports all of torch).
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 from pathlib import Path
@@ -44,7 +43,7 @@ import webbrowser
 import numpy as np
 
 from dipy.align.imaffine import AffineMap
-from dipy.align.reslice import isotropic_voxel_size
+from dipy.align.reslice import resliced_grid
 from dipy.data import fetch_30_bundle_atlas_hcp842
 from dipy.desktop.constants import MAX_FILES
 from dipy.desktop.environment import missing_viz_requirements, open_in_skyline
@@ -65,10 +64,11 @@ from dipy.io.bids import (
 )
 from dipy.io.image import load_nifti, load_nifti_data, save_nifti
 from dipy.io.utils import is_header_compatible, split_filename_extension
+from dipy.segment.mask import applymask
 from dipy.utils.logging import file_handler, logger
 from dipy.utils.optpkg import optional_package
 from dipy.workflows import interactive, report, templates
-from dipy.workflows.cli import cli_flows
+from dipy.workflows.cli import cli_flows, cli_workflow_class
 from dipy.workflows.multi_io import _resolve_path_or_pattern, connect_output_paths
 from dipy.workflows.qc import apply_rules, qc_result, run_stage_qc
 from dipy.workflows.qc_rules import (
@@ -79,6 +79,7 @@ from dipy.workflows.qc_rules import (
     stage_rules,
 )
 from dipy.workflows.stage_isolation import execute_stage_isolated
+from dipy.workflows.toml_io import format_toml_config
 from dipy.workflows.utils import resolve_phase_encoding_axis, sidecar_metadata
 from dipy.workflows.workflow import Workflow
 
@@ -183,173 +184,6 @@ def _save_timing_cache(*, out_dir, fingerprint, timing_data):
         logger.debug(f"Could not save timing cache: {e}")
 
 
-def _toml_key(*, key):
-    """Write a TOML key, quoting it when it is not a bare key.
-
-    Parameters
-    ----------
-    key : str
-        Key to write.
-
-    Returns
-    -------
-    str
-        The key in TOML syntax.
-    """
-    key = str(key)
-    if re.fullmatch(r"[A-Za-z0-9_-]+", key):
-        return key
-    return _toml_value(value=key)
-
-
-def _toml_value(*, value):
-    """Write a value in TOML syntax.
-
-    Strings become basic strings, lists and tuples arrays and dictionaries
-    inline tables. ``None`` has no TOML counterpart: it is dropped from
-    arrays and tables, and :func:`format_toml_config` skips keys holding it.
-
-    Parameters
-    ----------
-    value : bool, int, float, str, os.PathLike, date, time, list, tuple or dict
-        Value to write. Dates and times, which ``tomllib`` reads from TOML
-        date-time literals, are written back as such literals.
-
-    Returns
-    -------
-    str
-        The value in TOML syntax.
-
-    Raises
-    ------
-    TypeError
-        If the value has no TOML representation.
-    """
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, (int, np.integer)):
-        return str(int(value))
-    if isinstance(value, (float, np.floating)):
-        value = float(value)
-        if np.isnan(value):
-            return "nan"
-        if np.isinf(value):
-            return "inf" if value > 0 else "-inf"
-        return repr(value)
-    if isinstance(value, (str, os.PathLike)):
-        # JSON escapes are a subset of TOML basic string escapes, apart from
-        # DEL, which TOML forbids unescaped.
-        return json.dumps(os.fspath(value), ensure_ascii=False).replace(
-            "\x7f", "\\u007F"
-        )
-    if isinstance(value, clock_time) and value.utcoffset() is not None:
-        raise TypeError(f"TOML has no time of day with an offset: {value!r}")
-    if isinstance(value, (date, clock_time)):
-        return value.isoformat()
-    if isinstance(value, (list, tuple)):
-        items = [_toml_value(value=item) for item in value if item is not None]
-        return f"[{', '.join(items)}]"
-    if isinstance(value, dict):
-        items = [
-            f"{_toml_key(key=key)} = {_toml_value(value=item)}"
-            for key, item in value.items()
-            if item is not None
-        ]
-        return f"{{ {', '.join(items)} }}" if items else "{}"
-    raise TypeError(f"Cannot write a {type(value).__name__} value to TOML: {value!r}")
-
-
-def _toml_entries(*, table, first=()):
-    """Write the ``key = value`` lines of a table.
-
-    Parameters
-    ----------
-    table : dict
-        Table to write. Keys holding ``None`` are skipped.
-    first : sequence of str
-        Keys written before the others, when present.
-
-    Returns
-    -------
-    list of str
-        One line per key.
-    """
-    keys = [key for key in first if key in table]
-    keys += [key for key in table if key not in keys]
-    return [
-        f"{_toml_key(key=key)} = {_toml_value(value=table[key])}"
-        for key in keys
-        if table[key] is not None
-    ]
-
-
-def format_toml_config(config):
-    """Format configuration as readable TOML string.
-
-    Top-level dictionaries become ``[table]`` sections, ``[General]`` and
-    ``[io]`` first, and lists of dictionaries become arrays of tables, such
-    as the ``[[pipeline]]`` sections whose ``name`` and ``cli`` are written
-    first. A dictionary inside a top-level table becomes a ``[table.key]``
-    sub-table, such as ``[qc_rules.dipy_track]``; deeper ones, and those
-    inside arrays of tables, are written as inline tables, so that the
-    output always parses back to ``config``, ``None`` values aside.
-
-    Parameters
-    ----------
-    config : dict
-        Configuration dictionary.
-
-    Returns
-    -------
-    str
-        Formatted TOML string.
-    """
-
-    def is_table_array(value):
-        return (
-            isinstance(value, list)
-            and bool(value)
-            and all(isinstance(item, dict) for item in value)
-        )
-
-    plain = {
-        key: value
-        for key, value in config.items()
-        if not isinstance(value, dict) and not is_table_array(value)
-    }
-    tables = [key for key in ("General", "io") if isinstance(config.get(key), dict)]
-    tables += [
-        key
-        for key, value in config.items()
-        if isinstance(value, dict) and key not in tables
-    ]
-    arrays = [key for key, value in config.items() if is_table_array(value)]
-
-    lines = _toml_entries(table=plain)
-    if lines:
-        lines.append("")
-
-    for key in tables:
-        entries = {k: v for k, v in config[key].items() if not isinstance(v, dict)}
-        if entries or not config[key]:
-            lines.append(f"[{_toml_key(key=key)}]")
-            lines.extend(_toml_entries(table=entries))
-            lines.append("")
-        for sub, table in config[key].items():
-            if isinstance(table, dict):
-                lines.append(f"[{_toml_key(key=key)}.{_toml_key(key=sub)}]")
-                lines.extend(_toml_entries(table=table))
-                lines.append("")
-
-    for key in arrays:
-        for item in config[key]:
-            lines.append(f"[[{_toml_key(key=key)}]]")
-            lines.extend(_toml_entries(table=item, first=("name", "cli")))
-            lines.append("")
-
-    return "\n".join(lines)
-
-
 def _format_config_with_rules(*, config):
     """Format a configuration followed by the default rules of its stages.
 
@@ -366,13 +200,9 @@ def _format_config_with_rules(*, config):
         does not hold, see :func:`~dipy.workflows.qc_rules.format_rules_toml`.
     """
     text = format_toml_config(config)
-    tables = config.get("qc_rules", {})
     rules = format_rules_toml(
-        clis=[
-            stage.get("cli", "")
-            for stage in config.get("pipeline", [])
-            if stage.get("cli", "") not in tables
-        ]
+        clis=[stage.get("cli", "") for stage in config.get("pipeline", [])],
+        skip=config.get("qc_rules", {}),
     )
     return f"{text}\n{rules}\n" if rules else text
 
@@ -442,14 +272,7 @@ def introspect_workflow_outputs(cli_name: str):
     set
         Set of output parameter names (e.g., {'out_denoised'}).
     """
-    if cli_name not in cli_flows:
-        raise ValueError(f"Unknown CLI: {cli_name}")
-
-    module_name, class_name = cli_flows[cli_name]
-    module = importlib.import_module(module_name)
-    workflow_class = getattr(module, class_name)
-
-    sig = inspect.signature(workflow_class.run)
+    sig = inspect.signature(cli_workflow_class(cli=cli_name).run)
 
     outputs = set()
     for param_name in sig.parameters:
@@ -477,8 +300,7 @@ def _stage_parameter_errors(*, stage):
     list of str
         One message per unknown or missing parameter.
     """
-    module_name, class_name = cli_flows[stage["cli"]]
-    workflow_class = getattr(importlib.import_module(module_name), class_name)
+    workflow_class = cli_workflow_class(cli=stage["cli"])
     run_params = inspect.signature(workflow_class.run).parameters
     init_params = inspect.signature(workflow_class.__init__).parameters
     variadic = (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
@@ -991,25 +813,11 @@ def get_workflow_output_params(*, cli_command):
     ['out_pam', 'out_shm', 'out_peaks_dir', 'out_peaks_values', 'out_peaks_indices', 'out_sphere', 'out_gfa', 'out_b', 'out_qa']
     """
     try:
-        # Get workflow class from cli_flows
         if cli_command not in cli_flows:
             logger.debug(f"Unknown CLI command: {cli_command}")
             return []
 
-        workflow_info = cli_flows[cli_command]
-
-        # cli_flows contains tuples of (module_name, class_name)
-        # Import the workflow class dynamically
-        if isinstance(workflow_info, tuple):
-            module_name, class_name = workflow_info
-            module = importlib.import_module(module_name)
-            workflow_class = getattr(module, class_name)
-        else:
-            # Fallback if it's already a class
-            workflow_class = workflow_info
-
-        # Inspect the run() method signature
-        run_method = getattr(workflow_class, "run", None)
+        run_method = getattr(cli_workflow_class(cli=cli_command), "run", None)
         if not run_method:
             logger.debug(f"No run() method found for {cli_command}")
             return []
@@ -1155,10 +963,7 @@ def resolve_output_conflicts(*, config, conflicts):
             original_extension = "nii.gz"  # default fallback
             try:
                 if cli_name and cli_name in cli_flows:
-                    module_name, class_name = cli_flows[cli_name]
-                    module = importlib.import_module(module_name)
-                    workflow_class = getattr(module, class_name)
-                    sig = inspect.signature(workflow_class.run)
+                    sig = inspect.signature(cli_workflow_class(cli=cli_name).run)
                     param = sig.parameters.get(output_param)
 
                     if param and param.default != inspect.Parameter.empty:
@@ -1457,8 +1262,7 @@ def execute_pipeline_stage(
     )
 
     module_name, class_name = cli_flows[cli_name]
-    module = importlib.import_module(module_name)
-    workflow_class = getattr(module, class_name)
+    workflow_class = cli_workflow_class(cli=cli_name)
 
     # Extract __init__ parameters (mix_names, force, output_strategy, skip)
     init_sig = inspect.signature(workflow_class.__init__)
@@ -1610,10 +1414,8 @@ def discover_stage_outputs(*, stage_name, stage_config, io_config, record=None):
     if not cli_name or cli_name not in cli_flows:
         return {}
 
-    module_name, class_name = cli_flows[cli_name]
     try:
-        workflow_class = getattr(importlib.import_module(module_name), class_name)
-        run_params = inspect.signature(workflow_class.run).parameters
+        run_params = inspect.signature(cli_workflow_class(cli=cli_name).run).parameters
     except Exception as e:
         logger.debug(f"Could not introspect {cli_name}: {e}")
         return {}
@@ -1818,18 +1620,6 @@ def _dwi_geometry(*, dwi_path):
     )
 
 
-def _resliced_grid(*, shape, zooms, params):
-    """Grid and voxel size after a ``dipy_reslice`` stage run with ``params``."""
-    new = params.get("new_vox_size")
-    if new is None and params.get("vox_factor"):
-        new = zooms * float(params["vox_factor"])
-    elif new is None:
-        new = [isotropic_voxel_size(tuple(zooms))] * 3
-    new = np.broadcast_to(np.asarray(new, dtype=float), (3,))
-    grid = np.ceil(np.asarray(shape) * zooms / new).astype(int)
-    return tuple(int(n) for n in grid), new
-
-
 def _output_bytes(*, kind, cli, grid, zooms, n_vols, dtype, tracking):
     """Compressed size of one output of a given kind on a given grid."""
     n_vox = int(np.prod(grid))
@@ -1910,15 +1700,15 @@ def estimate_pipeline_disk_usage(*, pipeline_stages, io_config):
         if not cli_name or cli_name not in cli_flows:
             continue
         try:
-            module_name, class_name = cli_flows[cli_name]
-            workflow_class = getattr(importlib.import_module(module_name), class_name)
-            sig = inspect.signature(workflow_class.run)
+            sig = inspect.signature(cli_workflow_class(cli=cli_name).run)
         except Exception as exc:
             logger.debug(f"Could not introspect {cli_name} for disk estimation: {exc}")
             continue
         params = _stage_run_params(resolved_config=stage)
         if cli_name == "dipy_reslice":
-            grid, zooms = _resliced_grid(shape=grid, zooms=zooms, params=params)
+            grid, zooms = resliced_grid(
+                grid, zooms, new_zooms=params.get("new_vox_size")
+            )
 
         kinds = _OUTPUT_KINDS.get(cli_name, {})
         for param_name, param in sig.parameters.items():
@@ -2295,8 +2085,7 @@ def _user_mask_outputs(
         mask = load_nifti_data(outputs["out_mask"]) > 0
         name, ext = split_filename_extension(data_file)
         out_file = str(Path(out_dir) / f"{name}_masked_{stage_name}{ext}")
-        mask = mask.reshape(mask.shape + (1,) * (data.ndim - mask.ndim))
-        save_nifti(out_file, data * mask, affine, hdr=img.header)
+        save_nifti(out_file, applymask(data, mask), affine, hdr=img.header)
         outputs["out_masked"] = out_file
     return outputs
 
@@ -3080,13 +2869,12 @@ def execute_semantic_pipeline(
         logger.info("Pipeline Completed Successfully!")
     elif blocked:
         logger.error(
-            f"Pipeline stopped by hard QC rules at stage(s) {', '.join(qc_stops)}; "
-            f"not computed: {', '.join(blocked)}"
+            f"Pipeline stopped: {_qc_stop_text(qc_stops=qc_stops, blocked=blocked)}"
         )
     else:
         logger.warning(
-            f"Pipeline completed, but stage(s) {', '.join(qc_stops)} broke hard "
-            "QC rules"
+            "Pipeline completed, but "
+            f"{_qc_stop_text(qc_stops=qc_stops, blocked=blocked)}"
         )
     logger.info("=" * 60)
 
@@ -3128,6 +2916,25 @@ def execute_semantic_pipeline(
     return execution_info
 
 
+def _qc_stop_text(*, qc_stops, blocked):
+    """Describe the stages that broke hard QC rules and those they blocked.
+
+    Parameters
+    ----------
+    qc_stops : collection of str
+        Names of the stages that broke a rule.
+    blocked : collection of str
+        Names of the stages not computed because of them.
+
+    Returns
+    -------
+    str
+        Such as ``stage(s) mask broke hard QC rules; not computed: fit``.
+    """
+    text = f"stage(s) {', '.join(qc_stops)} broke hard QC rules"
+    return f"{text}; not computed: {', '.join(blocked)}" if blocked else text
+
+
 def _raise_on_qc_stops(*, execution_info, continue_on_error, label=None):
     """Fail a run whose stages broke hard QC rules.
 
@@ -3149,14 +2956,11 @@ def _raise_on_qc_stops(*, execution_info, continue_on_error, label=None):
     stops = execution_info["qc_stops"]
     if not stops or continue_on_error:
         return
-    first = next(iter(stops))
-    blocked = execution_info["blocked"]
+    text = _qc_stop_text(qc_stops=stops, blocked=execution_info["blocked"])
     raise PipelineError(
-        f"{label + ': ' if label else ''}stage(s) {', '.join(stops)} broke hard "
-        "QC rules"
-        + (f"; not computed: {', '.join(blocked)}" if blocked else "")
-        + ". Open the report to check them, or rerun with --continue_on_error.",
-        stage=first,
+        f"{label + ': ' if label else ''}{text}. Open the report to check them, "
+        "or rerun with --continue_on_error.",
+        stage=next(iter(stops)),
     )
 
 

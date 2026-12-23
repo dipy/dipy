@@ -40,7 +40,7 @@ from dipy.io.streamline import save_tractogram
 from dipy.reconst.dti import TensorModel, fractional_anisotropy, tensor_prediction
 from dipy.testing.decorators import set_random_number_generator
 from dipy.workflows import qc, report
-from dipy.workflows.align import EddyCorrectionFlow
+from dipy.workflows.align import EddyCorrectionFlow, load_affines, save_affines
 from dipy.workflows.cli import cli_flows
 from dipy.workflows.combined_workflow import (
     _ReportHandler as ReportHandler,
@@ -1766,12 +1766,7 @@ def test_denoise_qc_names_the_algorithm(tmp_path):
 
 def _write_motion_affines(path, affines):
     """Write per-volume affines the way dipy_correct_motion does."""
-    stacked = np.moveaxis(np.asarray(affines), 0, -1)
-    with open(path, "w") as f:
-        f.write(f"# Array shape: {stacked.shape}\n")
-        for affine_slice in stacked:
-            np.savetxt(f, affine_slice, fmt="%-12.6f")
-            f.write("# New slice\n")
+    save_affines(path, np.moveaxis(np.asarray(affines), 0, -1))
 
 
 def test_motion_qc_explains_head_motion(tmp_path):
@@ -1781,7 +1776,7 @@ def test_motion_qc_explains_head_motion(tmp_path):
     affines[4][:3, 3] = [0.1123, 1.2345, 0]
     path = str(tmp_path / "affine.txt")
     _write_motion_affines(path, affines)
-    npt.assert_allclose(qc._motion_affines(path=path), affines)
+    npt.assert_allclose(np.moveaxis(load_affines(path), -1, 0), affines)
 
     result = qc.run_stage_qc(
         cli="dipy_correct_motion",

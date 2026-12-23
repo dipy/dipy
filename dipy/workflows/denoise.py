@@ -4,7 +4,7 @@ import sys
 
 import numpy as np
 
-from dipy.core.gradients import gradient_table
+from dipy.core.gradients import gradient_table, mask_non_weighted_bvals
 from dipy.denoise.gibbs import gibbs_removal
 from dipy.denoise.localpca import localpca, mppca
 from dipy.denoise.nlmeans import nlmeans
@@ -156,7 +156,7 @@ def choose_denoising_method(
     n_volumes = data.shape[3] if data.ndim == 4 else 1
     b0s_mask = np.zeros(n_volumes, dtype=bool)
     if bvals is not None:
-        b0s_mask = np.asarray(bvals) <= b0_threshold
+        b0s_mask = mask_non_weighted_bvals(np.asarray(bvals), b0_threshold)
     snr = estimate_dwi_snr(data=data, b0s_mask=b0s_mask) if data.ndim == 4 else np.nan
     chosen, reason = select_denoising_method(
         n_volumes=n_volumes,

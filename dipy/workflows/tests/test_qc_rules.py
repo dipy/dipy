@@ -120,6 +120,16 @@ def test_default_rules_round_trip_through_toml():
     parsed = tomllib.loads(_uncommented(text))["qc_rules"]
     npt.assert_equal(parsed, default_rules(clis=clis))
     npt.assert_equal(list(parsed), ["dipy_info", "dipy_track", "dipy_recobundles"])
+    assert text.startswith("# Hard QC rules.")
+
+
+def test_default_rules_keep_their_type_through_toml():
+    text = format_rules_toml(clis=["dipy_reslice", "dipy_track"], skip={"dipy_track"})
+    parsed = tomllib.loads(_uncommented(text))["qc_rules"]
+    npt.assert_equal(list(parsed), ["dipy_reslice"])
+    limit = parsed["dipy_reslice"]["max_fov_shift_voxels"]
+    npt.assert_equal((type(limit), limit), (float, 1.0))
+    npt.assert_equal(format_rules_toml(clis=["dipy_track"], skip={"dipy_track"}), "")
 
 
 def test_templates_document_the_rules_of_their_stages():
@@ -153,9 +163,9 @@ def test_rule_overrides_lists_the_values_that_differ_from_the_defaults():
     }
     overrides = rule_overrides(config=config)
     npt.assert_equal(len(overrides), 2)
-    assert overrides[0].startswith("[qc_rules.dipy_correct_motion] max_mean_fd_mm = ")
-    assert f"default {default:g}" in overrides[0]
-    assert overrides[1].startswith("Stage 'track' min_streamlines = false")
+    assert overrides[0].startswith("[qc_rules.dipy_correct_motion]: max_mean_fd_mm = ")
+    assert f"(default {default!r})" in overrides[0]
+    assert overrides[1].startswith("Stage 'track' qc_rules: min_streamlines = false")
     npt.assert_equal(rule_overrides(config={"pipeline": []}), [])
 
 

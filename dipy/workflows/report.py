@@ -9,7 +9,6 @@ every page opens with a double-click, without a web server.
 
 from datetime import datetime
 import html
-import importlib
 import json
 import math
 import os
@@ -22,9 +21,9 @@ from dipy.desktop.constants import MAX_LINK_FILES, SKYLINE_FORMATS
 from dipy.desktop.links import skyline_argument, skyline_url
 from dipy.utils.bibliography import format_references
 from dipy.utils.logging import logger
-from dipy.workflows.cli import cli_extra_args, cli_flows
-from dipy.workflows.qc import STATUS_LEVELS
-from dipy.workflows.qc_rules import format_rule
+from dipy.workflows.cli import cli_extra_args, cli_flows, cli_workflow_class
+from dipy.workflows.qc import worst_status
+from dipy.workflows.qc_rules import format_rule, format_rule_value
 from dipy.workflows.references import pinned_arguments, workflow_citation_keys
 
 HTML_TEMPLATE = """<!DOCTYPE html>
@@ -858,8 +857,10 @@ def _rules_section(*, qc, cli):
         return "", ""
     rows = "".join(
         f"<tr><td><code>{html.escape(r['rule'])}</code></td>"
-        f'<td class="metric-value">{html.escape(_rule_text(value=r["value"]))}</td>'
-        f'<td class="metric-value">{html.escape(_rule_text(value=r["limit"]))}</td>'
+        '<td class="metric-value">'
+        f"{html.escape(format_rule_value(value=r['value']))}</td>"
+        '<td class="metric-value">'
+        f"{html.escape(format_rule_value(value=r['limit']))}</td>"
         f"<td>{_badge(status={True: 'PASS', False: 'FAIL', None: 'INFO'}[r['ok']])}"
         "</td></tr>"
         for r in results
@@ -883,19 +884,6 @@ def _rules_section(*, qc, cli):
         f"<th>Limit</th><th>Status</th></tr></thead><tbody>{rows}</tbody></table>"
     )
     return stop, table
-
-
-def _rule_text(*, value):
-    """Rule value or limit as text: numbers rounded, lists joined."""
-    if value is None:
-        return "not measured"
-    if isinstance(value, bool):
-        return "yes" if value else "no"
-    if isinstance(value, float):
-        return f"{value:.4g}"
-    if isinstance(value, (list, tuple)):
-        return ", ".join(str(v) for v in value)
-    return str(value)
 
 
 def _duration(*, record):
@@ -1505,7 +1493,7 @@ def generate_summary_section(*, config, execution_info, records):
     """
     general = config.get("General", {})
     statuses = [r["qc"]["status"] for r in records if r is not None]
-    worst = max(statuses, key=STATUS_LEVELS.index, default="INFO")
+    worst = worst_status(statuses)
     warnings = "".join(
         f'<div class="qc-summary"><strong>Warning:</strong> {html.escape(w)}</div>'
         for w in execution_info.get("warnings", [])
@@ -1675,9 +1663,8 @@ def generate_methods_section(*, records, pipeline_name):
         cli_name = record.get("cli")
         if cli_name not in cli_flows:
             continue
-        module_name, class_name = cli_flows[cli_name]
         try:
-            flow = getattr(importlib.import_module(module_name), class_name)
+            flow = cli_workflow_class(cli=cli_name)
             first_line = (
                 flow.__doc__.strip().split("\n")[0] if flow.__doc__ else cli_name
             )

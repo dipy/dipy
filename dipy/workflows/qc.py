@@ -10,7 +10,6 @@ import base64
 import contextlib
 import functools
 import glob
-import importlib
 import inspect
 import io
 import math
@@ -32,6 +31,7 @@ from dipy.core.gradients import (
     get_bval_indices,
     gradient_table,
     reorient_bvecs,
+    reorient_vectors,
     unique_bvals_tolerance,
 )
 from dipy.core.sphere import remove_similar_vertices
@@ -47,7 +47,8 @@ from dipy.tracking.streamline import set_number_of_points
 from dipy.tracking.utils import length
 from dipy.utils.logging import logger
 from dipy.utils.optpkg import optional_package
-from dipy.workflows.cli import cli_flows
+from dipy.workflows.align import load_affines
+from dipy.workflows.cli import cli_workflow_class
 from dipy.workflows.denoise import choose_denoising_method
 from dipy.workflows.qc_rules import check_rules
 
@@ -329,51 +330,49 @@ def radial_amplitude_spectrum(*, volume, n_bins=64):
     return 0.5 * (edges[1:] + edges[:-1]), sums / np.maximum(counts, 1)
 
 
-def _plain(*, value):
-    """Plain Python value, non-finite floats mapped to ``None``.
+def _plain(*, value, keep_non_finite=False):
+    """Plain Python value, non-finite floats mapped to ``None`` or text.
 
-    JSON has no representation for NaN and infinity, so they are dropped
-    here rather than written as the non-standard ``NaN`` / ``Infinity``.
-
-    Parameters
-    ----------
-    value : object
-        Metric value, possibly a NumPy scalar.
-
-    Returns
-    -------
-    object
-        ``value`` as a built-in type, ``None`` if it is a non-finite float.
-    """
-    if isinstance(value, np.generic):
-        value = value.item()
-    if isinstance(value, float) and not math.isfinite(value):
-        return None
-    return value
-
-
-def _measure(*, value):
-    """Plain Python value of a measure, non-finite floats kept as text.
-
-    A non-finite measure was computed and breaks its rule, unlike a measure
-    the QC could not compute (``None``), so it is kept as ``"nan"``,
-    ``"inf"`` or ``"-inf"``, which JSON can hold.
+    JSON has no representation for NaN and infinity, so they are not written
+    as the non-standard ``NaN`` / ``Infinity``.
 
     Parameters
     ----------
     value : object
-        Measure value, possibly a NumPy scalar.
+        Metric or measure value, possibly a NumPy scalar.
+    keep_non_finite : bool, optional
+        Keep a non-finite float as ``"nan"``, ``"inf"`` or ``"-inf"`` instead
+        of ``None``. A non-finite measure was computed and breaks its rule,
+        unlike a measure the QC could not compute (``None``).
 
     Returns
     -------
     object
-        ``value`` as a built-in type, a string if it is a non-finite float.
+        ``value`` as a built-in type; a non-finite float becomes ``None``, or
+        its text with ``keep_non_finite``.
     """
     if isinstance(value, np.generic):
         value = value.item()
     if isinstance(value, float) and not math.isfinite(value):
-        return str(value)
+        return str(value) if keep_non_finite else None
     return value
+
+
+def worst_status(statuses):
+    """Most severe of QC statuses.
+
+    Parameters
+    ----------
+    statuses : iterable of str
+        Statuses from ``STATUS_LEVELS``.
+
+    Returns
+    -------
+    str
+        The status ranked last in ``STATUS_LEVELS``; ``"INFO"`` when
+        ``statuses`` is empty.
+    """
+    return max(statuses, key=STATUS_LEVELS.index, default="INFO")
 
 
 def _metric(
@@ -423,9 +422,9 @@ def _metric(
     if help:
         record["help"] = help
     measures = {
-        key: _measure(value=v)
+        key: _plain(value=v, keep_non_finite=True)
         if not isinstance(v, (list, tuple, np.ndarray))
-        else [_measure(value=x) for x in np.ravel(v).tolist()]
+        else [_plain(value=x, keep_non_finite=True) for x in np.ravel(v).tolist()]
         for key, v in (measures or {}).items()
     }
     measures = {key: v for key, v in measures.items() if v is not None}
@@ -484,9 +483,7 @@ def qc_result(*, metrics=(), figures=(), error=None, status=None, summary=""):
     """
     metrics = list(metrics)
     if status is None:
-        status = max(
-            (m["status"] for m in metrics), key=STATUS_LEVELS.index, default="INFO"
-        )
+        status = worst_status(m["status"] for m in metrics)
     return {
         "status": status,
         "metrics": metrics,
@@ -1736,30 +1733,6 @@ def _scatter(*, values, mask):
     return volume
 
 
-def _ras_components(*, vectors, path):
-    """Vector components of the voxel axes of ``path`` reordered to RAS.
-
-    ``_load_volume`` reorders the voxels of a volume, not the components
-    of the vectors it holds, which stay along the stored voxel axes.
-
-    Parameters
-    ----------
-    vectors : ndarray
-        Vectors, the last axis holding one component per voxel axis.
-    path : str or list of str
-        Image whose voxel axes the components follow.
-
-    Returns
-    -------
-    ndarray
-        Vectors whose last axis holds the R, A and S components.
-    """
-    ornt = nib.orientations.io_orientation(nib.load(_first_path(value=path)).affine)
-    ras = np.empty_like(vectors)
-    ras[..., ornt[:, 0].astype(int)] = vectors * ornt[:, 1]
-    return ras
-
-
 def _corpus_callosum(*, rgb, mask):
     """Corpus callosum: left-right fibers in the middle of the brain.
 
@@ -1909,7 +1882,16 @@ def qc_dti(*, outputs, inputs, io_config):
     if _is_nifti(path=fa_path) and _is_nifti(path=evecs_path):
         fa = np.clip(np.nan_to_num(_load_volume(path=fa_path)[0]), 0, 1) * mask
         rgb = color_fa(fa, _load_volume(path=evecs_path)[0])
-        rgb = np.abs(_ras_components(vectors=rgb, path=evecs_path))
+        rgb = np.abs(
+            reorient_vectors(
+                rgb,
+                nib.orientations.io_orientation(
+                    nib.load(_first_path(value=evecs_path)).affine
+                ),
+                "RAS",
+                axis=-1,
+            )
+        )
         bright = np.percentile(rgb.max(-1)[mask], 95) if mask.any() else 1.0
         figures.append(
             _mosaic(
@@ -1928,7 +1910,14 @@ def qc_dti(*, outputs, inputs, io_config):
         metrics += _cc_snr_metrics(
             signal=measured[cc[mask]],
             bvals=bvals,
-            bvecs=_ras_components(vectors=bvecs, path=inputs["input_files"]),
+            bvecs=reorient_vectors(
+                bvecs,
+                nib.orientations.io_orientation(
+                    nib.load(_first_path(value=inputs["input_files"])).affine
+                ),
+                "RAS",
+                axis=-1,
+            ),
             b0_threshold=b0_threshold,
         )
     evals = _load_volume(path=evals_path)[0][mask]
@@ -2283,6 +2272,71 @@ def qc_tracking(*, outputs, inputs, io_config):
     return metrics, figures, f"Tracking method: {label}."
 
 
+def _affine_metrics(
+    *, affine, named_angles=False, translation_measure=False, scale_range=None
+):
+    """Translation, rotation and, optionally, scale of an affine.
+
+    Parameters
+    ----------
+    affine : ndarray, shape (4, 4)
+        Affine transform.
+    named_angles : bool, optional
+        Label the rotation angles pitch, roll and yaw, and explain them.
+    translation_measure : bool, optional
+        Name the translation metric ``Translation (x, y, z)`` and give it
+        the ``translation_mm`` measure, its norm.
+    scale_range : tuple of float, optional
+        Plausible ``(low, high)`` range of each scale factor. If given, a
+        ``Scale`` metric with the ``scale`` measure is added.
+
+    Returns
+    -------
+    list of dict
+        Metric records; the rotation carries the ``rotation_deg`` measure,
+        its largest absolute angle.
+    """
+    scale, _, angles, translate, _ = decompose_matrix(affine)
+    degrees = np.degrees(angles)
+    metrics = [
+        _metric(
+            name="Translation (x, y, z)" if translation_measure else "Translation",
+            value=_fmt(values=translate),
+            unit="mm",
+            measures={"translation_mm": float(np.linalg.norm(translate))}
+            if translation_measure
+            else None,
+        ),
+        _metric(
+            name="Rotation",
+            value=", ".join(
+                f"{name} {angle:.3g}" for name, angle in zip(ROTATION_NAMES, degrees)
+            )
+            if named_angles
+            else _fmt(values=degrees),
+            unit="deg",
+            help="Pitch nods the head (about the left-right axis), roll "
+            "tilts it to a shoulder (about the front-back axis), yaw turns "
+            "it (about the up-down axis)."
+            if named_angles
+            else "",
+            measures={"rotation_deg": float(np.abs(degrees).max())},
+        ),
+    ]
+    if scale_range is not None:
+        lo, hi = scale_range
+        metrics.append(
+            _metric(
+                name="Scale",
+                value=_fmt(values=scale),
+                ok=bool(np.all((np.asarray(scale) >= lo) & (np.asarray(scale) <= hi))),
+                rule=f"each in [{lo}, {hi}]",
+                measures={"scale": scale},
+            )
+        )
+    return metrics
+
+
 def qc_register(*, outputs, inputs, io_config):
     """Affine plausibility and centroid distance of streamline registration.
 
@@ -2305,24 +2359,9 @@ def qc_register(*, outputs, inputs, io_config):
         Figure records.
     """
     affine = np.loadtxt(outputs["out_affine"])
-    scale, _, angles, translate, _ = decompose_matrix(affine)
-    lo, hi = QC_THRESHOLDS["slr_scale"]
     metrics = [
         _metric(name="Affine", value=np.array2string(affine, precision=3)),
-        _metric(name="Translation", value=_fmt(values=translate), unit="mm"),
-        _metric(
-            name="Rotation",
-            value=_fmt(values=np.degrees(angles)),
-            unit="deg",
-            measures={"rotation_deg": float(np.abs(np.degrees(angles)).max())},
-        ),
-        _metric(
-            name="Scale",
-            value=_fmt(values=scale),
-            ok=bool(np.all((np.asarray(scale) >= lo) & (np.asarray(scale) <= hi))),
-            rule=f"each in [{lo}, {hi}]",
-            measures={"scale": scale},
-        ),
+        *_affine_metrics(affine=affine, scale_range=QC_THRESHOLDS["slr_scale"]),
     ]
     centroid_paths = [
         outputs.get(key, "")
@@ -2587,8 +2626,7 @@ def _stage_option(*, inputs, cli, name):
     """Value a stage ran with: its own setting, else the workflow default."""
     if name in inputs:
         return inputs[name]
-    module, class_name = cli_flows[cli]
-    run = getattr(importlib.import_module(module), class_name).run
+    run = cli_workflow_class(cli=cli).run
     return inspect.signature(run).parameters[name].default
 
 
@@ -3090,12 +3128,6 @@ def qc_info(*, outputs, inputs, io_config):
     return metrics, figures, summary[:1].upper() + summary[1:]
 
 
-def _motion_affines(*, path):
-    """Per-volume affines written by ``dipy_correct_motion``, (n, 4, 4)."""
-    values = np.loadtxt(path, comments="#", ndmin=2)
-    return np.moveaxis(values.reshape(4, 4, -1), -1, 0)
-
-
 def _bvecs_reoriented_metric(*, affines, inputs, io_config, out_bvecs, grid=None):
     """Check that the saved b-vectors follow the rotation of each volume.
 
@@ -3224,7 +3256,7 @@ def qc_motion(
     summary : str
         Plain-language verdict on the head motion.
     """
-    affines = _motion_affines(path=outputs["out_affine"])
+    affines = np.moveaxis(load_affines(outputs["out_affine"]), -1, 0)
     rounded = np.allclose(affines, np.round(affines, 2)) and not np.allclose(
         affines, np.eye(4)
     )
@@ -3420,27 +3452,9 @@ def qc_align(*, outputs, inputs, io_config):
     metrics = []
     affine_path = outputs.get("out_affine", "")
     if affine_path and os.path.exists(affine_path):
-        _, _, angles, translate, _ = decompose_matrix(np.loadtxt(affine_path))
-        metrics += [
-            _metric(
-                name="Translation (x, y, z)",
-                value=_fmt(values=translate),
-                unit="mm",
-                measures={"translation_mm": float(np.linalg.norm(translate))},
-            ),
-            _metric(
-                name="Rotation",
-                value=", ".join(
-                    f"{name} {angle:.3g}"
-                    for name, angle in zip(ROTATION_NAMES, np.degrees(angles))
-                ),
-                unit="deg",
-                help="Pitch nods the head (about the left-right axis), roll "
-                "tilts it to a shoulder (about the front-back axis), yaw turns "
-                "it (about the up-down axis).",
-                measures={"rotation_deg": float(np.abs(np.degrees(angles)).max())},
-            ),
-        ]
+        metrics += _affine_metrics(
+            affine=np.loadtxt(affine_path), named_angles=True, translation_measure=True
+        )
     static_name = Path(_first_path(value=inputs["static_image_files"])).name
     moving_name = Path(
         _first_path(value=inputs.get("moving_image_files", "")) or outputs["out_moved"]
@@ -3510,7 +3524,7 @@ def _tissue_boundary(*, volume):
     brain, edges that a b0 image shows too, with the opposite contrast.
     """
     smooth = ndimage.gaussian_filter(volume, 1.0)
-    head = smooth > otsu(smooth)
+    head = foreground_mask(volume=smooth)
     if not head.any():
         return head
     tissue = smooth > 0.5 * otsu(smooth[head])
@@ -3691,7 +3705,7 @@ def apply_rules(*, qc, rules):
     broken = [r for r in results if r["ok"] is False]
     status = qc["status"]
     if qc.get("metrics") and not qc.get("error"):
-        status = max((m["status"] for m in qc["metrics"]), key=STATUS_LEVELS.index)
+        status = worst_status(m["status"] for m in qc["metrics"])
     if broken:
-        status = max(status, "FAIL", key=STATUS_LEVELS.index)
+        status = worst_status([status, "FAIL"])
     return {**qc, "status": status, "rules": results, "broken": broken}

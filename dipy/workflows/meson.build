@@ -21,6 +21,7 @@ python_sources = [
     'stage_isolation.py',
     'stats.py',
     'templates.py',
+    'toml_io.py',
     'tracking.py',
     'utils.py',
     'viz.py',

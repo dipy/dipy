@@ -48,7 +48,6 @@ from dipy.workflows.combined_workflow import (
     estimate_pipeline_disk_usage,
     execute_semantic_pipeline,
     extract_variable_references,
-    format_toml_config,
     optional_stages_to_skip,
     resolve_output_conflicts,
     resolve_stage_parameters,
@@ -61,6 +60,7 @@ from dipy.workflows.qc_rules import default_rules
 from dipy.workflows.stage_isolation import execute_stage_isolated
 from dipy.workflows.tests.test_qc import _phantom
 from dipy.workflows.tests.test_qc_rules import _uncommented
+from dipy.workflows.toml_io import format_toml_config
 
 
 def _denoise_mask_config():

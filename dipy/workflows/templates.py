@@ -21,24 +21,11 @@ def _with_rules(text):
     Returns
     -------
     str
-        The template followed by one commented-out ``[qc_rules.<cli>]``
-        table per CLI of its stages that has hard rules.
+        The template followed by the commented-out rules of its stages, see
+        :func:`~dipy.workflows.qc_rules.format_rules_toml`.
     """
     clis = re.findall(r'^cli = "([^"]+)"', text, flags=re.MULTILINE)
-    return (
-        text
-        + """
-# Hard QC rules. When a stage breaks one, the stages that depend on it are
-# not computed; run with --continue_on_error to compute them anyway.
-# min_<x> / max_<x> bound a measure, <x> = true requires a check to pass,
-# required_<x> lists names that must be found; false turns a rule off.
-# The defaults below are commented out: uncomment a table header and the
-# lines to change, the other rules follow the defaults of the DIPY that runs.
-# A stage can override them with its own table: qc_rules = { min_ssim = 0.7 }
-"""
-        + format_rules_toml(clis=clis)
-        + "\n"
-    )
+    return f"{text}\n{format_rules_toml(clis=clis)}\n"
 
 
 # =============================================================================

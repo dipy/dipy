@@ -37,6 +37,8 @@ from dipy.workflows.align import (
     _bold_polarity,
     _readout_scale,
     _readout_time,
+    load_affines,
+    save_affines,
 )
 from dipy.workflows.utils import (
     handle_b0_idx,
@@ -854,7 +856,7 @@ def test_motion_correction(tmp_path, metric, metric_kwargs):
     )
 
     affine_path = motion_correction_flow.last_generated_outputs["out_affine"]
-    affines = np.loadtxt(affine_path).reshape(4, 4, 10)
+    affines = load_affines(affine_path)
     rotations = [polar(affines[:3, :3, i])[0] for i in range(10)]
     expected = np.array([rot.T @ vec for rot, vec in zip(rotations, gtab.bvecs)])
     npt.assert_allclose(
@@ -1794,7 +1796,7 @@ def test_eddy_correction_flow(tmp_path):
     npt.assert_equal(np.loadtxt(out_dir / "eddy_corrected.bvec").shape, (3, 7))
     text = (out_dir / "eddy_affine.txt").read_text()
     npt.assert_equal(text.splitlines()[0], "# Array shape: (4, 4, 7)")
-    affines = np.loadtxt(out_dir / "eddy_affine.txt").reshape(4, 4, 7)
+    affines = load_affines(out_dir / "eddy_affine.txt")
     npt.assert_equal(affines[..., 0], np.eye(4))
 
 
@@ -1812,3 +1814,17 @@ def test_eddy_correction_flow_rejects_bad_inputs(tmp_path):
         npt.assert_raises(
             ValueError, EddyCorrectionFlow().run, *args, out_dir=str(tmp_path), **kwargs
         )
+
+
+def test_save_load_affines_round_trip(tmp_path):
+    rng = np.random.default_rng(1234)
+    affines = np.repeat(np.eye(4)[..., None], 3, axis=-1)
+    affines[:3, :, :] += rng.uniform(-5, 5, size=(3, 4, 3)).round(6)
+    fname = tmp_path / "affines.txt"
+    save_affines(fname, affines)
+
+    lines = fname.read_text().splitlines()
+    npt.assert_equal(lines[0], "# Array shape: (4, 4, 3)")
+    npt.assert_equal(lines.count("# New slice"), 4)
+    npt.assert_allclose(load_affines(fname), affines, atol=1e-6)
+    npt.assert_equal(load_affines(str(fname)).shape, (4, 4, 3))

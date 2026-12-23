@@ -47,6 +47,42 @@ from dipy.workflows.workflow import Workflow
 pd, have_pd, _ = optional_package("pandas")
 
 
+def save_affines(fname, affines):
+    """Save a stack of per-volume affines as text.
+
+    The file starts with a ``# Array shape: ...`` line, and each block
+    ``affines[i]`` is followed by a ``# New slice`` line.
+
+    Parameters
+    ----------
+    fname : str or Path
+        Output text file.
+    affines : ndarray, shape (4, 4, N)
+        Affines, one per volume along the last axis.
+    """
+    with Path(fname).open("w") as outfile:
+        outfile.write(f"# Array shape: {affines.shape}\n")
+        for affine_slice in affines:
+            np.savetxt(outfile, affine_slice, fmt="%-12.6f")
+            outfile.write("# New slice\n")
+
+
+def load_affines(fname):
+    """Load a stack of affines saved by :func:`save_affines`.
+
+    Parameters
+    ----------
+    fname : str or Path
+        Text file written by :func:`save_affines`.
+
+    Returns
+    -------
+    ndarray, shape (4, 4, N)
+        Affines, one per volume along the last axis.
+    """
+    return np.loadtxt(fname, comments="#", ndmin=2).reshape(4, 4, -1)
+
+
 def check_dimensions(static, moving):
     """Check the dimensions of the input images.
 
@@ -1100,12 +1136,7 @@ class MotionCorrectionFlow(Workflow):
 
             # Saving the corrected image file
             save_nifti(omoved, reg_img.get_fdata(), affine)
-            # Write the affine matrix array to disk
-            with open(oafffine, "w") as outfile:
-                outfile.write(f"# Array shape: {reg_affines.shape}\n")
-                for affine_slice in reg_affines:
-                    np.savetxt(outfile, affine_slice, fmt="%-12.6f")
-                    outfile.write("# New slice\n")
+            save_affines(oafffine, reg_affines)
             np.savetxt(obvecs, reoriented_gtab.bvecs.T, fmt="%.8f")
             logger.info(f"Reoriented b-vectors saved as {obvecs}")
 
@@ -2223,9 +2254,5 @@ class EddyCorrectionFlow(Workflow):
             np.savetxt(obvecs, bvecs_rot, fmt="%.8f")
             np.savetxt(obvals, bvals[None], fmt="%g")
             affines = np.moveaxis(info["affines"], 0, -1)
-            with open(oaffine, "w") as outfile:
-                outfile.write(f"# Array shape: {affines.shape}\n")
-                for affine_slice in affines:
-                    np.savetxt(outfile, affine_slice, fmt="%-12.6f")
-                    outfile.write("# New slice\n")
+            save_affines(oaffine, affines)
             logger.info(f"Corrected series saved as {ocorrected}")

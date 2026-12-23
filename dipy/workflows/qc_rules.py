@@ -22,6 +22,8 @@ overridden by a ``qc_rules`` table inside a ``[[pipeline]]`` stage.
 import copy
 import math
 
+from dipy.workflows.toml_io import format_toml_config, toml_value
+
 _DENOISE_RULES = {
     "min_ssim": 0.80,
     "min_snr_ratio": 0.90,
@@ -196,6 +198,37 @@ def rule_errors(*, cli, rules, where):
     return errors
 
 
+def _rule_tables(config):
+    """Walk the rule override tables of a pipeline configuration.
+
+    Parameters
+    ----------
+    config : dict
+        Pipeline configuration, read for its ``qc_rules`` table, when it is
+        a table, and the ``qc_rules`` of its ``[[pipeline]]`` stages.
+
+    Yields
+    ------
+    where : str
+        Location of the table, for messages.
+    cli : str
+        CLI the rules apply to.
+    rules : object
+        Overrides read from the configuration.
+    """
+    tables = config.get("qc_rules", {})
+    if isinstance(tables, dict):
+        for cli, rules in tables.items():
+            yield f"[qc_rules.{cli}]", cli, rules
+    for stage in config.get("pipeline", []):
+        if "qc_rules" in stage:
+            yield (
+                f"Stage '{stage.get('name')}' qc_rules",
+                stage.get("cli", ""),
+                stage["qc_rules"],
+            )
+
+
 def config_rule_errors(*, config):
     """List the problems of every rule override of a pipeline configuration.
 
@@ -210,20 +243,14 @@ def config_rule_errors(*, config):
     list of str
         One message per problem.
     """
-    errors = []
     tables = config.get("qc_rules", {})
     if not isinstance(tables, dict):
         return [f"[qc_rules]: expected a table, got {tables!r}"]
-    for cli, rules in tables.items():
-        errors += rule_errors(cli=cli, rules=rules, where=f"[qc_rules.{cli}]")
-    for stage in config.get("pipeline", []):
-        if "qc_rules" in stage:
-            errors += rule_errors(
-                cli=stage.get("cli", ""),
-                rules=stage["qc_rules"],
-                where=f"Stage '{stage.get('name')}' qc_rules",
-            )
-    return errors
+    return [
+        error
+        for where, cli, rules in _rule_tables(config)
+        for error in rule_errors(cli=cli, rules=rules, where=where)
+    ]
 
 
 def stage_rules(*, cli, config_rules=None, stage_rules=None):
@@ -310,6 +337,30 @@ def check_rules(*, rules, measures):
     return results
 
 
+def format_rule_value(*, value):
+    """Rule value or limit as text, for logs and reports.
+
+    Parameters
+    ----------
+    value : object
+        Value measured or limit of a rule, from ``check_rules``.
+
+    Returns
+    -------
+    str
+        Floats to 4 significant digits, lists joined, yes/no for booleans.
+    """
+    if value is None:
+        return "not measured"
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    if isinstance(value, float):
+        return f"{value:.4g}"
+    if isinstance(value, (list, tuple)):
+        return ", ".join(str(v) for v in value)
+    return str(value)
+
+
 def format_rule(*, result):
     """One-line description of a rule check, for logs and reports.
 
@@ -331,16 +382,17 @@ def format_rule(*, result):
     if rule.startswith(("min_", "max_")):
         if isinstance(value, str):
             return f"{rule}: {value} is not a finite number"
-        if isinstance(value, float):
-            value = f"{value:.4g}"
         sign = {
             (True, True): "≥",
             (True, False): "<",
             (False, True): "≤",
             (False, False): ">",
         }[(rule.startswith("min_"), result["ok"])]
-        return f"{rule}: {value} {sign} {limit:g}"
-    return f"{rule}: {'yes' if value else 'no'}"
+        return (
+            f"{rule}: {format_rule_value(value=value)} {sign} "
+            f"{format_rule_value(value=limit)}"
+        )
+    return f"{rule}: {format_rule_value(value=value)}"
 
 
 def default_rules(*, clis):
@@ -363,16 +415,18 @@ def default_rules(*, clis):
     }
 
 
-def _format_limit(limit):
-    """TOML text of a rule limit."""
-    if isinstance(limit, bool):
-        return "true" if limit else "false"
-    if isinstance(limit, list):
-        return "[" + ", ".join(f'"{v}"' for v in limit) + "]"
-    return f"{limit:g}" if isinstance(limit, float) else str(limit)
+_RULES_HEADER = """\
+# Hard QC rules. When a stage breaks one, the stages that depend on it are
+# not computed; run with --continue_on_error to compute them anyway.
+# min_<x> / max_<x> bound a measure, <x> = true requires a check to pass,
+# required_<x> lists names that must be found; false turns a rule off.
+# The defaults below are commented out: uncomment a table header and the
+# lines to change, the other rules follow the defaults of the DIPY that runs.
+# A stage can override them with its own table: qc_rules = { min_ssim = 0.7 }
+"""
 
 
-def format_rules_toml(*, clis):
+def format_rules_toml(*, clis, skip=()):
     """Commented-out ``[qc_rules.<cli>]`` tables of the default rules of CLIs.
 
     Commented out, the defaults document the rules without freezing them: a
@@ -383,18 +437,22 @@ def format_rules_toml(*, clis):
     ----------
     clis : iterable of str
         CLIs of the pipeline; those without rules are left out.
+    skip : collection of str, optional
+        CLIs left out, such as those whose rules the configuration sets.
 
     Returns
     -------
     str
-        TOML text, empty when no CLI has rules.
+        A comment explaining the rules, then the tables, empty when no CLI
+        has rules.
     """
-    blocks = []
-    for cli, rules in default_rules(clis=clis).items():
-        lines = [f"# [qc_rules.{cli}]"]
-        lines += [f"# {rule} = {_format_limit(limit)}" for rule, limit in rules.items()]
-        blocks.append("\n".join(lines))
-    return "\n\n".join(blocks)
+    rules = default_rules(clis=[cli for cli in clis if cli not in skip])
+    if not rules:
+        return ""
+    text = format_toml_config({"qc_rules": rules}).rstrip("\n")
+    return _RULES_HEADER + "\n".join(
+        f"# {line}" if line else line for line in text.split("\n")
+    )
 
 
 def rule_overrides(*, config):
@@ -416,23 +474,13 @@ def rule_overrides(*, config):
     list of str
         One message per rule whose limit differs from the default.
     """
-    tables = config.get("qc_rules", {})
-    sources = [
-        (f"[qc_rules.{cli}]", cli, rules)
-        for cli, rules in (tables.items() if isinstance(tables, dict) else [])
-    ]
-    sources += [
-        (f"Stage '{stage.get('name')}'", stage.get("cli", ""), stage["qc_rules"])
-        for stage in config.get("pipeline", [])
-        if "qc_rules" in stage
-    ]
     messages = []
-    for where, cli, rules in sources:
+    for where, cli, rules in _rule_tables(config):
         defaults = QC_RULES.get(cli, {})
         for rule, limit in (rules or {}).items():
             if rule in defaults and limit != defaults[rule]:
                 messages.append(
-                    f"{where} {rule} = {_format_limit(limit)} "
-                    f"(default {_format_limit(defaults[rule])})"
+                    f"{where}: {rule} = {toml_value(value=limit)} "
+                    f"(default {toml_value(value=defaults[rule])})"
                 )
     return messages
