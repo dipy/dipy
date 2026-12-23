@@ -1468,6 +1468,7 @@ class SUCORFlow(Workflow):
         skip_harmonize_gain=False,
         eddy=False,
         eddy_iters=2,
+        eddy_interpolation="cubic",
         bvalues_files_plus=None,
         bvectors_files_plus=None,
         bvalues_files_minus=None,
@@ -1584,6 +1585,9 @@ class SUCORFlow(Workflow):
         eddy_iters : int, optional
             With ``eddy``: number of rounds in which every volume is predicted
             from the others and corrected against its prediction.
+        eddy_interpolation : str, optional
+            With ``eddy``: final-pass resampling kernel ('cubic' B-spline with
+            negatives clamped to zero, or 'linear' trilinear).
         bvalues_files_plus : str or Path, optional
             Path to the b-values file of ``input_files_plus``. With ``eddy``,
             auto-discovered next to ``input_files_plus`` if omitted; without
@@ -1807,6 +1811,7 @@ class SUCORFlow(Workflow):
                     hdrs=(img_plus.header, img_minus.header),
                     pe_axis=pe_axis,
                     eddy_iters=eddy_iters,
+                    eddy_interpolation=eddy_interpolation,
                     sucor_kwargs={**sucor_kwargs, "field_scale": scale},
                     **unc_kwargs,
                 )
@@ -1980,6 +1985,7 @@ class SUCORFlow(Workflow):
         *,
         pe_axis,
         eddy_iters,
+        eddy_interpolation,
         sucor_kwargs,
         uncertainty,
         unc_out,
@@ -2012,6 +2018,8 @@ class SUCORFlow(Workflow):
             Phase-encoding axis of the voxel array.
         eddy_iters : int
             Number of prediction and correction rounds.
+        eddy_interpolation : str
+            Final-pass resampling kernel ('cubic' or 'linear').
         sucor_kwargs : dict
             Other arguments of :func:`dipy.align.sucor.sucor`; its
             ``num_threads`` also sets the worker processes of the eddy
@@ -2085,6 +2093,7 @@ class SUCORFlow(Workflow):
             minus_affine=info.get("minus_affine"),
             n_iter=eddy_iters,
             num_processes=sucor_kwargs["num_threads"],
+            interpolation=eddy_interpolation,
             verbose=True,
         )
         save_nifti(oplus, eddy_plus, affine, hdr=hdrs[0])
@@ -2128,6 +2137,7 @@ class EddyCorrectionFlow(Workflow):
         pe_axis=None,
         pe_direction=None,
         eddy_iters=2,
+        interpolation="cubic",
         num_processes=None,
         out_dir="",
         out_corrected="eddy_corrected.nii.gz",
@@ -2171,6 +2181,9 @@ class EddyCorrectionFlow(Workflow):
         eddy_iters : int, optional
             Number of rounds in which every volume is predicted from the
             others and corrected against its prediction.
+        interpolation : str, optional
+            Final-pass resampling kernel ('cubic' B-spline with negatives
+            clamped to zero, or 'linear' trilinear).
         num_processes : int, optional
             Worker processes, one volume each. If None, as many as there are
             usable CPUs.
@@ -2217,6 +2230,7 @@ class EddyCorrectionFlow(Workflow):
                 affine=img.affine,
                 n_iter=eddy_iters,
                 num_processes=num_processes,
+                interpolation=interpolation,
                 verbose=True,
             )
             save_nifti(ocorrected, corrected, img.affine)

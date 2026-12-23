@@ -466,7 +466,8 @@ def test_lone_b0_is_not_moved():
     corrected, _, info = sucor_eddy.eddy_correct_series(
         series, bvals, bvecs, np.zeros(shape), 0, n_iter=1, num_processes=1
     )
-    assert_allclose(corrected[..., 0], series[..., 0], atol=1e-3)
+    assert_allclose(corrected[..., 0], np.maximum(series[..., 0], 0.0), atol=1e-3)
+    assert corrected.min() >= 0.0
     assert_equal(info["affines"][0], np.eye(4))
 
 
@@ -772,3 +773,99 @@ def test_eddy_series_and_pair_inprocess_options():
     assert_equal(c_sp.shape, series.shape)
     assert_equal(b_sp.shape, (3, 8))
     assert_equal(info_sp["n_workers"], 2)
+
+
+def test_joint_resample_cubic_matches_scipy_and_clamps_negatives():
+    rng = np.random.default_rng(17)
+    shape = (14, 16, 12)
+    vol = np.zeros(shape, dtype=np.float64)
+    vol[4:10, 4:12, 3:9] = 100.0
+    A = np.eye(4)
+    A[:3, :3] += rng.normal(0, 0.02, (3, 3))
+    A[:3, 3] = [0.4, -0.7, 0.6]
+    for pe in range(3):
+        field = gaussian_filter(rng.normal(0, 4, shape), 2.0)
+        grad = np.ascontiguousarray(np.gradient(field, axis=pe))
+        eddy = gaussian_filter(rng.normal(0, 1.5, shape), 2.5)
+        eddy_grad = np.ascontiguousarray(np.gradient(eddy, axis=pe, edge_order=2))
+
+        for motion in (A, None):
+            x = np.indices(shape, dtype=np.float64).reshape(3, -1)
+            x[pe] += eddy.reshape(-1)
+            if motion is not None:
+                x = motion[:3, :3] @ x + motion[:3, 3:4]
+            f_at = map_coordinates(field, x, order=1, mode="nearest")
+            g_at = map_coordinates(grad, x, order=1, mode="nearest")
+            x[pe] += f_at
+            clipped = np.vstack(
+                [np.clip(x[ax], 0.0, shape[ax] - 1.0) for ax in range(3)]
+            )
+            raw_ref = map_coordinates(vol, clipped, order=3, mode="mirror")
+            assert raw_ref.min() < -1.0
+            expected = np.maximum(
+                raw_ref * np.abs(1.0 + g_at) * np.abs(1.0 + eddy_grad.reshape(-1)),
+                0.0,
+            )
+            out = sucor_eddy._joint_resample(
+                vol, field, grad, motion, pe, eddy=eddy, eddy_grad=eddy_grad, order=3
+            )
+            assert out.min() >= 0.0
+            assert_allclose(out.reshape(-1), expected, rtol=1e-10, atol=1e-10)
+    out_buf = np.empty(shape, dtype=np.float64)
+    zero = np.zeros(shape, dtype=np.float64)
+    assert_raises(
+        ValueError, joint_resample, vol, zero, zero, None, 0, out_buf, None, None, 2
+    )
+
+
+def test_eddy_series_cubic_default_and_non_negative():
+    shape = (18, 20, 14)
+    base = np.zeros(shape, dtype=np.float64)
+    base[4:14, 4:16, 3:11] = 100.0
+    rng = np.random.default_rng(23)
+    n = 8
+    bvals = np.array([0.0, 0.0] + [1000.0] * (n - 2))
+    dirs = rng.standard_normal((3, n))
+    dirs /= np.linalg.norm(dirs, axis=0)
+    dirs[:, :2] = 0.0
+    series = np.stack([base * (1.0 - 0.3 * (b > 0)) for b in bvals], axis=-1)
+    field = np.full(shape, 0.5, dtype=np.float64)
+
+    c_cub, _, i_cub = sucor_eddy.eddy_correct_series(
+        series,
+        bvals,
+        dirs,
+        field,
+        0,
+        n_iter=2,
+        num_processes=1,
+        correct_motion=False,
+    )
+    c_lin, _, i_lin = sucor_eddy.eddy_correct_series(
+        series,
+        bvals,
+        dirs,
+        field,
+        0,
+        n_iter=2,
+        num_processes=1,
+        correct_motion=False,
+        interpolation="linear",
+    )
+    assert_equal(i_cub["interpolation"], "cubic")
+    assert_equal(i_lin["interpolation"], "linear")
+    assert c_cub.min() >= 0.0
+    assert c_lin.min() >= 0.0
+    assert not np.allclose(c_cub, c_lin)
+    assert_raises(
+        ValueError,
+        sucor_eddy.eddy_correct_series,
+        series,
+        bvals,
+        dirs,
+        field,
+        0,
+        n_iter=1,
+        num_processes=1,
+        interpolation="nearest",
+    )
