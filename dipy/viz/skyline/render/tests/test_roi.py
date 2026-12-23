@@ -1,13 +1,22 @@
+import logging
+
 import numpy as np
 import pytest
 
+from dipy.io.image import load_nifti
 from dipy.utils.optpkg import optional_package
 
 _, has_fury, _ = optional_package("fury", min_version="2.2.0")
 if not has_fury:
     pytest.skip("Requires fury>=2.2.0", allow_module_level=True)
 else:
-    from dipy.viz.skyline.render.roi import ROI3D, create_roi_visualization
+    from dipy.viz.skyline.render.roi import (
+        ROI3D,
+        create_roi_visualization,
+        drawn_roi_color,
+        pencil_color,
+        save_roi,
+    )
 
 
 def _binary_roi(shape=(16, 16, 16)):
@@ -16,6 +25,18 @@ def _binary_roi(shape=(16, 16, 16)):
     sl = tuple(slice(4, 12) for _ in range(len(shape)))
     roi[sl] = 1
     return roi
+
+
+def test_pencil_color_is_yellow_unless_the_background_has_it():
+    assert pencil_color() == (1, 1, 0)
+    assert pencil_color(background=np.array([[1.0, 1.0, 0.0]])) != (1, 1, 0)
+
+
+def test_drawn_roi_color_takes_the_next_color_that_stands_out():
+    palette = iter([(1, 0, 0), (0, 1, 0), (0, 0, 1)])
+
+    assert drawn_roi_color(palette, np.array([[1.0, 0.0, 0.0]])) == (0, 1, 0)
+    assert next(palette) == (0, 0, 1)
 
 
 def test_create_roi_visualization_rejects_invalid_input():
@@ -161,19 +182,16 @@ def _surface_box(viz):
     return (low + high) / 2, high - low
 
 
-def test_roi3d_drawn_surface_is_centred_on_its_voxels_and_loaded_is_not():
+def test_roi3d_surface_is_centred_on_its_voxels():
     mask = np.zeros((8, 8, 8), dtype=np.uint8)
     mask[4, 3, 2] = 1
     affine = np.array([[2.0, 0, 0, 10], [0, 3.0, 0, 20], [0, 0, 4.0, 30], [0, 0, 0, 1]])
     voxel_centre = (affine @ [4, 3, 2, 1])[:3]
 
-    loaded = ROI3D("loaded", mask, affine=affine)
-    drawn = ROI3D("drawn", mask, affine=affine, outline=np.zeros((3, 3)))
+    centre, extent = _surface_box(ROI3D("mask", mask, affine=affine))
 
-    centre, extent = _surface_box(drawn)
     np.testing.assert_allclose(centre, voxel_centre)
-    np.testing.assert_allclose(extent, [2, 3, 4])
-    np.testing.assert_allclose(_surface_box(loaded)[0], voxel_centre + [1, 1.5, 2])
+    np.testing.assert_allclose(extent, [2, 3, 4], rtol=0.1)
 
 
 def test_roi3d_keeps_its_constructor_color():
@@ -193,3 +211,76 @@ def test_roi3d_reports_a_drawn_outline():
     assert viz.outline is outline
     assert "Outline: 4 points" in viz._info
     assert "Outline" not in ROI3D("plain", _binary_roi())._info
+
+
+def test_roi3d_smooths_the_surface_without_changing_the_mask():
+    x, y = np.mgrid[:20, :20]
+    mask = ((x - 10) ** 2 + (y - 10) ** 2 <= 49)[..., None].astype(np.uint8)
+    original = mask.copy()
+
+    viz = ROI3D("disk", mask, affine=np.eye(4))
+    smoothed = viz.actor.children[0].geometry.positions.data.copy()
+    viz._create_roi_actor(iterations=0)
+
+    voxel_surface = viz.actor.children[0].geometry.positions.data
+    assert not np.allclose(smoothed, voxel_surface)
+    np.testing.assert_array_equal(viz.roi, original)
+
+
+@pytest.mark.parametrize("name", ["mask", "mask.nii", "mask.nii.gz"])
+def test_save_roi_on_its_own_grid_keeps_the_voxels(tmp_path, name):
+    roi = _binary_roi().astype(bool)
+
+    path = save_roi(tmp_path / name, roi, roi.shape, None)
+
+    assert path == tmp_path / "mask.nii.gz"
+    data, affine = load_nifti(path)
+    assert data.dtype == np.uint8
+    np.testing.assert_array_equal(data, roi)
+    np.testing.assert_array_equal(affine, np.eye(4))
+
+
+def test_save_roi_interpolates_onto_the_reference_grid(tmp_path):
+    roi = np.zeros((4, 4, 4), dtype=np.uint8)
+    roi[2:, 2:, 2:] = 1
+    coarse = np.diag([2.0, 2.0, 2.0, 1.0])
+
+    path = save_roi(tmp_path / "fine", roi, (8, 8, 8), np.eye(4), affine=coarse)
+
+    # Linear weights of the block along one axis, sampled every half voxel.
+    weights = np.array([0, 0, 0, 0.5, 1, 1, 1, 0.5])
+    expected = np.einsum("i,j,k->ijk", weights, weights, weights) >= 0.5
+    data, affine = load_nifti(path)
+    np.testing.assert_array_equal(data, expected)
+    np.testing.assert_array_equal(affine, np.eye(4))
+
+
+def test_save_roi_warns_when_nothing_lands_on_the_reference(tmp_path, caplog):
+    far = np.eye(4)
+    far[:3, 3] = 100
+
+    with caplog.at_level(logging.WARNING):
+        path = save_roi(tmp_path / "far", _binary_roi(), (4, 4, 4), far)
+
+    assert "is empty" in caplog.text
+    assert not load_nifti(path)[0].any()
+
+
+def test_roi3d_smoothing_keeps_isolated_voxels_of_a_large_roi(caplog):
+    mask = np.zeros((70, 70, 70), dtype=np.uint8)
+    mask[5, 5, 5] = mask[65, 65, 65] = 1
+
+    with caplog.at_level(logging.WARNING):
+        viz = ROI3D("scattered", mask, affine=np.eye(4))
+
+    assert caplog.text == ""
+    assert len(viz.actor.children) == 2
+    for actor in viz.actor.children:
+        low, high = actor.get_world_bounding_box()
+        assert np.all(high - low > 0.8)
+
+
+def test_roi3d_with_no_voxels_draws_nothing():
+    viz = ROI3D("empty", np.zeros((4, 4, 4), dtype=np.uint8), affine=np.eye(4))
+
+    assert len(viz.actor.children) == 0
