@@ -13,6 +13,7 @@ from dipy.io.peaks import load_pam
 from dipy.reconst.mcsd import have_cvxpy
 from dipy.reconst.shm import descoteaux07_legacy_msg, sph_harm_ind_list
 from dipy.testing import assert_warns
+from dipy.workflows.base import IntrospectiveArgumentParser
 from dipy.workflows.reconst import ReconstCSDFlow, ReconstQBallBaseFlow, ReconstSDTFlow
 
 needs_cvxpy = pytest.mark.skipif(not have_cvxpy, reason="Requires CVXPY")
@@ -58,6 +59,37 @@ def test_reconst_csd(tmp_path):
             category=PendingDeprecationWarning,
         )
         reconst_flow_core(tmp_path, ReconstCSDFlow)
+
+
+def test_reconst_csd_roi_radii(tmp_path):
+    parser = IntrospectiveArgumentParser()
+    parser.add_workflow(ReconstCSDFlow())
+    for cli, expected in ((["2"], [2]), (["2", "2", "1"], [2, 2, 1])):
+        args = parser.parse_args(["dwi", "bval", "bvec", "mask", "--roi_radii", *cli])
+        npt.assert_equal(args.roi_radii, expected)
+
+    data_path, bval_path, bvec_path = get_fnames(name="small_64D")
+    volume, affine = load_nifti(data_path)
+    mask_path = tmp_path / "mask.nii.gz"
+    save_nifti(mask_path, np.ones(volume.shape[:3], dtype=np.uint8), affine)
+    for roi_radii in ([2], [2, 2, 1]):
+        out_dir = tmp_path / "x".join(map(str, roi_radii))
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                message=descoteaux07_legacy_msg,
+                category=PendingDeprecationWarning,
+            )
+            ReconstCSDFlow().run(
+                data_path,
+                bval_path,
+                bvec_path,
+                mask_path,
+                roi_radii=roi_radii,
+                sh_order_max=4,
+                out_dir=out_dir,
+            )
+        npt.assert_(any(out_dir.iterdir()))
 
 
 def test_reconst_sdt(tmp_path):

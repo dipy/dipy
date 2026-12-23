@@ -69,3 +69,30 @@ def pinv(a, *, rcond=1e-15):
     return np.einsum(
         "...ij,...jk", np.transpose(v, swap) * s[..., None, :], np.transpose(u, swap)
     )
+
+
+def normalize_tuple(value, *, size=3):
+    """Return one value or a sequence of values as a tuple of a given size.
+
+    Parameters
+    ----------
+    value : number or array-like, (1,) or (size,)
+        One value to repeat, or one value per element.
+    size : int, optional
+        Number of elements in the output.
+
+    Returns
+    -------
+    values : tuple
+        Tuple with `size` elements.
+
+    Raises
+    ------
+    ValueError
+        If `value` does not hold one or `size` values.
+    """
+    values = np.array(value, ndmin=1)
+    if values.ndim != 1 or values.size not in (1, size):
+        raise ValueError(f"Expected 1 or {size} values, got {value!r}")
+    values = tuple(values.tolist())
+    return values * size if len(values) == 1 else values
