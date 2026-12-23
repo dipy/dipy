@@ -1,5 +1,6 @@
 from datetime import UTC, date, datetime, time, timedelta, timezone
 import hashlib
+import html
 import json
 import logging
 import os
@@ -596,6 +597,33 @@ def test_broken_qc_rule_stops_the_dependent_stages_only(tmp_path):
     stages = {s["name"]: s for s in info["stages"]}
     npt.assert_equal(stages["denoise"].get("skipped"), "restart")
     assert (tmp_path / "mask.nii.gz").exists()
+
+
+def test_broken_qc_rule_blocks_the_stages_skipped_by_start(tmp_path):
+    paths = _phantom(tmp_path)
+    io_config = {**paths, "out_dir": str(tmp_path)}
+    config = _rules_config(denoise_rules={"min_ssim": 0.0, "min_snr_ratio": False})
+    config["pipeline"].append(
+        {
+            "name": "mask_again",
+            "cli": "dipy_mask",
+            "input_files": "${mask.out_mask}",
+            "lb": 0.5,
+            "out_mask": "mask_again.nii.gz",
+        }
+    )
+    execute_semantic_pipeline(config=config, io_config=io_config)
+    assert (tmp_path / "mask.nii.gz").exists()
+
+    config["pipeline"][0]["qc_rules"]["min_ssim"] = 1.5
+    info = execute_semantic_pipeline(
+        config=config, io_config=io_config, start="mask_again"
+    )
+    npt.assert_equal(list(info["qc_stops"]), ["denoise"])
+    npt.assert_equal(info["blocked"], {"mask": "denoise", "mask_again": "denoise"})
+    stages = {s["name"]: s for s in info["stages"]}
+    npt.assert_equal(stages["mask"]["skipped"], "blocked")
+    npt.assert_equal(stages["raw_mask"]["skipped"], "restart")
 
 
 def test_continue_on_error_computes_the_dependent_stages(tmp_path):
@@ -1601,7 +1629,9 @@ def test_pipeline_warnings_reach_the_report(tmp_path):
                 "name": "data_info",
                 "cli": "dipy_info",
                 "input_files": ["${io.dwi}", "${io.bvals}", "${io.bvecs}"],
-            }
+            },
+            {"name": "mask", "cli": "dipy_mask", "input_files": "${io.dwi}", "lb": 15},
+            {"name": "mask2", "cli": "dipy_mask", "input_files": "${io.dwi}", "lb": 9},
         ]
     }
     warning = "Phase encoding <unknown>: 'j' is assumed."
@@ -1614,11 +1644,18 @@ def test_pipeline_warnings_reach_the_report(tmp_path):
         warnings=[warning],
     )
 
+    # renaming the clashing outputs keeps the input warnings
     npt.assert_equal(info["warnings"], [warning])
+    npt.assert_equal(len(info["renamed_outputs"]), 2)
     page = report_path.read_text(encoding="utf-8")
-    npt.assert_equal(
-        "Phase encoding &lt;unknown&gt;: &#x27;j&#x27; is assumed." in page, True
-    )
+    summary = page.index('<section id="summary">')
+    shown = page.index("Phase encoding &lt;unknown&gt;: &#x27;j&#x27; is assumed.")
+    assert summary < shown < page.index('<section id="configuration">')
+    # the renamed outputs are information, under the references
+    renamed = page.index(html.escape(info["renamed_outputs"][0]))
+    assert page.index("<h2>Information</h2>") < renamed
+    assert page.index("<h2>References</h2>") < page.index("<h2>Information</h2>")
+    npt.assert_equal(page.count("<strong>Warning:</strong>"), 1)
 
 
 @pytest.mark.parametrize("pipeline_name", ["preprocessing", "full"])

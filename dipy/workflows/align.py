@@ -2140,6 +2140,75 @@ class SUCORFlow(Workflow):
         )
 
 
+def _field_in_voxels(*, field_file, field_units, img, axis):
+    """Susceptibility field of ``img``, in voxels along PE; zeros without one."""
+    if not field_file:
+        return np.zeros(img.shape[:3])
+    field_img = nib.load(field_file)
+    _check_same_grid(img, field_img)
+    field = np.asarray(field_img.dataobj, dtype=np.float64)
+    if field_units == "mm":
+        field = field / nib.affines.voxel_sizes(img.affine)[axis]
+    return field
+
+
+def load_eddy_transforms(
+    *,
+    dwi_file,
+    affine_file,
+    params_file,
+    field_file=None,
+    field_units="mm",
+    pe_axis=None,
+    pe_direction=None,
+):
+    """Read the transforms ``dipy_correct_eddy`` saved for a series.
+
+    Parameters
+    ----------
+    dwi_file : str or Path
+        Series the transforms apply to, on the grid of the corrected one.
+    affine_file : str or Path
+        ``out_affine`` of ``dipy_correct_eddy``.
+    params_file : str or Path
+        ``out_eddy_params`` of ``dipy_correct_eddy``.
+    field_file : str or Path, optional
+        ``field_file`` given to ``dipy_correct_eddy``.
+    field_units : {'mm', 'voxels'}, optional
+        Units of ``field_file``.
+    pe_axis : int, optional
+        Phase-encoding axis given to ``dipy_correct_eddy``.
+    pe_direction : str, optional
+        Phase-encoding direction given to ``dipy_correct_eddy``.
+
+    Returns
+    -------
+    susc_field : ndarray, shape (X, Y, Z)
+        Susceptibility field in voxels along PE.
+    pe_axis : int
+        Phase-encoding axis.
+    affines : ndarray, shape (N, 4, 4)
+        World transform of each volume.
+    eddy_coefs : ndarray, shape (N, k)
+        Eddy field coefficients of each volume.
+
+    See Also
+    --------
+    dipy.align.sucor_eddy.apply_eddy_correction : Apply them to the series.
+    """
+    axis, _ = resolve_phase_encoding_axis(
+        pe_axis=pe_axis, pe_direction=pe_direction, nifti_paths=[dwi_file]
+    )
+    field = _field_in_voxels(
+        field_file=field_file,
+        field_units=field_units,
+        img=nib.load(dwi_file),
+        axis=axis,
+    )
+    affines = np.moveaxis(load_affines(affine_file), -1, 0)
+    return field, axis, affines, np.loadtxt(params_file, ndmin=2)
+
+
 class EddyCorrectionFlow(Workflow):
     """Eddy-current, motion and susceptibility correction of one DWI series."""
 
@@ -2165,6 +2234,7 @@ class EddyCorrectionFlow(Workflow):
         out_bvecs="eddy_corrected.bvec",
         out_bvals="eddy_corrected.bval",
         out_affine="eddy_affine.txt",
+        out_eddy_params="eddy_params.txt",
     ):
         """Correct eddy currents, head motion and a susceptibility field.
 
@@ -2216,13 +2286,17 @@ class EddyCorrectionFlow(Workflow):
         out_affine : string, optional
             Name of the world transforms from the corrected grid to the raw
             series, shape (4, 4, N), in the layout of ``dipy_correct_motion``.
+        out_eddy_params : string, optional
+            Name of the eddy field coefficients, one row per volume. With
+            ``out_affine`` they correct another series of the same grid
+            (:func:`load_eddy_transforms`).
         """
         if field_units not in ("mm", "voxels"):
             raise ValueError(
                 f"field_units must be 'mm' or 'voxels', not {field_units!r}"
             )
         io_it = self.get_io_iterator()
-        for dwi, bval, bvec, ocorrected, obvecs, obvals, oaffine in io_it:
+        for dwi, bval, bvec, ocorrected, obvecs, obvals, oaffine, oparams in io_it:
             axis, source = resolve_phase_encoding_axis(
                 pe_axis=pe_axis, pe_direction=pe_direction, nifti_paths=[dwi]
             )
@@ -2230,13 +2304,9 @@ class EddyCorrectionFlow(Workflow):
             img = nib.load(dwi)
             data = np.asarray(img.dataobj)
             bvals, bvecs = read_bvals_bvecs(bval, bvec)
-            field = np.zeros(data.shape[:3])
-            if field_file:
-                field_img = nib.load(field_file)
-                _check_same_grid(img, field_img)
-                field = np.asarray(field_img.dataobj, dtype=np.float64)
-                if field_units == "mm":
-                    field = field / nib.affines.voxel_sizes(img.affine)[axis]
+            field = _field_in_voxels(
+                field_file=field_file, field_units=field_units, img=img, axis=axis
+            )
 
             logger.info(f"Eddy-current and motion correction, {eddy_iters} rounds")
             corrected, bvecs_rot, info = eddy_correct_series(
@@ -2255,4 +2325,5 @@ class EddyCorrectionFlow(Workflow):
             np.savetxt(obvals, bvals[None], fmt="%g")
             affines = np.moveaxis(info["affines"], 0, -1)
             save_affines(oaffine, affines)
+            np.savetxt(oparams, info["eddy_coefs"], fmt="%.8g")
             logger.info(f"Corrected series saved as {ocorrected}")

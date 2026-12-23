@@ -599,6 +599,13 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             margin-top: 2px;
         }}
 
+        .info-list {{
+            color: #374151;
+            font-size: 13px;
+            line-height: 1.7;
+            padding-left: 20px;
+        }}
+
         .qc-summary {{
             background: #fff7ed;
             border-left: 3px solid #E87722;
@@ -1642,7 +1649,7 @@ def generate_pipeline_section(*, dag_visualization, execution_order):
     """
 
 
-def generate_methods_section(*, records, pipeline_name):
+def generate_methods_section(*, records, pipeline_name, renamed_outputs=()):
     """Generate methods section with workflow citations.
 
     Parameters
@@ -1651,6 +1658,9 @@ def generate_methods_section(*, records, pipeline_name):
         Stage records.
     pipeline_name : str
         Name of the pipeline.
+    renamed_outputs : sequence of str, optional
+        Outputs renamed so that stages do not overwrite each other, listed
+        under the references.
 
     Returns
     -------
@@ -1684,6 +1694,15 @@ def generate_methods_section(*, records, pipeline_name):
         f'<div class="citation">{html.escape(citation)}</div>'
         for citation in format_references(keys)
     )
+    information = (
+        "<h2>Information</h2>"
+        "<p>Output files renamed so that stages do not overwrite each other:</p>"
+        '<ul class="info-list">'
+        + "".join(f"<li>{html.escape(note)}</li>" for note in renamed_outputs)
+        + "</ul>"
+        if renamed_outputs
+        else ""
+    )
     return f"""
     <section id="methods">
         <h1>Methods</h1>
@@ -1702,6 +1721,7 @@ DIPY, a library for the analysis of diffusion MRI data.
 Frontiers in Neuroinformatics, vol.8, no.8.
 https://doi.org/10.3389/fninf.2014.00008</div>
             {references}
+            {information}
         </div>
     </section>
     """
@@ -1782,7 +1802,9 @@ def generate_html_report(
         )
         + "</section>"
         + generate_methods_section(
-            records=[r for _, r in stages], pipeline_name=pipeline_name
+            records=[r for _, r in stages],
+            pipeline_name=pipeline_name,
+            renamed_outputs=execution_info.get("renamed_outputs", ()),
         )
     )
 

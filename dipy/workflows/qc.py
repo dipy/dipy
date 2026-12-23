@@ -25,7 +25,7 @@ from scipy.stats import median_abs_deviation
 import trx.trx_file_memmap as tmm
 
 from dipy.align.bundlemin import distance_matrix_mdf
-from dipy.align.sucor_eddy import bvec_rotation
+from dipy.align.sucor_eddy import apply_eddy_correction, bvec_rotation
 from dipy.core.geometry import decompose_matrix
 from dipy.core.gradients import (
     get_bval_indices,
@@ -47,7 +47,7 @@ from dipy.tracking.streamline import set_number_of_points
 from dipy.tracking.utils import length
 from dipy.utils.logging import logger
 from dipy.utils.optpkg import optional_package
-from dipy.workflows.align import load_affines
+from dipy.workflows.align import load_affines, load_eddy_transforms
 from dipy.workflows.cli import cli_workflow_class
 from dipy.workflows.denoise import choose_denoising_method
 from dipy.workflows.qc_rules import check_rules
@@ -2741,7 +2741,13 @@ def _ndc(*, data, mask, bvals, bvecs, b0_threshold):
         return float(neighboring_dwi_correlation(data, gtab, mask=mask))
 
 
-def _slice_outliers(*, data, mask, bvals, shell_tol, axis, excluded):
+def _slice_axis(*, metadata):
+    """Voxel axis of the slices, from ``SliceEncodingDirection``; 2 without it."""
+    direction = str(metadata.get("SliceEncodingDirection", "k"))[:1]
+    return "ijk".index(direction) if direction in ("i", "j", "k") else 2
+
+
+def _slice_outliers(*, values, slice_index, bvals, shell_tol, excluded):
     """Slices whose mean signal departs from the other volumes of the shell.
 
     Within a shell, the mean signal of a slice barely changes from one
@@ -2755,16 +2761,14 @@ def _slice_outliers(*, data, mask, bvals, shell_tol, axis, excluded):
 
     Parameters
     ----------
-    data : ndarray
-        4D DWI, in voxel order.
-    mask : ndarray of bool
-        Head foreground.
+    values : ndarray, shape (n_voxels, n_volumes)
+        DWI signal of the head voxels.
+    slice_index : ndarray of int, shape (n_voxels,)
+        Acquisition slice of each voxel.
     bvals : ndarray
         b-values, one per volume.
     shell_tol : float
         b-values closer than this belong to the same shell.
-    axis : int
-        Voxel axis along which the slices were acquired.
     excluded : ndarray of bool
         Volumes left out of their shell, such as trace-weighted ones.
 
@@ -2778,11 +2782,16 @@ def _slice_outliers(*, data, mask, bvals, shell_tol, axis, excluded):
         Volumes compared with their shell; those of shells with fewer than
         three volumes are not, and are never flagged.
     """
-    data, mask = np.moveaxis(data, axis, 2), np.moveaxis(mask, axis, 2)
-    counts = mask.sum(axis=(0, 1))
-    slices = np.flatnonzero(counts >= max(20, 0.1 * counts.max()))
+    counts = np.bincount(slice_index)
+    slices = np.flatnonzero(counts >= max(20, 0.1 * counts.max(initial=0)))
     means = (
-        np.einsum("xyzv,xyz->zv", data, mask.astype(data.dtype))[slices]
+        np.stack(
+            [
+                np.bincount(slice_index, weights=values[:, v], minlength=counts.size)
+                for v in range(values.shape[1])
+            ],
+            axis=1,
+        )[slices]
         / counts[slices, None]
     )
     flagged = np.zeros(means.shape, dtype=bool)
@@ -2855,14 +2864,11 @@ def _raw_dwi_metrics(*, path, bvals, bvecs, b0_threshold, shell_tol, metadata):
             )
         )
 
-    direction = str(metadata.get("SliceEncodingDirection", "k"))[:1]
-    axis = "ijk".index(direction) if direction in ("i", "j", "k") else 2
     slices, flagged, checked = _slice_outliers(
-        data=data,
-        mask=mask,
+        values=data[mask],
+        slice_index=np.nonzero(mask)[_slice_axis(metadata=metadata)],
         bvals=bvals,
         shell_tol=shell_tol,
-        axis=axis,
         excluded=_trace_volumes(bvals=bvals, bvecs=bvecs, b0_threshold=b0_threshold),
     )
     if slices.size and checked.any():
@@ -3409,8 +3415,11 @@ def _normalized_mutual_information(*, a, b, mask, bins=64):
     """Studholme's normalized mutual information (H(a) + H(b)) / H(a, b).
 
     1 for independent images, 2 for images that are one-to-one functions of
-    each other.
+    each other. ``None`` when undefined: an empty mask, or both images
+    constant in it.
     """
+    if not np.any(mask):
+        return None
     joint, _, _ = np.histogram2d(a[mask], b[mask], bins=bins)
     joint = joint / joint.sum()
 
@@ -3418,7 +3427,10 @@ def _normalized_mutual_information(*, a, b, mask, bins=64):
         p = p[p > 0]
         return -float(np.sum(p * np.log(p)))
 
-    return (entropy(joint.sum(1)) + entropy(joint.sum(0))) / entropy(joint)
+    joint_entropy = entropy(joint)
+    if joint_entropy == 0:
+        return None
+    return (entropy(joint.sum(1)) + entropy(joint.sum(0))) / joint_entropy
 
 
 def qc_align(*, outputs, inputs, io_config):
@@ -3484,10 +3496,13 @@ def qc_align(*, outputs, inputs, io_config):
             measures={"same_grid": True},
         )
     )
+    nmi = _normalized_mutual_information(a=static, b=moved, mask=mask)
     metrics.append(
         _metric(
             name="Normalized mutual information",
-            value=_normalized_mutual_information(a=static, b=moved, mask=mask),
+            value="not measured: no head signal in the static image"
+            if nmi is None
+            else nmi,
             help="Shared information between the two images in the head: 1 "
             "when unrelated, higher when better aligned. Compare between "
             "subjects of the same study rather than to a fixed value.",
@@ -3606,13 +3621,195 @@ def qc_eddy(*, outputs, inputs, io_config):
         Plain-language verdict on the head motion.
     """
     moved = {"out_moved": outputs.get("out_corrected", "")}
-    return qc_motion(
+    metrics, figures, summary = qc_motion(
         outputs={**outputs, **moved},
         inputs=inputs,
         io_config=io_config,
         bvec_file_frame=True,
         mean_fd_key="eddy_mean_fd_mm",
     )
+    metrics += _raw_after_eddy_metrics(
+        outputs=outputs, inputs=inputs, io_config=io_config
+    )
+    return metrics, figures, summary
+
+
+def _shell_snr_cnr(*, values, bvals, b0_threshold, shell_tol, excluded):
+    """Median SNR and CNR of each diffusion-weighted shell.
+
+    The noise is the median, over the head, of the standard deviation of
+    the b0 volumes. The SNR of a shell is the median of its mean signal over
+    that noise, its CNR the median of its standard deviation across
+    directions, the diffusion contrast, over that noise.
+
+    Parameters
+    ----------
+    values : ndarray, shape (n_voxels, n_volumes)
+        DWI signal of the head voxels.
+    bvals : ndarray
+        b-values, one per volume.
+    b0_threshold : float
+        b-value at or below which a volume counts as a b0.
+    shell_tol : float
+        b-values closer than this belong to the same shell.
+    excluded : ndarray of bool
+        Volumes left out of their shell, such as trace-weighted ones.
+
+    Returns
+    -------
+    dict
+        ``shell b-value -> (SNR, CNR)``; empty with fewer than two b0s.
+    """
+    b0 = np.flatnonzero(np.asarray(bvals) <= b0_threshold)
+    if b0.size < 2:
+        return {}
+    noise = float(np.median(np.std(values[:, b0], axis=1, ddof=1)))
+    if noise <= 0:
+        return {}
+    weighted = (np.asarray(bvals) > b0_threshold) & ~excluded
+    found = {}
+    for shell in unique_bvals_tolerance(bvals[weighted], tol=shell_tol):
+        idx = get_bval_indices(bvals, shell, tol=shell_tol)
+        idx = idx[weighted[idx]]
+        if idx.size < 2:
+            continue
+        shell_values = values[:, idx]
+        found[float(shell)] = (
+            float(np.median(shell_values.mean(axis=1))) / noise,
+            float(np.median(shell_values.std(axis=1, ddof=1))) / noise,
+        )
+    return found
+
+
+def _raw_after_eddy_metrics(*, outputs, inputs, io_config, shell_tol=100):
+    """NDC, SNR, CNR and outlier slices of the raw DWI after eddy correction.
+
+    The eddy-current correction runs on denoised data, and denoising raises
+    the NDC. Its transforms are applied here to the raw DWI of the
+    ``[io]`` section instead, so that the NDC can be compared with the one
+    of the raw DWI. Nothing is measured when the stage reads the raw DWI,
+    a series of another grid, or has no ``out_eddy_params``.
+
+    Parameters
+    ----------
+    outputs : dict
+        Stage outputs; reads ``out_affine``, ``out_eddy_params`` and
+        ``out_bvecs``.
+    inputs : dict
+        Resolved stage parameters of ``dipy_correct_eddy``.
+    io_config : dict
+        Pipeline ``[io]`` section; reads ``dwi``.
+    shell_tol : float, optional
+        b-values closer than this belong to the same shell.
+
+    Returns
+    -------
+    list of dict
+        Metric records.
+    """
+    raw = _first_path(value=io_config.get("dwi") or "")
+    series = _first_path(value=inputs.get("input_files") or "")
+    params = outputs.get("out_eddy_params") or ""
+    if not (raw and series and Path(params).is_file()):
+        return []
+    if Path(raw).resolve() == Path(series).resolve():
+        return []
+    img = nib.load(raw)
+    if img.shape != nib.load(series).shape:
+        return []
+    pe_axis = inputs.get("pe_axis")
+    field, axis, affines, coefs = load_eddy_transforms(
+        dwi_file=series,
+        affine_file=outputs["out_affine"],
+        params_file=params,
+        field_file=inputs.get("field_file") or None,
+        field_units=inputs.get("field_units") or "mm",
+        pe_axis=None if pe_axis in (None, "") else int(pe_axis),
+        pe_direction=inputs.get("pe_direction") or None,
+    )
+    bvals, bvecs, b0_threshold = _gradients(inputs=inputs, io_config=io_config)
+    rotated = read_bvals_bvecs(None, outputs["out_bvecs"])[1]
+    data = np.asarray(img.dataobj)
+    idx = _b0_indices(bvals=bvals, n_volumes=data.shape[-1], threshold=b0_threshold)
+    mask = foreground_mask(volume=data[..., idx].mean(axis=-1))
+    if np.count_nonzero(mask) < 2:
+        return []
+    corrected = apply_eddy_correction(
+        data, field, axis, affines, coefs, affine=img.affine, mask=mask
+    )
+    head = np.ones(len(corrected), dtype=bool)
+    ndc_raw = _ndc(
+        data=data[mask], mask=head, bvals=bvals, bvecs=bvecs, b0_threshold=b0_threshold
+    )
+    del data
+    ndc = _ndc(
+        data=corrected, mask=head, bvals=bvals, bvecs=rotated, b0_threshold=b0_threshold
+    )
+    excluded = _trace_volumes(bvals=bvals, bvecs=bvecs, b0_threshold=b0_threshold)
+    metrics = []
+    if ndc is not None:
+        ndc_min = QC_THRESHOLDS["ndc"]
+        metrics.append(
+            _metric(
+                name="NDC of the raw DWI after eddy correction",
+                value=ndc,
+                ok=ndc >= ndc_min,
+                rule=f"≥ {ndc_min:g}",
+                help="Neighboring DWI correlation of the raw, not denoised, "
+                "DWI corrected with the transforms of this stage. Denoising "
+                "raises the NDC, so this one is comparable to the NDC of the "
+                "raw DWI: higher means that the correction aligned the volumes."
+                + ("" if ndc_raw is None else f" Raw DWI: {ndc_raw:.3g}."),
+                measures={"eddy_raw_ndc": ndc},
+            )
+        )
+    shells = _shell_snr_cnr(
+        values=corrected,
+        bvals=bvals,
+        b0_threshold=b0_threshold,
+        shell_tol=shell_tol,
+        excluded=excluded,
+    )
+    if shells:
+        metrics.append(
+            _metric(
+                name="SNR and CNR per shell (raw DWI after eddy correction)",
+                value="; ".join(
+                    f"b={b:g}: SNR {snr:.1f}, CNR {cnr:.1f}"
+                    for b, (snr, cnr) in shells.items()
+                ),
+                help="Median over the head of the mean signal (SNR) and of its "
+                "spread across directions (CNR) of each shell, over the noise "
+                "of the b0 volumes. Both drop with the b-value; compare them "
+                "between subjects of the same protocol.",
+                measures={
+                    "min_shell_snr": min(snr for snr, _ in shells.values()),
+                    "min_shell_cnr": min(cnr for _, cnr in shells.values()),
+                },
+            )
+        )
+    _, metadata = _acquisition_metadata(dwi_path=raw, io_config=io_config)
+    slices, flagged, checked = _slice_outliers(
+        values=corrected,
+        slice_index=np.nonzero(mask)[_slice_axis(metadata=metadata)],
+        bvals=bvals,
+        shell_tol=shell_tol,
+        excluded=excluded,
+    )
+    if slices.size and checked.any():
+        fraction = float(flagged[:, checked].mean())
+        metrics.append(
+            _metric(
+                name="Outlier slices after eddy correction",
+                value=f"{100 * fraction:.2f} % of the slices, in "
+                f"{np.count_nonzero(flagged.any(axis=0))} volume(s)",
+                help="Slices of the corrected raw DWI whose mean signal departs "
+                "from the same slice in the other volumes of the shell, as "
+                "for the raw DWI. Dropout left after the correction.",
+                measures={"eddy_slice_outlier_fraction": fraction},
+            )
+        )
+    return metrics
 
 
 QC_FUNCS = {

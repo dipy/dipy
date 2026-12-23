@@ -23,6 +23,7 @@ import nibabel as nib
 import numpy as np
 import numpy.testing as npt
 import pytest
+from scipy.ndimage import gaussian_filter
 import trx.trx_file_memmap as tmm
 
 from dipy.align.tests.test_sucor_eddy import (
@@ -1924,6 +1925,58 @@ def test_eddy_qc_reads_bvecs_in_the_frame_of_bvec_files(tmp_path, det_sign):
     assert "bvecs_reoriented" not in [r["rule"] for r in result["broken"]]
 
 
+def test_eddy_qc_measures_the_raw_dwi_with_the_eddy_transforms(tmp_path):
+    shape = (24, 24, 16)
+    bvals = np.array([0.0, 0.0, 0.0] + [1000.0] * 8)
+    rng = np.random.default_rng(3)
+    bvecs = rng.standard_normal((3, 11))
+    bvecs /= np.linalg.norm(bvecs, axis=0)
+    bvecs[:, :3] = 0
+    series = _dwi_series(shape, bvals) + rng.normal(0, 0.3, shape + (11,))
+    rotation = _rotation_about_center(shape, 8.0)
+    for v in (5, 6, 7, 8):
+        series[..., v] = _moved(series[..., v].copy(), rotation)
+    affine = np.diag([2.0, 2, 2, 1])
+    raw, smooth = tmp_path / "raw.nii.gz", tmp_path / "smooth.nii.gz"
+    save_nifti(raw, series.astype(np.float32), affine)
+    # stands for the denoised series the correction runs on
+    save_nifti(smooth, gaussian_filter(series, (1, 1, 1, 0)), affine)
+    np.savetxt(tmp_path / "dwi.bval", bvals[None], fmt="%d")
+    np.savetxt(tmp_path / "dwi.bvec", bvecs, fmt="%.6f")
+    inputs = {
+        "input_files": str(smooth),
+        "bvalues_files": str(tmp_path / "dwi.bval"),
+        "bvectors_files": str(tmp_path / "dwi.bvec"),
+        "pe_axis": 1,
+    }
+    flow = EddyCorrectionFlow()
+    flow.run(
+        str(smooth), *list(inputs.values())[1:3], pe_axis=1, num_processes=1,
+        out_dir=tmp_path,
+    )  # fmt: skip
+    outputs = flow.last_generated_outputs
+
+    def check(io_config):
+        result = qc.run_stage_qc(
+            cli="dipy_correct_eddy", outputs=outputs, inputs=inputs, io_config=io_config
+        )
+        assert result["status"] != "ERROR", result["error"]
+        return result
+
+    name = "NDC of the raw DWI after eddy correction"
+    assert name not in _statuses(check({}))
+    result = check({"dwi": str(raw)})
+    metric = next(m for m in result["metrics"] if m["name"] == name)
+    ndc_raw = float(re.search(r"Raw DWI: ([0-9.]*[0-9])", metric["help"]).group(1))
+    assert metric["value"] > ndc_raw + 0.01
+    assert metric["value"] < 0.999
+    shells = _metric_value(
+        result, "SNR and CNR per shell (raw DWI after eddy correction)"
+    )
+    assert re.fullmatch(r"b=1000: SNR [0-9.]+, CNR [0-9.]+", shells)
+    assert 0 <= _measure(result, "eddy_slice_outlier_fraction") <= 1
+
+
 def _off_center_head(path):
     """Write a b0 whose head sits off the grid centre; return its centroid."""
     shape, grid = (20, 24, 16), np.diag([2.0, 2.0, 2.0, 1.0])
@@ -2080,6 +2133,19 @@ def test_align_qc_overlays_the_images(tmp_path):
         save_nifti(t1, data[..., 0], affine)
         assert "the T1" in align(t1)["figures"][0]["note"]
         assert "T1" not in align(shifted)["figures"][0]["note"]
+
+    flat = str(tmp_path / "flat.nii.gz")
+    save_nifti(flat, np.full(data.shape[:3], 7, dtype=np.float32), affine)
+    result = qc.run_stage_qc(
+        cli="dipy_align_affine",
+        outputs={"out_moved": shifted},
+        inputs={"static_image_files": flat, "moving_image_files": shifted},
+        io_config={},
+    )
+    assert result["status"] != "ERROR", result["error"]
+    assert _metric_value(result, "Normalized mutual information").startswith(
+        "not measured"
+    )
 
 
 def test_dti_qc_names_the_volume_to_remove(tmp_path):

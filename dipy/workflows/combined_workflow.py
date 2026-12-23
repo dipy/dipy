@@ -2298,7 +2298,8 @@ def execute_semantic_pipeline(
         (skipped optional stage name to reason), ``qc_stops`` (name of each
         stage that broke a hard QC rule to the broken rules), ``blocked``
         (name of each stage not computed to the stage that broke a rule),
-        ``warnings``, ``report`` and ``dry_run``.
+        ``warnings``, ``renamed_outputs`` (outputs renamed so that stages do
+        not overwrite each other), ``report`` and ``dry_run``.
 
     Raises
     ------
@@ -2373,6 +2374,7 @@ def execute_semantic_pipeline(
 
     # Detect and resolve output filename conflicts
     conflicts = detect_output_conflicts(pipeline_stages=pipeline_stages)
+    renamed_outputs = []
     if conflicts:
         logger.info("=" * 60)
         logger.info("Detecting output filename conflicts...")
@@ -2386,15 +2388,10 @@ def execute_semantic_pipeline(
             )
 
         # Resolve conflicts by renaming outputs
-        warnings = resolve_output_conflicts(config=config, conflicts=conflicts)
-
-        # Log warnings about renamed outputs
-        logger.warning("=" * 60)
-        logger.warning("Output files renamed to avoid conflicts:")
-        logger.warning("=" * 60)
-        for warning in warnings:
-            logger.warning(f"  ⚠ {warning}")
-        logger.warning("=" * 60)
+        renamed_outputs = resolve_output_conflicts(config=config, conflicts=conflicts)
+        logger.info("Output files renamed to avoid conflicts:")
+        for note in renamed_outputs:
+            logger.info(f"  {note}")
 
         if config_file_path:
             config_file_path = _write_resolved_config(
@@ -2472,6 +2469,7 @@ def execute_semantic_pipeline(
             "qc_stops": {},
             "blocked": {},
             "warnings": list(warnings or []),
+            "renamed_outputs": renamed_outputs,
             "report": None,
             "dry_run": True,
         }
@@ -2627,6 +2625,13 @@ def execute_semantic_pipeline(
             for skipped_stage in skipped_stages:
                 if skipped_stage in optional_skips:
                     skip_optional(stage_name=skipped_stage)
+                    continue
+                origins = blocking_origins(
+                    upstreams=dependencies.get(skipped_stage, set())
+                    | gates.get(skipped_stage, set())
+                )
+                if origins:
+                    block(stage_name=skipped_stage, origin=origins[0])
                     continue
                 stage_config = stage_map[skipped_stage]
                 record = stage_state.get(skipped_stage, {})
@@ -2887,6 +2892,7 @@ def execute_semantic_pipeline(
         "qc_stops": qc_stops,
         "blocked": blocked,
         "warnings": list(warnings or []),
+        "renamed_outputs": renamed_outputs,
         "report": None,
         "dry_run": False,
     }
