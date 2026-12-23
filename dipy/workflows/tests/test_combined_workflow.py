@@ -702,6 +702,15 @@ def test_classify_inputs():
         npt.assert_equal(found["bvecs"], "dwi.bvecs")
         npt.assert_equal(found["output_dir"], None)
 
+        # TractoFlow, HCP and plain-text names carry no gradient extension
+        for bval, bvec in [
+            ("bval", "bvec"),
+            ("data/bvals", "data/bvecs"),
+            ("sub_bvals.txt", "sub_bvecs.txt"),
+        ]:
+            found = _classify_inputs(input_files=[bval, bvec], bids_mode=False)
+            npt.assert_equal((found["bvals"], found["bvecs"]), (bval, bvec))
+
         report = _classify_inputs(
             input_files=["a_report.html", "dwi.nii.gz"], bids_mode=False
         )
@@ -1032,6 +1041,25 @@ def test_execute_pipeline_runs_and_resumes():
         )
         npt.assert_equal("skipped" in info["stages"][1], False)
         npt.assert_equal(info["execution_order"], ["denoise", "mask"])
+
+
+def test_start_reruns_earlier_stages_with_missing_outputs(tmp_path):
+    paths = _phantom(tmp_path)
+    io_config = {**paths, "out_dir": str(tmp_path)}
+    execute_semantic_pipeline(
+        continue_on_error=True, config=_denoise_mask_config(), io_config=io_config
+    )
+    denoised = tmp_path / "dwi_nlmeans.nii.gz"
+    denoised.unlink()
+
+    info = execute_semantic_pipeline(
+        continue_on_error=True,
+        config=_denoise_mask_config(),
+        io_config=io_config,
+        start="mask",
+    )
+    npt.assert_equal([s.get("skipped") for s in info["stages"]], [None, None])
+    assert denoised.exists()
 
 
 def test_execute_pipeline_uses_user_mask():

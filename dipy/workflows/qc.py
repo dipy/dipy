@@ -346,6 +346,30 @@ def _plain(*, value):
     return value
 
 
+def _measure(*, value):
+    """Plain Python value of a measure, non-finite floats kept as text.
+
+    A non-finite measure was computed and breaks its rule, unlike a measure
+    the QC could not compute (``None``), so it is kept as ``"nan"``,
+    ``"inf"`` or ``"-inf"``, which JSON can hold.
+
+    Parameters
+    ----------
+    value : object
+        Measure value, possibly a NumPy scalar.
+
+    Returns
+    -------
+    object
+        ``value`` as a built-in type, a string if it is a non-finite float.
+    """
+    if isinstance(value, np.generic):
+        value = value.item()
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    return value
+
+
 def _metric(
     *, name, value, unit="", ok=None, rule="", fail=False, help="", measures=None
 ):
@@ -370,7 +394,7 @@ def _metric(
     measures : dict, optional
         Raw values checked by the hard QC rules, ``measure -> value``; see
         ``dipy.workflows.qc_rules``. ``None`` values, measures the QC could
-        not compute, are dropped.
+        not compute, are dropped; non-finite ones are kept as text.
 
     Returns
     -------
@@ -393,9 +417,9 @@ def _metric(
     if help:
         record["help"] = help
     measures = {
-        key: _plain(value=v)
+        key: _measure(value=v)
         if not isinstance(v, (list, tuple, np.ndarray))
-        else [_plain(value=x) for x in np.ravel(v).tolist()]
+        else [_measure(value=x) for x in np.ravel(v).tolist()]
         for key, v in (measures or {}).items()
     }
     measures = {key: v for key, v in measures.items() if v is not None}
@@ -512,8 +536,7 @@ def _load_volume(*, path, volumes=None):
     if volumes is None or img.ndim == 3:
         data = np.asarray(img.dataobj, dtype=np.float32)
     else:
-        data = np.stack([img.dataobj[..., i] for i in volumes], axis=-1)
-        data = data.astype(np.float32)
+        data = np.asanyarray(img.dataobj)[..., list(volumes)].astype(np.float32)
     ornt = nib.orientations.io_orientation(img.affine)
     affine = img.affine @ nib.orientations.inv_ornt_aff(ornt, img.shape[:3])
     return nib.orientations.apply_orientation(data, ornt), affine
@@ -1082,7 +1105,10 @@ def _profiles_figure(*, title, profiles, n_cols=4):
 
 
 def _nonfinite_metric(*, path):
-    """Count of NaN and infinite voxels of an image, read one volume at a time.
+    """Count of NaN and infinite voxels of an image.
+
+    The image is read in one pass: reading a gzipped volume by volume inflates
+    the file again from its start for every volume.
 
     Parameters
     ----------
@@ -1097,10 +1123,7 @@ def _nonfinite_metric(*, path):
     img = nib.load(_first_path(value=path))
     count = 0
     if np.issubdtype(img.get_data_dtype(), np.floating):
-        volumes = img.shape[3] if img.ndim == 4 else 1
-        for i in range(volumes):
-            data = img.dataobj[..., i] if img.ndim == 4 else img.dataobj
-            count += int(np.count_nonzero(~np.isfinite(np.asanyarray(data))))
+        count = int(np.count_nonzero(~np.isfinite(np.asanyarray(img.dataobj))))
     return _metric(
         name="Non-finite voxels (NaN or infinite)",
         value=count,
@@ -2601,8 +2624,9 @@ def _ndc(*, data, mask, bvals, bvecs, b0_threshold):
     -------
     float or None
         Mean correlation of each diffusion-weighted volume with its
-        nearest q-space neighbor, ``None`` when there are fewer than two
-        diffusion-weighted volumes or the correlation is undefined.
+        nearest q-space neighbor, NaN when it is undefined (constant data),
+        ``None`` when there are fewer than two diffusion-weighted volumes or
+        head voxels.
     """
     weighted = bvals > b0_threshold
     norms = np.linalg.norm(bvecs, axis=1)
@@ -2613,8 +2637,7 @@ def _ndc(*, data, mask, bvals, bvecs, b0_threshold):
     if np.count_nonzero(mask) < 2:
         return None
     with np.errstate(invalid="ignore", divide="ignore"):
-        ndc = float(neighboring_dwi_correlation(data, gtab, mask=mask))
-    return ndc if np.isfinite(ndc) else None
+        return float(neighboring_dwi_correlation(data, gtab, mask=mask))
 
 
 def _slice_outliers(*, data, mask, bvals, shell_tol, axis):
@@ -3455,7 +3478,8 @@ def apply_rules(*, qc, rules):
 
     The status is recomputed from the metrics, so that a result read back
     from an earlier run follows the rules of this run. A broken rule makes
-    the status FAIL.
+    the status FAIL. A stage with rules whose QC failed to run (status
+    ERROR) breaks ``qc_completed``, since none of its rules can be checked.
 
     Parameters
     ----------
@@ -3473,7 +3497,10 @@ def apply_rules(*, qc, rules):
     measures = {}
     for metric in qc.get("metrics", []):
         measures.update(metric.get("measures", {}))
-    results = check_rules(rules=rules, measures=measures) if measures else []
+    if rules and qc["status"] == "ERROR":
+        results = [{"rule": "qc_completed", "value": False, "limit": True, "ok": False}]
+    else:
+        results = check_rules(rules=rules, measures=measures) if measures else []
     broken = [r for r in results if r["ok"] is False]
     status = qc["status"]
     if qc.get("metrics") and not qc.get("error"):

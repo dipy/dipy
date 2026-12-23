@@ -3,6 +3,7 @@ import contextlib
 import functools
 import json
 import multiprocessing
+import os
 import shutil
 import sys
 import tempfile
@@ -298,6 +299,30 @@ def auto_ray_chunk_size(
     return max(n_min, min(n_mem, n_par))
 
 
+def ray_capacity_threshold(*, total_bytes, reserve_bytes=10_000_000_000):
+    """Disk fill fraction past which Ray refuses new objects.
+
+    Ray's default of 0.95 stops a run on a large disk that still has tens of
+    GB free. The threshold returned keeps ``reserve_bytes`` free instead, and
+    is never below that default.
+
+    Parameters
+    ----------
+    total_bytes : int
+        Size of the disk holding Ray's temporary and spill directories.
+    reserve_bytes : int, optional
+        Free space to keep on that disk.
+
+    Returns
+    -------
+    float
+        Value for Ray's ``local_fs_capacity_threshold``.
+    """
+    if total_bytes <= 0:
+        raise ValueError(f"total_bytes must be positive, got {total_bytes}")
+    return max(0.95, 1 - reserve_bytes / total_bytes)
+
+
 @warning_for_keywords()
 def paramap(
     func,
@@ -443,16 +468,21 @@ def paramap(
             tmp_dir = tempfile.TemporaryDirectory()
 
             if not ray.is_initialized():
-                ray.init(
-                    _system_config={
-                        "object_spilling_config": json.dumps(
-                            {
-                                "type": "filesystem",
-                                "params": {"directory_path": tmp_dir.name},
-                            }
+                system_config = {
+                    "object_spilling_config": json.dumps(
+                        {
+                            "type": "filesystem",
+                            "params": {"directory_path": tmp_dir.name},
+                        }
+                    )
+                }
+                if "RAY_local_fs_capacity_threshold" not in os.environ:
+                    system_config["local_fs_capacity_threshold"] = (
+                        ray_capacity_threshold(
+                            total_bytes=shutil.disk_usage(tmp_dir.name).total
                         )
-                    }
-                )
+                    )
+                ray.init(_system_config=system_config)
 
         shared_refs = None
         if shared_objects:
