@@ -25,6 +25,7 @@ from scipy.linalg import polar
 import trx.trx_file_memmap as tmm
 
 from dipy.align.bundlemin import distance_matrix_mdf
+from dipy.align.sucor_eddy import bvec_rotation
 from dipy.core.geometry import decompose_matrix
 from dipy.core.gradients import (
     get_bval_indices,
@@ -2991,7 +2992,7 @@ def _motion_affines(*, path):
     return np.moveaxis(values.reshape(4, 4, -1), -1, 0)
 
 
-def _bvecs_reoriented_metric(*, affines, inputs, io_config, out_bvecs):
+def _bvecs_reoriented_metric(*, affines, inputs, io_config, out_bvecs, grid=None):
     """Check that the saved b-vectors follow the rotation of each volume.
 
     Parameters
@@ -3005,6 +3006,11 @@ def _bvecs_reoriented_metric(*, affines, inputs, io_config, out_bvecs):
         Pipeline ``[io]`` section, the fallback for the gradients.
     out_bvecs : str
         b-vectors written by the motion correction.
+    grid : ndarray, shape (4, 4), optional
+        Voxel-to-world affine of the series. If given, the b-vectors are
+        rotated in the frame of ``.bvec`` files, as
+        :func:`dipy.align.sucor_eddy.bvec_rotation` does; otherwise in world
+        coordinates, as :func:`dipy.core.gradients.reorient_bvecs` does.
 
     Returns
     -------
@@ -3028,11 +3034,20 @@ def _bvecs_reoriented_metric(*, affines, inputs, io_config, out_bvecs):
         atol=float(inputs.get("bvecs_tol", 0.01)),
     )
     dwi = ~gtab.b0s_mask
-    expected = reorient_bvecs(
-        gtab,
-        np.moveaxis(affines[dwi], 0, -1),
-        atol=float(inputs.get("bvecs_tol", 0.01)),
-    ).bvecs[dwi]
+    if grid is None:
+        expected = reorient_bvecs(
+            gtab,
+            np.moveaxis(affines[dwi], 0, -1),
+            atol=float(inputs.get("bvecs_tol", 0.01)),
+        ).bvecs[dwi]
+    else:
+        to_voxels = np.linalg.inv(grid)
+        expected = np.array(
+            [
+                bvec_rotation(to_voxels @ affine @ grid, grid) @ bvec
+                for affine, bvec in zip(affines[dwi], gtab.bvecs[dwi])
+            ]
+        )
     got = written[dwi]
     error = np.degrees(
         np.arctan2(
@@ -3057,7 +3072,7 @@ def _bvecs_reoriented_metric(*, affines, inputs, io_config, out_bvecs):
     ]
 
 
-def qc_motion(*, outputs, inputs, io_config):
+def qc_motion(*, outputs, inputs, io_config, bvec_file_frame=False):
     """Head motion estimated by the motion correction, in plain terms.
 
     Every volume is registered to the first one. Its affine also absorbs
@@ -3079,6 +3094,9 @@ def qc_motion(*, outputs, inputs, io_config):
         Resolved stage parameters, read for the input gradients.
     io_config : dict
         Pipeline ``[io]`` section, the fallback for the gradients.
+    bvec_file_frame : bool, optional
+        The b-vectors were rotated in the frame of ``.bvec`` files, on the
+        grid of ``out_moved``, rather than in world coordinates.
 
     Returns
     -------
@@ -3093,12 +3111,13 @@ def qc_motion(*, outputs, inputs, io_config):
     rounded = np.allclose(affines, np.round(affines, 2)) and not np.allclose(
         affines, np.eye(4)
     )
-    voxel, center = 2.0, np.zeros(3)
+    voxel, center, grid = 2.0, np.zeros(3), None
     moved = outputs.get("out_moved", "")
     if _is_nifti(path=moved):
         img = nib.load(moved)
         voxel = float(max(img.header.get_zooms()[:3]))
         center = nib.affines.apply_affine(img.affine, (np.array(img.shape[:3]) - 1) / 2)
+        grid = img.affine if bvec_file_frame else None
     scales = np.array([decompose_matrix(a)[0] for a in affines])
     rigid = np.tile(np.eye(4), (len(affines), 1, 1))
     rigid[:, :3, :3] = [polar(a[:3, :3])[0] for a in affines]
@@ -3190,6 +3209,7 @@ def qc_motion(*, outputs, inputs, io_config):
         inputs=inputs,
         io_config=io_config,
         out_bvecs=outputs.get("out_bvecs", ""),
+        grid=grid,
     )
     if jumps.size:
         summary = (
@@ -3415,6 +3435,40 @@ def qc_generic(*, outputs, inputs, io_config, max_outputs=6):
     return metrics, figures
 
 
+def qc_eddy(*, outputs, inputs, io_config):
+    """Head motion estimated by the eddy-current correction.
+
+    The QC of :func:`qc_motion`, on the transforms of ``dipy_correct_eddy``,
+    which rotates the b-vectors in the frame of ``.bvec`` files.
+
+    Parameters
+    ----------
+    outputs : dict
+        Stage outputs, ``out_<param> -> path``; reads ``out_affine``,
+        ``out_corrected`` and ``out_bvecs``.
+    inputs : dict
+        Resolved stage parameters, read for the input gradients.
+    io_config : dict
+        Pipeline ``[io]`` section, the fallback for the gradients.
+
+    Returns
+    -------
+    metrics : list of dict
+        Metric records.
+    figures : list of dict
+        Figure records.
+    summary : str
+        Plain-language verdict on the head motion.
+    """
+    moved = {"out_moved": outputs.get("out_corrected", "")}
+    return qc_motion(
+        outputs={**outputs, **moved},
+        inputs=inputs,
+        io_config=io_config,
+        bvec_file_frame=True,
+    )
+
+
 QC_FUNCS = {
     "dipy_info": qc_info,
     "dipy_denoise": qc_denoise,
@@ -3424,6 +3478,7 @@ QC_FUNCS = {
     "dipy_denoise_nlmeans": functools.partial(qc_denoise, method="nlmeans"),
     "dipy_gibbs_ringing": qc_gibbs,
     "dipy_correct_motion": qc_motion,
+    "dipy_correct_eddy": qc_eddy,
     "dipy_align_affine": qc_align,
     "dipy_correct_biasfield": qc_bias_correction,
     "dipy_reslice": qc_reslice,

@@ -1745,6 +1745,7 @@ _OUTPUT_KINDS = {
     "dipy_denoise": {"out_denoised": "dwi"},
     "dipy_gibbs_ringing": {"out_unring": "dwi"},
     "dipy_correct_motion": {"out_moved": "dwi"},
+    "dipy_correct_eddy": {"out_corrected": "dwi"},
     "dipy_correct_biasfield": {"out_corrected": "dwi", "out_bias_field": "volume"},
     "dipy_correct_synb0_syn": {"out_corrected": "dwi", "out_field": "volume"},
     "dipy_reslice": {"out_resliced": "dwi"},
@@ -2337,6 +2338,7 @@ def execute_semantic_pipeline(
     force=False,
     overwrite_config=False,
     continue_on_error=False,
+    warnings=None,
 ):
     """Execute pipeline using semantic DAG-based approach.
 
@@ -2366,6 +2368,8 @@ def execute_semantic_pipeline(
     continue_on_error : bool, optional
         Compute the stages depending on a stage that broke a hard QC rule,
         instead of marking them as not computed.
+    warnings : list of str, optional
+        Warnings about the inputs, shown in the report.
 
     Returns
     -------
@@ -2375,7 +2379,7 @@ def execute_semantic_pipeline(
         (skipped optional stage name to reason), ``qc_stops`` (name of each
         stage that broke a hard QC rule to the broken rules), ``blocked``
         (name of each stage not computed to the stage that broke a rule),
-        ``report`` and ``dry_run``.
+        ``warnings``, ``report`` and ``dry_run``.
 
     Raises
     ------
@@ -2548,6 +2552,7 @@ def execute_semantic_pipeline(
             "optional_skips": optional_skips,
             "qc_stops": {},
             "blocked": {},
+            "warnings": list(warnings or []),
             "report": None,
             "dry_run": True,
         }
@@ -2951,6 +2956,7 @@ def execute_semantic_pipeline(
         "optional_skips": optional_skips,
         "qc_stops": qc_stops,
         "blocked": blocked,
+        "warnings": list(warnings or []),
         "report": None,
         "dry_run": False,
     }
@@ -3166,29 +3172,36 @@ def _fill_io_section(*, config, overrides, out_dir, out_report, reset_keys=()):
 def _fill_phase_encoding(*, io_config):
     """Find the phase encoding of the diffusion file when ``pe_dir`` has no value.
 
-    Only when an image with the opposite phase encoding or a T1 image is
-    given: the distortion corrections need the phase-encoding axis, and are
-    skipped without it. The axis is looked up as ``dipy_correct_sucor`` does:
-    in the JSON sidecar of the diffusion file, then, with an image of the
-    opposite phase encoding, in that image's sidecar and in the NIfTI headers
-    of the two.
+    The eddy-current and distortion corrections work along the
+    phase-encoding axis. It is looked up as ``dipy_correct_sucor`` does: in
+    the JSON sidecar of the diffusion file, then in the sidecar of the image
+    with the opposite phase encoding, if given, and in the NIfTI headers.
+    Found nowhere, it is assumed to be 'j', the axis of most axial
+    acquisitions, as QSIPrep does for TORTOISE.
 
     Parameters
     ----------
     io_config : dict
         Values of the ``[io]`` section, modified in place.
+
+    Returns
+    -------
+    str or None
+        Warning for the report when the axis is assumed, else None.
     """
+    if io_config.get("pe_dir"):
+        return None
     opposite = io_config.get("dwi_opp_phase")
-    if not (opposite or io_config.get("t1w")) or io_config.get("pe_dir"):
-        return
     dwi = Path(str(io_config.get("dwi", "")))
     metadata = sidecar_metadata(nifti_path=dwi)
     pe_dir = metadata.get("PhaseEncodingDirection") or metadata.get("PhaseEncodingAxis")
     source = "the JSON sidecar of the DWI"
-    if not pe_dir and opposite:
+    if not pe_dir:
         try:
             axis, source = resolve_phase_encoding_axis(
-                pe_axis=None, pe_direction=None, nifti_paths=(dwi, opposite)
+                pe_axis=None,
+                pe_direction=None,
+                nifti_paths=(dwi, opposite) if opposite else (dwi,),
             )
             pe_dir = "ijk"[axis]
         except (OSError, ValueError) as e:
@@ -3196,16 +3209,18 @@ def _fill_phase_encoding(*, io_config):
     if pe_dir:
         io_config["pe_dir"] = pe_dir
         logger.info(f"Phase encoding '{pe_dir}', from {source}")
-        return
-    message = (
-        "The phase-encoding axis is unknown: it is not in the JSON sidecar of "
-        "the DWI and pe_dir is not set in the [io] section. The susceptibility "
-        "distortion correction is skipped."
+        return None
+    io_config["pe_dir"] = "j"
+    warning = (
+        "The phase-encoding axis of the DWI is unknown: it is not in its JSON "
+        "sidecar or NIfTI header, nor set with pe_dir in the [io] section. "
+        "Axis 'j' (anterior-posterior, as in most axial acquisitions) is "
+        "assumed for the eddy-current and susceptibility distortion "
+        "corrections. If the data were acquired along another axis, set "
+        "pe_dir and run again."
     )
-    if opposite:
-        logger.warning(message)
-    else:
-        logger.info(message)
+    logger.warning(warning)
+    return warning
 
 
 def _write_pipeline_config(*, config, out_dir, timestamp, pipeline_name):
@@ -4426,7 +4441,7 @@ class AutoFlow(Workflow):
         log_file_path = os.path.join(out_dir, f"{timestamp}_dipy_auto.log")
         with file_handler(log_file_path, level=logger.getEffectiveLevel()):
             logger.info(f"Log file: {log_file_path}")
-            _fill_phase_encoding(io_config=io_config)
+            pe_warning = _fill_phase_encoding(io_config=io_config)
 
             generated_config = config_file is None
             if generated_config:
@@ -4464,6 +4479,7 @@ class AutoFlow(Workflow):
                     force=self._force_overwrite,
                     overwrite_config=generated_config,
                     continue_on_error=continue_on_error,
+                    warnings=[pe_warning] if pe_warning else None,
                 )
                 _raise_on_qc_stops(
                     execution_info=execution_info,
@@ -4773,6 +4789,7 @@ sequence of str or None
                         f"{run.label}: no b-value or b-vector file found next to "
                         f"{run.dwi}"
                     )
+                pe_warning = _fill_phase_encoding(io_config=io_config)
 
                 config_path = _write_pipeline_config(
                     config=config,
@@ -4802,6 +4819,7 @@ sequence of str or None
                     force=self._force_overwrite,
                     overwrite_config=True,
                     continue_on_error=continue_on_error,
+                    warnings=[pe_warning] if pe_warning else None,
                 )
 
                 record["report"] = (execution_info or {}).get("report")

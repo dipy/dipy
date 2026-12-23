@@ -28,6 +28,16 @@ _DENOISE_RULES = {
     "max_nonfinite_voxels": 0,
 }
 
+_MOTION_RULES = {
+    "max_shift_mm": 5.0,
+    "max_rotation_deg": 5.0,
+    "max_mean_fd_mm": 1.5,
+    "max_large_fd_fraction": 0.20,
+    "min_scale": 0.9,
+    "max_scale": 1.1,
+    "bvecs_reoriented": True,
+}
+
 _MASK_RULES = {
     "min_volume_ml": 800,
     "max_volume_ml": 2200,
@@ -57,15 +67,8 @@ QC_RULES = {
     "dipy_denoise_lpca": _DENOISE_RULES,
     "dipy_denoise_nlmeans": _DENOISE_RULES,
     "dipy_gibbs_ringing": {"min_ssim": 0.90, "max_nonfinite_voxels": 0},
-    "dipy_correct_motion": {
-        "max_shift_mm": 5.0,
-        "max_rotation_deg": 5.0,
-        "max_mean_fd_mm": 1.5,
-        "max_large_fd_fraction": 0.20,
-        "min_scale": 0.9,
-        "max_scale": 1.1,
-        "bvecs_reoriented": True,
-    },
+    "dipy_correct_motion": _MOTION_RULES,
+    "dipy_correct_eddy": _MOTION_RULES,
     "dipy_correct_biasfield": {
         "max_cv_ratio": 1.05,
         "max_bias_range": 3.0,

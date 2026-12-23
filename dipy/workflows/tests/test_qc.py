@@ -25,6 +25,11 @@ import numpy.testing as npt
 import pytest
 import trx.trx_file_memmap as tmm
 
+from dipy.align.tests.test_sucor_eddy import (
+    _dwi_series,
+    _moved,
+    _rotation_about_center,
+)
 from dipy.core.gradients import gradient_table
 from dipy.desktop.constants import MAX_FILES
 from dipy.desktop.links import skyline_argument, skyline_targets
@@ -35,6 +40,7 @@ from dipy.io.streamline import save_tractogram
 from dipy.reconst.dti import TensorModel, fractional_anisotropy, tensor_prediction
 from dipy.testing.decorators import set_random_number_generator
 from dipy.workflows import qc, report
+from dipy.workflows.align import EddyCorrectionFlow
 from dipy.workflows.cli import cli_flows
 from dipy.workflows.combined_workflow import (
     _ReportHandler as ReportHandler,
@@ -1593,7 +1599,8 @@ def test_motion_qc_explains_head_motion(tmp_path):
     assert checked["rules"][0]["ok"] is None
 
 
-def test_motion_qc_mean_framewise_displacement_rule(tmp_path):
+@pytest.mark.parametrize("cli", ["dipy_correct_motion", "dipy_correct_eddy"])
+def test_motion_qc_mean_framewise_displacement_rule(tmp_path, cli):
     affines = [np.eye(4) for _ in range(5)]
     for k in range(1, 5):
         affines[k][:3, 3] = [1.7123 * (k % 2), 0, 0]
@@ -1601,12 +1608,12 @@ def test_motion_qc_mean_framewise_displacement_rule(tmp_path):
     _write_motion_affines(path, affines)
     result = qc.apply_rules(
         qc=qc.run_stage_qc(
-            cli="dipy_correct_motion",
+            cli=cli,
             outputs={"out_affine": path},
             inputs={},
             io_config={},
         ),
-        rules=stage_rules(cli="dipy_correct_motion"),
+        rules=stage_rules(cli=cli),
     )
     npt.assert_almost_equal(
         _metric_value(result, "Mean framewise displacement"), 1.7123
@@ -1666,7 +1673,52 @@ def test_motion_qc_checks_bvecs_follow_the_rotation(tmp_path):
     assert "bvecs_reoriented" in [r["rule"] for r in bad["broken"]]
 
 
-def test_motion_qc_ignores_scaling_about_the_head(tmp_path):
+@pytest.mark.parametrize("det_sign", [-1.0, 1.0])
+def test_eddy_qc_reads_bvecs_in_the_frame_of_bvec_files(tmp_path, det_sign):
+    # .bvec files follow the voxel axes, the first component negated when the
+    # determinant of the affine is positive: a rotation about z turns the
+    # other way there for either sign
+    shape = (24, 24, 16)
+    bvals = np.array([0.0, 0.0] + [1000.0] * 8)
+    rng = np.random.default_rng(3)
+    bvecs = rng.standard_normal((3, 10))
+    bvecs /= np.linalg.norm(bvecs, axis=0)
+    bvecs[:, :2] = 0
+    series = _dwi_series(shape, bvals)
+    rotation = _rotation_about_center(shape, 6.0)
+    for v in (5, 6, 7):
+        series[..., v] = _moved(series[..., v].copy(), rotation)
+    dwi = tmp_path / "dwi.nii.gz"
+    save_nifti(dwi, series.astype(np.float32), np.diag([2.0 * det_sign, 2, 2, 1]))
+    np.savetxt(tmp_path / "dwi.bval", bvals[None], fmt="%d")
+    np.savetxt(tmp_path / "dwi.bvec", bvecs, fmt="%.6f")
+    inputs = {
+        "bvalues_files": str(tmp_path / "dwi.bval"),
+        "bvectors_files": str(tmp_path / "dwi.bvec"),
+    }
+    flow = EddyCorrectionFlow()
+    flow.run(dwi, *inputs.values(), pe_axis=1, num_processes=1, out_dir=tmp_path)
+
+    result = qc.apply_rules(
+        qc=qc.run_stage_qc(
+            cli="dipy_correct_eddy",
+            outputs=flow.last_generated_outputs,
+            inputs=inputs,
+            io_config={},
+        ),
+        rules=stage_rules(cli="dipy_correct_eddy"),
+    )
+    assert result["status"] != "ERROR", result["error"]
+    assert re.search(r"volume [567]\)", _metric_value(result, "Largest head rotation"))
+    assert _metric_value(result, "b-vectors follow the head rotation") < 0.1
+    assert "bvecs_reoriented" not in [r["rule"] for r in result["broken"]]
+
+
+@pytest.mark.parametrize(
+    "cli, image_key",
+    [("dipy_correct_motion", "out_moved"), ("dipy_correct_eddy", "out_corrected")],
+)
+def test_motion_qc_ignores_scaling_about_the_head(tmp_path, cli, image_key):
     shape, grid = (20, 24, 16), np.diag([2.0, 2.0, 2.0, 1.0])
     grid[:3, 3] = [30, -80, 10]
     moved = str(tmp_path / "moved.nii.gz")
@@ -1683,12 +1735,12 @@ def test_motion_qc_ignores_scaling_about_the_head(tmp_path):
         _write_motion_affines(path, [scaled(f) for f in factors])
         return qc.apply_rules(
             qc=qc.run_stage_qc(
-                cli="dipy_correct_motion",
-                outputs={"out_affine": path, "out_moved": moved},
+                cli=cli,
+                outputs={"out_affine": path, image_key: moved},
                 inputs={},
                 io_config={},
             ),
-            rules=stage_rules(cli="dipy_correct_motion"),
+            rules=stage_rules(cli=cli),
         )
 
     eddy = check([1.0, 0.9612, 0.9731, 0.9587, 0.9688])

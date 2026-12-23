@@ -55,6 +55,7 @@ from dipy.core.gradients import extract_b0, mask_non_weighted_bvals
 from dipy.utils.logging import logger
 
 __all__ = [
+    "bvec_rotation",
     "eddy_correct_pair",
     "eddy_correct_series",
     "estimate_volume_eddy_field",
@@ -309,7 +310,7 @@ def _gp_leave_one_out(S, bvals, bvecs, *, max_fit_voxels=4000, rng_seed=0):
 # ============================================================================
 
 
-def _bvec_rotation(A_vox, affine):
+def bvec_rotation(A_vox, affine):
     """Rotation that takes the b-vector of a raw volume to that of the corrected one.
 
     The head in the raw volume is rotated by the rotation R of ``A_vox``, and
@@ -1225,7 +1226,7 @@ def _correct_volume(c, raw_v, pred_v, sc0_d, b0):
     corrected : ndarray, shape (X, Y, Z), float64
         Corrected volume.
     rotation : ndarray, shape (3, 3)
-        Rotation of its b-vector (``_bvec_rotation``).
+        Rotation of its b-vector (``bvec_rotation``).
     mean_eddy : float
         Mean absolute eddy displacement, in voxels.
     motion : ndarray, shape (4, 4)
@@ -1250,7 +1251,7 @@ def _correct_volume(c, raw_v, pred_v, sc0_d, b0):
             A_vox = prealign @ A_vox
     else:
         A_vox = prealign  # None: identity
-    R = np.eye(3) if A_vox is None else _bvec_rotation(A_vox, affine)
+    R = np.eye(3) if A_vox is None else bvec_rotation(A_vox, affine)
     motion = np.eye(4) if A_vox is None else A_vox
     if b0:  # no diffusion gradient, no eddy field
         return _joint_resample(raw_v, susc, grad, A_vox, pe), R, 0.0, motion
@@ -1501,7 +1502,7 @@ def eddy_correct_series(
         if prealign is None:
             bvecs_rot = bvecs.copy()
         else:
-            bvecs_rot = _bvec_rotation(prealign, affine) @ bvecs
+            bvecs_rot = bvec_rotation(prealign, affine) @ bvecs
         for it in range(n_iter):
             t0 = time.time()
             with blas_single_thread():

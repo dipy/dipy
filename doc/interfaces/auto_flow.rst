@@ -13,15 +13,15 @@ preprocessing, reconstruction, tracking and bundle segmentation chain.
 ====================== ======================================================
 Name                   Stages
 ====================== ======================================================
-``preprocessing``      Denoising, Gibbs unringing, motion correction,
-                       susceptibility distortion correction (SUCOR with an
-                       opposite phase-encoding image, Synb0-SyN with a T1
-                       image), bias field correction, reslicing, b0
+``preprocessing``      Denoising, Gibbs unringing, eddy-current, motion and
+                       susceptibility distortion correction (field from SUCOR
+                       with an opposite phase-encoding image, from Synb0-SyN
+                       with a T1 image), bias field correction, reslicing, b0
                        extraction, brain mask: the preprocessing of ``full``
 ``dti_only``           Denoising, brain mask, DTI fit and tensor metrics
 ``tractography``       Denoising, brain mask, DTI and CSD fits, tracking
-``full``               Full preprocessing with motion and susceptibility
-                       distortion correction, T1
+``full``               Full preprocessing with eddy-current, motion and
+                       susceptibility distortion correction, T1
                        registration to the b0, DTI and FORCE fits, tracking,
                        SLR to an atlas, RecoBundles, bundle labelling, BUAN
                        profiles
@@ -216,48 +216,69 @@ fallback, as if the stage had been left out, and need not be optional. An
 optional stage can also name, with ``unless``, ``[io]`` entries that make it
 unnecessary: it is skipped when all of them have a value.
 
-This is how ``preprocessing`` and ``full`` correct the susceptibility
-distortion. With an image acquired with the opposite phase encoding,
-``dipy_correct_sucor`` estimates the field from the pair. Without one,
-``dipy_correct_synb0_syn`` estimates it from the T1 image. With neither, the
-motion-corrected data are passed on::
+This is how ``preprocessing`` and ``full`` correct eddy currents, head motion
+and susceptibility distortion. A field is estimated first: with an image
+acquired with the opposite phase encoding, ``dipy_correct_sucor`` estimates it
+from the pair; without one, ``dipy_correct_synb0_syn`` estimates it from the T1
+image (``field_only`` skips its own correction of the series).
+``dipy_correct_eddy`` then corrects every volume for its eddy field, its
+motion and that field in one interpolation. With neither image, the fallbacks
+hand it no field, and it corrects eddy currents and motion only.
+``dipy_correct_motion`` is not part of these pipelines::
 
     [[pipeline]]
     name = "synb0_correction"
     cli = "dipy_correct_synb0_syn"
-    dwi_files = "${motion_correction.out_moved}"
+    dwi_files = "${gibbs.out_unring}"
     t1_files = "${io.t1w}"
     bvalues_files = "${io.bvals}"
     pe_direction = "${io.pe_dir}"
+    field_only = true
+    field_units = "voxels"
+    out_field = "synb0_field.nii.gz"
     optional = true
     unless = "${io.dwi_opp_phase}"
-    fallback = { out_corrected = "${motion_correction.out_moved}" }
+    fallback = { out_field = "" }
 
     [[pipeline]]
     name = "distortion_correction"
     cli = "dipy_correct_sucor"
-    input_files_plus = "${motion_correction.out_moved}"
+    input_files_plus = "${gibbs.out_unring}"
     input_files_minus = "${io.dwi_opp_phase}"
     bvalues_files_plus = "${io.bvals}"
     pe_direction = "${io.pe_dir}"
     optional = true
-    fallback = { out_plus = "${synb0_correction.out_corrected}" }
+    fallback = { out_field = "${synb0_correction.out_field}" }
+
+    [[pipeline]]
+    name = "eddy_correction"
+    cli = "dipy_correct_eddy"
+    input_files = "${gibbs.out_unring}"
+    bvalues_files = "${io.bvals}"
+    bvectors_files = "${io.bvecs}"
+    field_file = "${distortion_correction.out_field}"
+    field_units = "voxels"
+    pe_direction = "${io.pe_dir}"
 
     [[pipeline]]
     name = "bias_correction"
     cli = "dipy_correct_biasfield"
-    input_files = "${distortion_correction.out_plus}"
+    input_files = "${eddy_correction.out_corrected}"
 
-Both corrections need the phase-encoding axis, ``${io.pe_dir}``, and are
-skipped without it. With ``--bids`` it comes from the dataset, with the
-opposite-PE image and the T1 image. Otherwise give the images with
-``--dwi_opp_phase_file`` and ``--t1_file``; the axis is taken from ``pe_dir``
-in the ``[io]`` section of a configuration file, or else read from the JSON
-sidecar of the DWI file (``PhaseEncodingDirection`` or ``PhaseEncodingAxis``)
-and, with an opposite-PE image, from that image's sidecar and the NIfTI
-headers of the two. The b-values tell each correction which volume is a b0:
-the first b0 is used when volume 0 is not one. The opposite-PE image can be a
-single b0 volume and has to be on the grid of the DWI.
+The three corrections work along the phase-encoding axis, ``${io.pe_dir}``.
+With ``--bids`` it comes from the dataset; otherwise it is taken from ``pe_dir``
+in the ``[io]`` section of a configuration file. Without a value there, it is
+read from the JSON sidecar of the DWI file (``PhaseEncodingDirection`` or
+``PhaseEncodingAxis``), from the sidecar of the opposite-PE image, and from the
+NIfTI headers. Found nowhere, ``j`` (anterior-posterior, the axis of most axial
+acquisitions) is assumed, with a warning in the terminal and at the top of the
+report: set ``pe_dir`` if the data were acquired along another axis. SUCOR and
+Synb0-SyN also need their image, given with ``--dwi_opp_phase_file`` and
+``--t1_file`` or found in the BIDS dataset. The b-values tell each correction
+which volume is a b0: the first b0 is used when volume 0 is not one. The
+opposite-PE image can be a single b0 volume and has to be on the grid of the
+DWI. The two fields are estimated on the series ``dipy_correct_eddy`` corrects,
+so they are on its grid.
 
 Run it with::
 

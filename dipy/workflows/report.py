@@ -1492,7 +1492,8 @@ def generate_summary_section(*, config, execution_info, records):
         Pipeline configuration; reads the ``[General]`` metadata and
         ``io.out_dir``.
     execution_info : dict
-        Execution information; reads ``stages`` and ``total_time``.
+        Execution information; reads ``stages``, ``total_time`` and
+        ``warnings``.
     records : list of dict or None
         Stage records, ``None`` for stages without one.
 
@@ -1504,10 +1505,15 @@ def generate_summary_section(*, config, execution_info, records):
     general = config.get("General", {})
     statuses = [r["qc"]["status"] for r in records if r is not None]
     worst = max(statuses, key=STATUS_LEVELS.index, default="INFO")
+    warnings = "".join(
+        f'<div class="qc-summary"><strong>Warning:</strong> {html.escape(w)}</div>'
+        for w in execution_info.get("warnings", [])
+    )
 
     return """
     <section id="summary">
         <h1>Summary</h1>
+        {warnings}
         <div class="stat-row">
             <div class="stat-card">
                 <div class="stat-label">Total Stages</div>
@@ -1557,6 +1563,7 @@ def generate_summary_section(*, config, execution_info, records):
         total_time=execution_info.get("total_time", 0),
         worst=_badge(status=worst),
         out_dir=html.escape(str(config.get("io", {}).get("out_dir", "."))),
+        warnings=warnings,
     )
 
 

@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 import tomllib
 import warnings
 
+import nibabel as nib
 import numpy as np
 import numpy.testing as npt
 import pytest
@@ -1345,19 +1346,17 @@ def test_full_pipeline_skips_t1_registration_without_t1():
     with TemporaryDirectory() as tmp:
         paths = _phantom(tmp)
         config = tomllib.loads(templates.get_predefined_pipeline(pipeline_name="full"))
-        io_config = {**config["io"], **paths, "out_dir": tmp}
+        io_config = {**config["io"], **paths, "pe_dir": "j", "out_dir": tmp}
 
         info = execute_semantic_pipeline(
             continue_on_error=True, config=config, io_config=io_config, dry_run=True
         )
-        no_opposite_pe = {
-            "distortion_correction": "no value for io.dwi_opp_phase, io.pe_dir"
-        }
+        no_opposite_pe = {"distortion_correction": "no value for io.dwi_opp_phase"}
         npt.assert_equal(
             info["optional_skips"],
             {
                 **no_opposite_pe,
-                "synb0_correction": "no value for io.pe_dir, io.t1w",
+                "synb0_correction": "no value for io.t1w",
                 "t1_brain_mask": "no value for io.t1w",
                 "t1_registration": "needs the skipped stage(s) t1_brain_mask",
             },
@@ -1367,10 +1366,7 @@ def test_full_pipeline_skips_t1_registration_without_t1():
         info = execute_semantic_pipeline(
             continue_on_error=True, config=config, io_config=io_config, dry_run=True
         )
-        npt.assert_equal(
-            info["optional_skips"],
-            {**no_opposite_pe, "synb0_correction": "no value for io.pe_dir"},
-        )
+        npt.assert_equal(info["optional_skips"], no_opposite_pe)
 
 
 def test_phase_encoding_is_looked_up_as_the_sucor_flow_does(tmp_path):
@@ -1382,24 +1378,31 @@ def test_phase_encoding_is_looked_up_as_the_sucor_flow_does(tmp_path):
 
     def filled(**io):
         io_config = {"dwi": dwi, **io}
-        _fill_phase_encoding(io_config=io_config)
-        return io_config.get("pe_dir")
+        warning = _fill_phase_encoding(io_config=io_config)
+        return io_config["pe_dir"], warning is not None
 
-    # nothing says it
-    npt.assert_equal(filled(dwi_opp_phase=opposite), None)
-    npt.assert_equal(filled(t1w=t1), None)
-    # the axis alone, as dcm2niix writes it when it cannot tell the polarity
+    # nothing says it: 'j' is assumed, with a warning
+    npt.assert_equal(filled(dwi_opp_phase=opposite), ("j", True))
+    npt.assert_equal(filled(t1w=t1), ("j", True))
+    npt.assert_equal(filled(), ("j", True))
+    # the axis alone, as dcm2niix writes it when it cannot tell the polarity;
+    # the eddy-current correction needs it without a second image too
     (tmp_path / "AP_dwi.json").write_text('{"PhaseEncodingAxis": "i"}')
-    npt.assert_equal(filled(t1w=t1), "i")
-    npt.assert_equal(filled(dwi_opp_phase=opposite), "i")
-    # a value in the [io] section is kept, and nothing is read without a
-    # second image
-    npt.assert_equal(filled(t1w=t1, pe_dir="k-"), "k-")
-    npt.assert_equal(filled(), None)
-    # the sidecar of the other image of the pair is enough
+    npt.assert_equal(filled(t1w=t1), ("i", False))
+    npt.assert_equal(filled(dwi_opp_phase=opposite), ("i", False))
+    npt.assert_equal(filled(), ("i", False))
+    # a value in the [io] section is kept
+    npt.assert_equal(filled(t1w=t1, pe_dir="k-"), ("k-", False))
+    # the phase dimension of the NIfTI header of the DWI alone
     (tmp_path / "AP_dwi.json").unlink()
-    (tmp_path / "PA_dwi.json").write_text('{"PhaseEncodingDirection": "j-"}')
-    npt.assert_equal(filled(dwi_opp_phase=opposite).rstrip("-"), "j")
+    img = nib.load(dwi)
+    img.header.set_dim_info(phase=2)
+    nib.save(nib.Nifti1Image(img.get_fdata(), affine, img.header), dwi)
+    npt.assert_equal(filled(), ("k", False))
+    save_nifti(dwi, np.zeros((4, 4, 4), "f4"), affine)
+    # the sidecar of the other image of the pair is enough
+    (tmp_path / "PA_dwi.json").write_text('{"PhaseEncodingDirection": "i-"}')
+    npt.assert_equal(filled(dwi_opp_phase=opposite), ("i", False))
     # an annexed (DataLad) image: its sidecar is next to the link
     annexed = tmp_path / "annex" / "AP_dwi.nii.gz"
     annexed.parent.mkdir()
@@ -1410,7 +1413,35 @@ def test_phase_encoding_is_looked_up_as_the_sucor_flow_does(tmp_path):
     except OSError:
         pytest.skip("symbolic links are not permitted")
     (tmp_path / "AP_dwi.json").write_text('{"PhaseEncodingAxis": "k"}')
-    npt.assert_equal(filled(t1w=t1), "k")
+    npt.assert_equal(filled(t1w=t1), ("k", False))
+
+
+def test_pipeline_warnings_reach_the_report(tmp_path):
+    paths = _phantom(tmp_path)
+    config = {
+        "pipeline": [
+            {
+                "name": "data_info",
+                "cli": "dipy_info",
+                "input_files": ["${io.dwi}", "${io.bvals}", "${io.bvecs}"],
+            }
+        ]
+    }
+    warning = "Phase encoding <unknown>: 'j' is assumed."
+    report_path = tmp_path / "report.html"
+
+    info = execute_semantic_pipeline(
+        config=config,
+        io_config={**paths, "out_dir": str(tmp_path)},
+        report_path=str(report_path),
+        warnings=[warning],
+    )
+
+    npt.assert_equal(info["warnings"], [warning])
+    page = report_path.read_text(encoding="utf-8")
+    npt.assert_equal(
+        "Phase encoding &lt;unknown&gt;: &#x27;j&#x27; is assumed." in page, True
+    )
 
 
 @pytest.mark.parametrize("pipeline_name", ["preprocessing", "full"])
@@ -1435,7 +1466,9 @@ def test_pipelines_correct_distortion_with_an_opposite_pe_image(pipeline_name):
             },
         )
 
-        # with an opposite-PE image SUCOR runs, and Synb0-SyN is left out
+        # with an opposite-PE image SUCOR estimates the field, Synb0-SyN is
+        # left out, and the eddy-current correction applies the field and
+        # corrects the motion
         io_config["pe_dir"] = "j-"
         info = execute_semantic_pipeline(
             config=config, io_config=io_config, dry_run=True
@@ -1444,16 +1477,26 @@ def test_pipelines_correct_distortion_with_an_opposite_pe_image(pipeline_name):
             info["optional_skips"],
             {"synb0_correction": "not needed with io.dwi_opp_phase"},
         )
+        npt.assert_equal("dipy_correct_motion" in json.dumps(config), False)
         order = info["execution_order"]
         npt.assert_equal(
-            order.index("motion_correction")
+            order.index("gibbs")
             < order.index("synb0_correction")
             < order.index("distortion_correction")
+            < order.index("eddy_correction")
             < order.index("bias_correction"),
             True,
         )
+        # the fields are estimated on the raw grid the eddy correction reads
+        stages = {stage["name"]: stage for stage in config["pipeline"]}
+        for name, key in (
+            ("synb0_correction", "dwi_files"),
+            ("distortion_correction", "input_files_plus"),
+            ("eddy_correction", "input_files"),
+        ):
+            npt.assert_equal(stages[name][key], "${gibbs.out_unring}")
 
-        # without one, Synb0-SyN corrects the distortion from the T1 image
+        # without one, Synb0-SyN estimates the field from the T1 image
         io_config["dwi_opp_phase"] = ""
         info = execute_semantic_pipeline(
             config=config, io_config=io_config, dry_run=True
@@ -1461,6 +1504,22 @@ def test_pipelines_correct_distortion_with_an_opposite_pe_image(pipeline_name):
         npt.assert_equal(
             info["optional_skips"],
             {"distortion_correction": "no value for io.dwi_opp_phase"},
+        )
+
+        # with neither, eddy currents and motion are corrected without a field
+        io_config["t1w"] = ""
+        info = execute_semantic_pipeline(
+            config=config, io_config=io_config, dry_run=True
+        )
+        no_field = {"synb0_correction": "no value for io.t1w"}
+        if pipeline_name == "full":
+            no_field.update(
+                t1_brain_mask="no value for io.t1w",
+                t1_registration="needs the skipped stage(s) t1_brain_mask",
+            )
+        npt.assert_equal(
+            info["optional_skips"],
+            {**no_field, "distortion_correction": "no value for io.dwi_opp_phase"},
         )
 
 
@@ -1957,11 +2016,16 @@ def test_interactive_pipeline_config_is_valid():
         ],
     )
     # the order documented in the full template, after denoising; the
-    # interactive builder takes no opposite-PE image, so it has no distortion
-    # correction
+    # interactive builder takes no phase encoding, so it has no distortion
+    # correction, and corrects the motion where the template corrects eddy
+    # currents and motion
     full = tomllib.loads(templates.get_predefined_pipeline(pipeline_name="full"))
     distortion = ("synb0_correction", "distortion_correction")
-    full_clis = [s["cli"] for s in full["pipeline"] if s["name"] not in distortion]
+    full_clis = [
+        "dipy_correct_motion" if s["cli"] == "dipy_correct_eddy" else s["cli"]
+        for s in full["pipeline"]
+        if s["name"] not in distortion
+    ]
     npt.assert_equal([s["cli"] for s in stages[2:6]], full_clis[2:6])
 
     # every stage after motion correction reads the rotated b-vectors

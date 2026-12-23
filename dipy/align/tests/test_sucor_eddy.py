@@ -119,17 +119,17 @@ def test_bvec_rotation():
     # corrected(x) = raw(R x): the gradient turns by the inverse rotation, as
     # in dipy.core.gradients.reorient_bvecs
     las = np.diag([-2.0, 2.0, 2.0, 1.0])
-    assert_allclose(sucor_eddy._bvec_rotation(R, las) @ g, [c, -s, 0], atol=1e-12)
+    assert_allclose(sucor_eddy.bvec_rotation(R, las) @ g, [c, -s, 0], atol=1e-12)
     # b-vector files have the first component negated for a positive
     # determinant
     ras = np.diag([2.0, 2.0, 2.0, 1.0])
-    assert_allclose(sucor_eddy._bvec_rotation(R, ras) @ g, [c, s, 0], atol=1e-12)
+    assert_allclose(sucor_eddy.bvec_rotation(R, ras) @ g, [c, s, 0], atol=1e-12)
     # anisotropic voxels: a rotation in millimetres is not one between voxels
     aniso = np.diag([-1.0, 1.0, 3.0, 1.0])
     Rx = np.eye(4)
     Rx[1:3, 1:3] = [[c, -s], [s, c]]
     A_vox = np.linalg.inv(aniso) @ Rx @ aniso
-    assert_allclose(sucor_eddy._bvec_rotation(A_vox, aniso), Rx[:3, :3].T, atol=1e-12)
+    assert_allclose(sucor_eddy.bvec_rotation(A_vox, aniso), Rx[:3, :3].T, atol=1e-12)
 
 
 def test_joint_resample():
@@ -635,7 +635,7 @@ def test_bvec_rotation_reflection_and_positive_det():
     # Reflection matrix triggers det(R) < 0 guard; positive det affine flips X
     aff = np.diag([2.0, 2.0, 2.0, 1.0])
     refl = np.diag([-1.0, 1.0, 1.0, 1.0])
-    R = sucor_eddy._bvec_rotation(refl, aff)
+    R = sucor_eddy.bvec_rotation(refl, aff)
     assert_allclose(R @ R.T, np.eye(3), atol=1e-12)
     assert np.linalg.det(R) > 0.0
 

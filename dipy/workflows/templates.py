@@ -48,7 +48,7 @@ def _with_rules(text):
 PREPROCESSING_PIPELINE = _with_rules("""
 [General]
 name = "preprocessing_pipeline"
-description = "Full preprocessing: data info → denoise → Gibbs → motion → distortion → bias → reslice → mask"
+description = "Full preprocessing: data info → denoise → Gibbs → eddy, motion and distortion → bias → reslice → mask"
 version = "1.0.0"
 author = "DIPY Developers"
 
@@ -88,48 +88,56 @@ input_files = "${denoise.out_denoised}"
 slice_axis = 2
 num_processes = -1
 
-[[pipeline]]
-name = "motion_correction"
-cli = "dipy_correct_motion"
-input_files = "${gibbs.out_unring}"
-bvalues_files = "${io.bvals}"
-bvectors_files = "${io.bvecs}"
-
-# Susceptibility distortion. With an image acquired with the opposite phase
-# encoding, SUCOR estimates the field from the pair. Without one, Synb0-SyN
-# estimates it from the T1 image. With neither, or when the phase-encoding
-# direction is unknown, both stages are skipped and the stages after them read
-# the motion-corrected data, as the fallbacks say. The b-values tell each
-# stage which volume is a b0.
+# Head motion, eddy currents and susceptibility distortion. With an image
+# acquired with the opposite phase encoding, SUCOR estimates the
+# susceptibility field from the pair; without one, Synb0-SyN estimates it
+# from the T1 image. The eddy-current correction then corrects every volume
+# for its eddy field, its motion and that field in one interpolation; with
+# neither image, it reads no field, as the fallbacks say. The fields are
+# estimated on the data it corrects. All three work along the
+# phase-encoding axis; dipy_auto assumes 'j', with a warning, when neither
+# the [io] section, the sidecars nor the NIfTI header give it. The b-values
+# tell each stage which volume is a b0.
 [[pipeline]]
 name = "synb0_correction"
 cli = "dipy_correct_synb0_syn"
-dwi_files = "${motion_correction.out_moved}"
+dwi_files = "${gibbs.out_unring}"
 t1_files = "${io.t1w}"
 bvalues_files = "${io.bvals}"
 pe_direction = "${io.pe_dir}"
-out_corrected = "synb0_corrected.nii.gz"
+field_only = true
+field_units = "voxels"
 out_field = "synb0_field.nii.gz"
 optional = true
 unless = "${io.dwi_opp_phase}"
-fallback = { out_corrected = "${motion_correction.out_moved}" }
+fallback = { out_field = "" }
 
 [[pipeline]]
 name = "distortion_correction"
 cli = "dipy_correct_sucor"
-input_files_plus = "${motion_correction.out_moved}"
+input_files_plus = "${gibbs.out_unring}"
 input_files_minus = "${io.dwi_opp_phase}"
 bvalues_files_plus = "${io.bvals}"
 pe_direction = "${io.pe_dir}"
 optional = true
-fallback = { out_plus = "${synb0_correction.out_corrected}" }
+fallback = { out_field = "${synb0_correction.out_field}" }
+
+[[pipeline]]
+name = "eddy_correction"
+cli = "dipy_correct_eddy"
+input_files = "${gibbs.out_unring}"
+bvalues_files = "${io.bvals}"
+bvectors_files = "${io.bvecs}"
+field_file = "${distortion_correction.out_field}"
+field_units = "voxels"
+pe_direction = "${io.pe_dir}"
 
 [[pipeline]]
 name = "bias_correction"
 cli = "dipy_correct_biasfield"
-input_files = "${distortion_correction.out_plus}"
+input_files = "${eddy_correction.out_corrected}"
 bval = "${io.bvals}"
-bvec = "${motion_correction.out_bvecs}"
+bvec = "${eddy_correction.out_bvecs}"
 method = "bspline"
 
 [[pipeline]]
@@ -302,7 +310,7 @@ step_size = 0.5
 FULL_PIPELINE = _with_rules("""
 [General]
 name = "full_pipeline"
-description = "Full pipeline: preprocessing with motion correction + T1 registration + reconstruction + tracking + SLR + bundles"
+description = "Full pipeline: preprocessing with eddy and motion correction + T1 registration + reconstruction + tracking + SLR + bundles"
 version = "1.0.0"
 author = "DIPY Developers"
 
@@ -344,11 +352,11 @@ input_files = ["${io.dwi}", "${io.bvals}", "${io.bvecs}"]
 #      is itself a source of ringing.
 #   4. The brain mask is thresholded on intensity, so it is computed last: on
 #      denoised, unrung, bias-corrected data, and on the final grid.
-#   5. Motion correction rotates the b-vectors; every later stage reads the
-#      rotated ones.
-#   6. Susceptibility distortion is corrected after motion correction, which
-#      brings every volume to the position of the b0 volume the distortion
-#      field is estimated from.
+#   5. Motion and eddy-current correction rotates the b-vectors; every later
+#      stage reads the rotated ones.
+#   6. The susceptibility field is estimated on the data the eddy-current
+#      correction reads, on the grid of the raw series, and applied in the
+#      same interpolation as the eddy and motion correction.
 [[pipeline]]
 name = "denoise"
 cli = "dipy_denoise"
@@ -362,48 +370,56 @@ input_files = "${denoise.out_denoised}"
 slice_axis = 2
 num_processes = -1
 
-[[pipeline]]
-name = "motion_correction"
-cli = "dipy_correct_motion"
-input_files = "${gibbs.out_unring}"
-bvalues_files = "${io.bvals}"
-bvectors_files = "${io.bvecs}"
-
-# Susceptibility distortion. With an image acquired with the opposite phase
-# encoding, SUCOR estimates the field from the pair. Without one, Synb0-SyN
-# estimates it from the T1 image. With neither, or when the phase-encoding
-# direction is unknown, both stages are skipped and the stages after them read
-# the motion-corrected data, as the fallbacks say. The b-values tell each
-# stage which volume is a b0.
+# Head motion, eddy currents and susceptibility distortion. With an image
+# acquired with the opposite phase encoding, SUCOR estimates the
+# susceptibility field from the pair; without one, Synb0-SyN estimates it
+# from the T1 image. The eddy-current correction then corrects every volume
+# for its eddy field, its motion and that field in one interpolation; with
+# neither image, it reads no field, as the fallbacks say. The fields are
+# estimated on the data it corrects. All three work along the
+# phase-encoding axis; dipy_auto assumes 'j', with a warning, when neither
+# the [io] section, the sidecars nor the NIfTI header give it. The b-values
+# tell each stage which volume is a b0.
 [[pipeline]]
 name = "synb0_correction"
 cli = "dipy_correct_synb0_syn"
-dwi_files = "${motion_correction.out_moved}"
+dwi_files = "${gibbs.out_unring}"
 t1_files = "${io.t1w}"
 bvalues_files = "${io.bvals}"
 pe_direction = "${io.pe_dir}"
-out_corrected = "synb0_corrected.nii.gz"
+field_only = true
+field_units = "voxels"
 out_field = "synb0_field.nii.gz"
 optional = true
 unless = "${io.dwi_opp_phase}"
-fallback = { out_corrected = "${motion_correction.out_moved}" }
+fallback = { out_field = "" }
 
 [[pipeline]]
 name = "distortion_correction"
 cli = "dipy_correct_sucor"
-input_files_plus = "${motion_correction.out_moved}"
+input_files_plus = "${gibbs.out_unring}"
 input_files_minus = "${io.dwi_opp_phase}"
 bvalues_files_plus = "${io.bvals}"
 pe_direction = "${io.pe_dir}"
 optional = true
-fallback = { out_plus = "${synb0_correction.out_corrected}" }
+fallback = { out_field = "${synb0_correction.out_field}" }
+
+[[pipeline]]
+name = "eddy_correction"
+cli = "dipy_correct_eddy"
+input_files = "${gibbs.out_unring}"
+bvalues_files = "${io.bvals}"
+bvectors_files = "${io.bvecs}"
+field_file = "${distortion_correction.out_field}"
+field_units = "voxels"
+pe_direction = "${io.pe_dir}"
 
 [[pipeline]]
 name = "bias_correction"
 cli = "dipy_correct_biasfield"
-input_files = "${distortion_correction.out_plus}"
+input_files = "${eddy_correction.out_corrected}"
 bval = "${io.bvals}"
-bvec = "${motion_correction.out_bvecs}"
+bvec = "${eddy_correction.out_bvecs}"
 method = "bspline"
 
 # Resampling. Everything below this point works on the resliced grid.
@@ -460,7 +476,7 @@ name = "dti_fit"
 cli = "dipy_fit_dti"
 input_files = "${reslice.out_resliced}"
 bvalues_files = "${io.bvals}"
-bvectors_files = "${motion_correction.out_bvecs}"
+bvectors_files = "${eddy_correction.out_bvecs}"
 mask_files = "${brain_mask.out_mask}"
 fit_method = "WLS"
 extract_pam_values = true
@@ -471,7 +487,7 @@ name = "force_fit"
 cli = "dipy_fit_force"
 input_files = "${reslice.out_resliced}"
 bvalues_files = "${io.bvals}"
-bvectors_files = "${motion_correction.out_bvecs}"
+bvectors_files = "${eddy_correction.out_bvecs}"
 mask_files = "${brain_mask.out_mask}"
 compute_kurtosis = true
 engine = "ray"
@@ -532,8 +548,8 @@ out_dir = "${io.out_dir}/buan_profiles"
 PREDEFINED_PIPELINES = {
     "preprocessing": {
         "description": (
-            "Full preprocessing: data info → denoise → Gibbs → motion → distortion"
-            " → bias → reslice → mask"
+            "Full preprocessing: data info → denoise → Gibbs → eddy, motion and"
+            " distortion → bias → reslice → mask"
         ),
         "config": PREPROCESSING_PIPELINE,
     },
@@ -547,7 +563,7 @@ PREDEFINED_PIPELINES = {
     },
     "full": {
         "description": (
-            "Full pipeline: preprocessing with motion correction + T1 registration"
+            "Full pipeline: preprocessing with eddy and motion correction + T1 registration"
             " + reconstruction + tracking + SLR + bundles"
         ),
         "config": FULL_PIPELINE,
