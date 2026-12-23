@@ -3,12 +3,7 @@ import numpy.testing as npt
 
 from dipy.core.geometry import euler_matrix
 from dipy.reconst.dti import from_lower_triangular
-from dipy.reconst.utils import (
-    _mask_from_roi,
-    _roi_in_volume,
-    _roi_radii_3d,
-    convert_tensors,
-)
+from dipy.reconst.utils import _mask_from_roi, _roi_in_volume, convert_tensors
 from dipy.testing.decorators import set_random_number_generator
 
 
@@ -38,19 +33,6 @@ def test_roi_in_volume():
     roi_radii = np.array([5, 10, 2])
     roi_radii_out = _roi_in_volume(data_shape, roi_center, roi_radii)
     npt.assert_array_equal(roi_radii_out, np.array([2, 5, 0]))
-
-
-def test_roi_radii_3d():
-    npt.assert_array_equal(_roi_radii_3d(2), [2, 2, 2])
-    npt.assert_array_equal(_roi_radii_3d([2]), [2, 2, 2])
-
-    radii = np.array([2, 2, 1])
-    radii_3d = _roi_radii_3d(radii)
-    npt.assert_array_equal(radii_3d, [2, 2, 1])
-    npt.assert_(radii_3d is not radii)
-
-    for bad in ([], [2, 2], [1, 2, 3, 4], [[1, 2, 3]]):
-        npt.assert_raises(ValueError, _roi_radii_3d, bad)
 
 
 def test_mask_from_roi():

@@ -23,8 +23,9 @@ from dipy.reconst.shm import (
     sph_harm_ind_list,
     sph_harm_lookup,
 )
-from dipy.reconst.utils import _mask_from_roi, _roi_in_volume, _roi_radii_3d
+from dipy.reconst.utils import _mask_from_roi, _roi_in_volume
 from dipy.sims.voxel import single_tensor
+from dipy.utils.arrfuncs import normalize_tuple
 from dipy.utils.compatibility import check_max_version
 from dipy.utils.deprecator import deprecated_params, warning_for_keywords
 
@@ -960,7 +961,7 @@ def mask_for_response_ssst(gtab, data, *, roi_center=None, roi_radii=10, fa_thr=
         please reshape it into a (N, N, 1, ndirs) array."""
         raise ValueError(msg)
 
-    roi_radii = _roi_radii_3d(roi_radii)
+    roi_radii = normalize_tuple(roi_radii)
 
     if roi_center is None:
         roi_center = np.array(data.shape[:3]) // 2
