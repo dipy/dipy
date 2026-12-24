@@ -6,7 +6,8 @@ blip-up/blip-down b0 pair in diffusion MRI, or a spin-echo fieldmap pair in
 functional MRI), and corrects every volume of the data with a mass-conserving
 pullback of that field.
 
-The pipeline:
+With gain matching enabled, SUCOR matches the total positive signal of the
+two reference volumes before running the following stages.
 
 0. Inter-arm rigid alignment: head motion between the two acquisitions,
    estimated together with a smooth field.
@@ -3296,7 +3297,8 @@ def estimate_uncertainty(
     align_arms : bool, optional
         Whether to run Stage-0 alignment, forwarded to :func:`sucor`.
     harmonize_gain : bool, optional
-        Whether to run Stage-1 gain matching, forwarded to :func:`sucor`.
+        Whether to match global and spatially varying gain, forwarded to
+        :func:`sucor`.
     field_scale : float, optional
         Readout-time scale factor, forwarded to :func:`sucor`.
     interpolation : {'linear', 'cubic'}, optional
@@ -3536,9 +3538,9 @@ def _estimate_pair_field(
         )
     # The two inputs may have different numbers of volumes, e.g. a diffusion
     # series and a single b0 image with the opposite phase encoding.
-    a_raw = np.asarray(_reference_volume(a_full, b0_ref, 0), dtype=np.float64)
-    b_raw = np.asarray(_reference_volume(b_full, b0_ref, 1), dtype=np.float64)
-    for name, vol in (("data_plus", a_raw), ("data_minus", b_raw)):
+    a_est = np.asarray(_reference_volume(a_full, b0_ref, 0), dtype=np.float64)
+    b_est = np.asarray(_reference_volume(b_full, b0_ref, 1), dtype=np.float64)
+    for name, vol in (("data_plus", a_est), ("data_minus", b_est)):
         if not np.isfinite(vol).all():
             raise ValueError(
                 f"the volume of {name} the field is estimated from "
@@ -3552,19 +3554,23 @@ def _estimate_pair_field(
     pe = _check_pe_axis(pe_axis)
     info = {}
 
-    # Stage 0: remove PE-even inter-arm motion. ``b_est`` is the PE- arm on
-    # the PE+ grid; it only feeds the field estimation.
+    # Distortion redistributes signal along PE. Match the totals before
+    # the alignment and coarse field fits can mistake gain for displacement.
+    if harmonize_gain:
+        gain_ratio = np.maximum(a_est, 0).sum() / np.maximum(b_est, 0).sum()
+        b_est = b_est * gain_ratio
+
+    # Stage 0: remove PE-even inter-arm motion.
     A_align = None
-    a_est, b_est = a_raw, b_raw
     if align_arms:
         if verbose:
             logger.info("Stage 0: inter-arm alignment ...")
         t0 = time.time()
         A_align, info["arm_alignment"] = _estimate_arm_alignment(
-            a_raw, b_raw, voxel_size, pe_axis=pe, device=device, verbose=verbose
+            a_est, b_est, voxel_size, pe_axis=pe, device=device, verbose=verbose
         )
         if A_align is not None:
-            b_est = _apply_world_affine(b_raw, A_align, a_raw.shape, voxel_size).astype(
+            b_est = _apply_world_affine(b_est, A_align, a_est.shape, voxel_size).astype(
                 np.float64
             )
         if verbose:
@@ -3590,9 +3596,11 @@ def _estimate_pair_field(
             refine=refine,
             device=device,
         )
+        info["arm_gain"]["global_ratio"] = float(gain_ratio)
         if verbose:
             logger.info(
-                f"  rms log-gain {info['arm_gain']['rms_log_gain']:.3f} "
+                f"  global ratio {gain_ratio:.3f}, "
+                f"residual rms log-gain {info['arm_gain']['rms_log_gain']:.3f} "
                 f"({time.time() - t0:.1f}s)"
             )
         a_est = a_est * np.exp(-0.5 * log_gain)
@@ -3706,9 +3714,9 @@ def sucor(
         Estimate and remove rigid motion between the two acquisitions
         (Stage 0).
     harmonize_gain : bool, optional
-        Estimate and remove the smooth intensity ratio of the two
-        acquisitions before the field estimation (Stage 1). The field is
-        applied to the original data.
+        Match total positive signal between the references before alignment,
+        then estimate the remaining smooth intensity ratio (Stage 1).
+        The field is applied to the original data.
     field_scale : float, optional
         Factor the estimated field is multiplied by before the data are
         corrected. The displacement in voxels is proportional to the total
@@ -3747,12 +3755,13 @@ def sucor(
     info : dict
         Only if ``return_info``. ``arm_alignment`` (Stage 0; its ``affine``
         is None when the motion was below tolerance and not removed),
-        ``arm_gain`` (Stage 1), ``stage4`` (per-level ``iters`` and ``ssd``;
-        ``fold_lines``, the PE lines changed by the projection that ends
-        Stage 4), ``fold_lines`` (the same without Stage 4), ``field_scale``,
-        ``field_unscaled`` (when ``field_scale != 1``), and, when Stage 0
-        removed motion, ``minus_affine``, ``field_minus``,
-        ``fold_minus_pct_raw`` and ``fold_minus_lines``.
+        ``arm_gain`` (``global_ratio`` applied to the PE- reference and
+        ``rms_log_gain`` of the residual smooth gain), ``stage4`` (per-level
+        ``iters`` and ``ssd``, plus ``fold_lines``, the PE lines changed by
+        the final projection), ``fold_lines`` (the same without Stage 4),
+        ``field_scale``, ``field_unscaled`` (when ``field_scale != 1``),
+        and, when Stage 0 removed motion, ``minus_affine``,
+        ``field_minus``, ``fold_minus_pct_raw`` and ``fold_minus_lines``.
 
     See Also
     --------
@@ -3874,7 +3883,8 @@ def sucor_bold(
     align_arms : bool, optional
         Remove rigid motion between ``fmap_plus`` and ``fmap_minus`` (Stage 0).
     harmonize_gain : bool, optional
-        Remove smooth intensity ratio between the fieldmaps (Stage 1).
+        Match total positive signal before alignment and remove the
+        remaining smooth intensity ratio between the fieldmaps (Stage 1).
     interpolation : {'linear', 'cubic'}, optional
         Interpolation order along PE.
     device : {'cpu', 'webgpu', 'auto'}, optional
