@@ -6,6 +6,8 @@
 import numpy as np
 cimport numpy as cnp
 cimport cython
+from cython.parallel cimport prange
+from dipy.accel.omp import determine_num_threads, have_openmp
 from dipy.align.fused_types cimport floating
 from dipy.align import vector_fields as vf
 
@@ -295,7 +297,8 @@ class ParzenJointHistogram:
                              self.smarginal, self.mmarginal)
 
     def update_gradient_dense(self, theta, transform, static, moving,
-                              grid2world, mgradient, smask=None, mmask=None):
+                              grid2world, mgradient, smask=None, mmask=None,
+                              *, num_threads=None):
         r""" Computes the Gradient of the joint PDF w.r.t. transform parameters
 
         Computes the vector of partial derivatives of the joint histogram
@@ -337,6 +340,9 @@ class ParzenJointHistogram:
             mask of moving object being registered (a binary array with 1's
             inside the object of interest and 0's along the background).
             The default is None, indicating all voxels are considered.
+        num_threads : int or None, optional
+            Number of OpenMP threads for 3D images. None uses the DIPY
+            default. The 2D implementation is serial.
         """
         if static.shape != moving.shape:
             raise ValueError("Images must have the same shape")
@@ -397,6 +403,14 @@ class ParzenJointHistogram:
                 raise ValueError("Grad. field dtype must be floating point")
 
         elif dim == 3:
+            # Keep the summation order independent of the OpenMP team.
+            # Use at least eight slices per block on average, and avoid
+            # reducing more histogram entries than there are voxels.
+            blocks = max(1, min(static.shape[0] // 8,
+                                static.size // (nbins * nbins * n)))
+            workers = min(determine_num_threads(num_threads), blocks)
+            if not have_openmp:
+                workers = 1
             if mgradient.dtype == np.float64:
                 _joint_pdf_gradient_dense_3d[cython.double](
                     theta,
@@ -414,6 +428,7 @@ class ParzenJointHistogram:
                     self.nbins,
                     self.padding,
                     self.joint_grad,
+                    blocks, workers,
                 )
             elif mgradient.dtype == np.float32:
                 _joint_pdf_gradient_dense_3d[cython.float](
@@ -431,6 +446,7 @@ class ParzenJointHistogram:
                     self.nbins,
                     self.padding,
                     self.joint_grad,
+                    blocks, workers,
                 )
             else:
                 raise ValueError("Grad. field dtype must be floating point")
@@ -1434,7 +1450,8 @@ cdef _joint_pdf_gradient_dense_3d(double[:] theta, Transform transform,
                                   int[:, :, :] mmask, double smin,
                                   double sdelta, double mmin, double mdelta,
                                   int nbins, int padding,
-                                  double[:, :, :] grad_pdf):
+                                  double[:, :, :] grad_pdf, int blocks,
+                                  int workers):
     r""" Gradient of the joint PDF w.r.t. transform parameters theta
 
     Computes the vector of partial derivatives of the joint histogram w.r.t.
@@ -1480,63 +1497,53 @@ cdef _joint_pdf_gradient_dense_3d(double[:] theta, Transform transform,
         sides of the histogram is actually 2*padding)
     grad_pdf : array, shape (nbins, nbins, len(theta))
         the array to write the gradient to
+    blocks : int
+        Number of contiguous slice ranges to accumulate independently.
+    workers : int
+        Maximum number of blocks to process concurrently.
     """
     cdef:
         cnp.npy_intp nslices = static.shape[0]
-        cnp.npy_intp nrows = static.shape[1]
-        cnp.npy_intp ncols = static.shape[2]
         cnp.npy_intp n = theta.shape[0]
-        cnp.npy_intp offset, valid_points
-        int constant_jacobian = 0
-        cnp.npy_intp i, j, k, param_idx, r, c
-        double rn, cn
-        double val, spline_arg, norm_factor
-        double[:, :] J = np.empty(shape=(3, n), dtype=np.float64)
-        double[:] prod = np.empty(shape=(n,), dtype=np.float64)
-        double[:] x = np.empty(shape=(3,), dtype=np.float64)
+        cnp.npy_intp i, j, k, valid_points = 0
+        int w, first = 0, batch
+        double norm_factor
+        # Leave a cache line between workers' frequently written scratch.
+        double[:, :, :] jac = np.empty((workers, 3, n + 8))
+        double[:, :] prod = np.empty((workers, n + 8))
+        double[:, :] x = np.empty((workers, 3 + 8))
+        double[:, :, :, :] partial
+        cnp.npy_intp[:] counts = np.empty(workers, dtype=np.intp)
 
-    grad_pdf[...] = 0
+    if blocks == 1:
+        partial = grad_pdf[None, :, :, :]
+    else:
+        grad_pdf[...] = 0
+        partial = np.empty((workers, nbins, nbins, n))
+
+    # Reuse one private histogram per worker across batches. Index by
+    # work item rather than thread ID in case OpenMP shrinks the team.
     with nogil:
-        valid_points = 0
-        for k in range(nslices):
-            for i in range(nrows):
-                for j in range(ncols):
-                    if smask is not None and smask[k, i, j] == 0:
-                        continue
-                    if mmask is not None and mmask[k, i, j] == 0:
-                        continue
-                    valid_points += 1
-                    x[0] = _apply_affine_3d_x0(
-                        <double>k, <double>i, <double>j, 1, grid2world
-                    )
-                    x[1] = _apply_affine_3d_x1(
-                        <double>k, <double>i, <double>j, 1, grid2world
-                    )
-                    x[2] = _apply_affine_3d_x2(
-                        <double>k, <double>i, <double>j, 1, grid2world
-                    )
+        while first < blocks:
+            batch = min(workers, blocks - first)
+            for w in prange(batch, schedule="static", num_threads=workers,
+                            use_threads_if=batch > 1):
+                counts[w] = _accumulate_joint_gradient_3d(
+                    theta, transform, static, moving, grid2world, mgradient,
+                    smask, mmask, smin, sdelta, mmin, mdelta, nbins, padding,
+                    partial[w], jac[w, :, :n], prod[w, :n], x[w, :3],
+                    (first + w) * nslices // blocks,
+                    (first + w + 1) * nslices // blocks)
 
-                    if constant_jacobian == 0:
-                        constant_jacobian = transform._jacobian(theta, x, J)
-
-                    for param_idx in range(n):
-                        prod[param_idx] = (
-                            J[0, param_idx] * mgradient[k, i, j, 0]
-                            + J[1, param_idx] * mgradient[k, i, j, 1]
-                            + J[2, param_idx] * mgradient[k, i, j, 2]
-                        )
-
-                    rn = _bin_normalize(static[k, i, j], smin, sdelta)
-                    r = _bin_index(rn, nbins, padding)
-                    cn = _bin_normalize(moving[k, i, j], mmin, mdelta)
-                    c = _bin_index(cn, nbins, padding)
-                    spline_arg = (c - padding + 1) - cn
-
-                    for offset in range(1 - padding, padding + 1):
-                        val = _cubic_spline_derivative(spline_arg)
-                        for param_idx in range(n):
-                            grad_pdf[r, c + offset, param_idx] -= val * prod[param_idx]
-                        spline_arg += 1.0
+            # Merge in slice order after the barrier, then normalize once.
+            for w in range(batch):
+                valid_points += counts[w]
+                if blocks > 1:
+                    for i in range(nbins):
+                        for j in range(nbins):
+                            for k in range(n):
+                                grad_pdf[i, j, k] += partial[w, i, j, k]
+            first += batch
 
         norm_factor = <double>valid_points * mdelta
         if norm_factor > 0:
@@ -1544,6 +1551,68 @@ cdef _joint_pdf_gradient_dense_3d(double[:] theta, Transform transform,
                 for j in range(nbins):
                     for k in range(n):
                         grad_pdf[i, j, k] /= norm_factor
+
+
+cdef cnp.npy_intp _accumulate_joint_gradient_3d(
+        double[:] theta, Transform transform,
+        double[:, :, :] static, double[:, :, :] moving,
+        double[:, :] grid2world, floating[:, :, :, :] mgradient,
+        int[:, :, :] smask, int[:, :, :] mmask,
+        double smin, double sdelta, double mmin, double mdelta,
+        int nbins, int padding, double[:, :, :] grad_pdf,
+        double[:, :] J, double[:] prod, double[:] x,
+        cnp.npy_intp start, cnp.npy_intp stop) noexcept nogil:
+    cdef:
+        cnp.npy_intp nrows = static.shape[1]
+        cnp.npy_intp ncols = static.shape[2]
+        cnp.npy_intp n = theta.shape[0]
+        cnp.npy_intp offset, valid_points = 0
+        int constant_jacobian = 0
+        cnp.npy_intp i, j, k, param_idx, r, c
+        double rn, cn, val, spline_arg
+
+    grad_pdf[...] = 0
+    for k in range(start, stop):
+        for i in range(nrows):
+            for j in range(ncols):
+                if smask is not None and smask[k, i, j] == 0:
+                    continue
+                if mmask is not None and mmask[k, i, j] == 0:
+                    continue
+                valid_points += 1
+                x[0] = _apply_affine_3d_x0(
+                    <double>k, <double>i, <double>j, 1, grid2world
+                )
+                x[1] = _apply_affine_3d_x1(
+                    <double>k, <double>i, <double>j, 1, grid2world
+                )
+                x[2] = _apply_affine_3d_x2(
+                    <double>k, <double>i, <double>j, 1, grid2world
+                )
+
+                if constant_jacobian == 0:
+                    constant_jacobian = transform._jacobian(theta, x, J)
+
+                for param_idx in range(n):
+                    prod[param_idx] = (
+                        J[0, param_idx] * mgradient[k, i, j, 0]
+                        + J[1, param_idx] * mgradient[k, i, j, 1]
+                        + J[2, param_idx] * mgradient[k, i, j, 2]
+                    )
+
+                rn = _bin_normalize(static[k, i, j], smin, sdelta)
+                r = _bin_index(rn, nbins, padding)
+                cn = _bin_normalize(moving[k, i, j], mmin, mdelta)
+                c = _bin_index(cn, nbins, padding)
+                spline_arg = (c - padding + 1) - cn
+
+                for offset in range(1 - padding, padding + 1):
+                    val = _cubic_spline_derivative(spline_arg)
+                    for param_idx in range(n):
+                        grad_pdf[r, c + offset, param_idx] -= val * prod[param_idx]
+                    spline_arg += 1.0
+
+    return valid_points
 
 
 cdef _joint_pdf_gradient_sparse_2d(double[:] theta, Transform transform,

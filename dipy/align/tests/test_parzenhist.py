@@ -810,3 +810,46 @@ def test_exceptions():
             assert_raises(
                 ValueError, H.update_gradient_sparse, theta, transform, s, m, p, g
             )
+
+
+def test_parallel_joint_gradient_3d():
+    rng = np.random.default_rng(3311)
+    shape = (43, 39, 37)
+    static = rng.random(shape)
+    moving = rng.random(shape)
+    mask = (rng.random(shape) > 0.2).astype(np.int32)
+    mask[:10] = 0
+    gradient = rng.normal(size=shape + (3,))
+    for name in ("TRANSLATION", "RIGID", "AFFINE"):
+        transform = regtransforms[(name, 3)]
+        theta = transform.get_identity_parameters()
+        hist = ParzenJointHistogram(32)
+        hist.setup(static, moving)
+        for dtype in (np.float32, np.float64):
+            for smask, mmask in ((None, None), (mask, mask[::-1]), (mask * 0, None)):
+                args = (
+                    theta,
+                    transform,
+                    static,
+                    moving,
+                    np.eye(4),
+                    gradient.astype(dtype),
+                )
+                hist.update_gradient_dense(
+                    *args, smask=smask, mmask=mmask, num_threads=1
+                )
+                serial = hist.joint_grad.copy()
+                if smask is not None and not smask.any():
+                    assert_array_equal(serial, 0)
+                else:
+                    assert np.any(serial)
+                for threads in (2, 4):
+                    hist.update_gradient_dense(
+                        *args, smask=smask, mmask=mmask, num_threads=threads
+                    )
+                    result = hist.joint_grad.copy()
+                    assert_array_equal(result, serial)
+                    hist.update_gradient_dense(
+                        *args, smask=smask, mmask=mmask, num_threads=threads
+                    )
+                    assert_array_equal(hist.joint_grad, result)
