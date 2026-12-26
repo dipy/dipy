@@ -35,6 +35,8 @@ button and a row of icons; hover an icon to see its name:
   basis* before *Select files...*.
 * **Draw ROI** turns the pointer into a pencil: hold the left mouse button and
   outline a region on an image slice. Press ``Esc`` or *Done* to stop.
+* **Reset view** goes back to the original orientation and zoom after you moved
+  the scene. The slices and the settings of the layers stay as they are.
 * **Snapshot** saves the current view as a PNG file.
 * **Background** sets the color behind the scene.
 * **Hide panel**, or the ``Tab`` key, gives the whole window to the scene. The
