@@ -118,8 +118,7 @@ class Skyline:
         25% opacity and default the background to white.
     bg_color : tuple of float, optional
         Background color of the scene as an RGB tuple in ``[0, 1]``. If
-        None, it is white when ``glass_brain`` is True, otherwise dark
-        gray.
+        None, it is white when ``glass_brain`` is True, otherwise black.
     tract_colors : str or tuple of float or None, optional
         Coloring scheme for the tractograms: ``"direction"`` for
         directionally colored streamlines, ``"random"`` for the next color
@@ -257,8 +256,7 @@ class Skyline:
             25% opacity and default the background to white.
         bg_color : tuple of float, optional
             Background color of the scene as an RGB tuple in ``[0, 1]``. If
-            None, it is white when ``glass_brain`` is True, otherwise dark
-            gray.
+            None, it is white when ``glass_brain`` is True, otherwise black.
         tract_colors : str or tuple of float or None, optional
             Coloring scheme for the tractograms: ``"direction"`` for
             directionally colored streamlines, ``"random"`` for the next color
@@ -358,7 +356,7 @@ class Skyline:
                 )
             self.window.renderer.add_event_handler(self._end_roi_stroke, "pointer_up")
             if bg_color is None:
-                bg_color = (1, 1, 1) if glass_brain else (0.1, 0.1, 0.1)
+                bg_color = (1, 1, 1) if glass_brain else (0, 0, 0)
             self._bg_color = bg_color
             self.window.screens[0].scene.background = self._bg_color
 
@@ -1794,8 +1792,7 @@ def skyline_from_files(
         25% opacity and default the background to white.
     bg_color : tuple of float, optional
         Background color of the scene as an RGB tuple in ``[0, 1]``. If
-        None, it is white when ``glass_brain`` is True, otherwise dark
-        gray.
+        None, it is white when ``glass_brain`` is True, otherwise black.
     tract_colors : str or tuple of float or None, optional
         Coloring scheme for the tractograms: ``"direction"`` for
         directionally colored streamlines, ``"random"`` for the next color
@@ -1952,8 +1949,7 @@ def skyline(
         25% opacity and default the background to white.
     bg_color : tuple of float, optional
         Background color of the scene as an RGB tuple in ``[0, 1]``. If
-        None, it is white when ``glass_brain`` is True, otherwise dark
-        gray.
+        None, it is white when ``glass_brain`` is True, otherwise black.
     tract_colors : str or tuple of float or None, optional
         Coloring scheme for the tractograms: ``"direction"`` for
         directionally colored streamlines, ``"random"`` for the next color

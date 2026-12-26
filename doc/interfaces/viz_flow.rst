@@ -387,7 +387,8 @@ the same effect without changing the command, which is convenient on servers
 and in scripts.
 
 ``--bg_color`` sets the background as three numbers between 0 and 1, for
-example ``--bg_color 1 1 1`` for white. In an open window, the *Snapshot*
+example ``--bg_color 1 1 1`` for white; it is black by default, or white with
+``--glass_brain``. In an open window, the *Snapshot*
 button saves the current view.
 
 
