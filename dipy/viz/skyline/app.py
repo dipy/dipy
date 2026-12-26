@@ -529,23 +529,28 @@ class Skyline:
                 self._remove_visualization(viz)
 
     def _arrange_image_actors(self):
-        """Stagger overlapping image slicer actors to avoid z-fighting.
+        """Show the active image above the other images, from any side.
 
-        Restores the previously active image to its base slice state, then
-        offsets the newly active image slightly further along its slice
-        axis for each additional loaded image.
+        The slices of all images share their planes, so those of the active image
+        move slightly toward the camera. Translucent images ignore depth; the
+        active one is drawn after the others instead.
         """
         for viz in self._image_visualizations:
             if viz.active:
-                show_slices(
-                    self.active_image.actor,
-                    self.active_image.state,
-                )
                 self.active_image = viz
-        show_slices(
-            self.active_image.actor,
-            self.active_image.state + (len(self._image_visualizations) * 0.005),
-        )
+        count = len(self._image_visualizations)
+        camera_position = self.window.screens[0].camera.world.position
+        for viz in self._image_visualizations:
+            position = viz.state
+            render_order = 0
+            if viz is self.active_image:
+                side = np.where(camera_position < viz.state, -1, 1)
+                position = viz.state + side * count * 0.005
+                # Below the ROI outline being drawn, which uses 1.
+                render_order = 0.5 if count > 1 else 0
+            show_slices(viz.actor, position)
+            for plane in viz.actor.children:
+                plane.render_order = render_order
 
     def _poll_window_server(self):
         """Keep a standalone window up to date and receive files from launches.
@@ -1015,6 +1020,9 @@ class Skyline:
                 is_cluster=loaded_files.get("is_cluster_override"),
                 async_clustering=loaded_files.get("async_clustering_override"),
             )
+            if reference_slice_state is None:
+                # Each layer starts at its own middle, which can differ.
+                reference_slice_state = self._get_reference_slice_state()
             self._apply_reference_slice_state_to_new_visualizations(
                 reference_slice_state,
                 n_img_before,
@@ -1039,6 +1047,7 @@ class Skyline:
                     self.window.screens[0].camera,
                     target=self.window.screens[0].scene,
                 )
+            self.active_image and self._arrange_image_actors()
 
         if (
             self._loading_total > 0
@@ -1389,7 +1398,6 @@ class Skyline:
         if self._image_visualizations:
             self._image_visualizations[-1].active = True
             self.active_image = self._image_visualizations[-1]
-            self._arrange_image_actors()
 
         if len(self.visualizations) == 0 and self.UI_window is not None:
             self.UI_window.request_file_dialog = True

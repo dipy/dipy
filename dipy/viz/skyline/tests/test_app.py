@@ -31,7 +31,7 @@ from dipy.viz.skyline.compute import process_async_callbacks
 _, has_pygfx, _ = optional_package("pygfx")
 if has_pygfx:
     from fury.actor import Line
-    from fury.window import render_screens
+    from fury.window import render_screens, set_camera_from_axis
     from pygfx.objects import KeyboardEvent, PointerEvent
 
 _, has_fury, _ = optional_package("fury", min_version="2.2.0")
@@ -1764,6 +1764,61 @@ def test_global_position_preserves_unsynchronized_shared_state_without_affine(
         [child.material.plane[3] for child in fixed.actor.children],
         before_planes[:, 3] + len(viewer._image_visualizations) * 0.005,
     )
+
+
+def test_layers_opened_together_start_at_the_same_slices(make_skyline):
+    shifted = (_volume(seed=1), SHIFTED_SCALED_AFFINE, "shifted.nii.gz")
+    viewer = make_skyline(
+        images=[_image_input(), shifted], peaks=[_peak_input()], sh_coeffs=[_sh_input()]
+    )
+    middle = np.mean(viewer.active_image.bounds, axis=0)
+
+    for viz in viewer.visualizations:
+        npt.assert_allclose(viz.state[:3], middle, err_msg=viz.name)
+
+
+@pytest.mark.parametrize(
+    "white_opacity, black_opacity", [(100, 100), (50, 50), (50, 100)]
+)
+@pytest.mark.parametrize(
+    "direction, view_up",
+    [
+        ((-1, 0, 0), (0, 0, 1)),
+        ((1, 0, 0), (0, 0, 1)),
+        ((0, -1, 0), (0, 0, 1)),
+        ((0, 1, 0), (0, 0, 1)),
+        ((0, 0, -1), (0, 1, 0)),
+        ((0, 0, 1), (0, 1, 0)),
+    ],
+)
+def test_the_active_image_is_on_top_from_every_side(
+    make_skyline, direction, view_up, white_opacity, black_opacity
+):
+    # The corners differ, as they must not decide which image is on top.
+    shifted = (_volume(), np.diag([1.5, 1.5, 1.5, 1.0]), "black.nii.gz")
+    viewer = make_skyline(images=[_image_input("white.nii.gz"), shifted])
+    white, black = viewer._image_visualizations
+    white._set_clim((-2, -1))
+    black._set_clim((2, 3))
+    white._set_opacity(white_opacity)
+    black._set_opacity(black_opacity)
+    screen = viewer.window.screens[0]
+    set_camera_from_axis(screen, direction, view_up=view_up, flip_on_repeat=False)
+
+    levels = []
+    for active in (white, black, white):
+        for image in (white, black):
+            image.active = image is active
+        viewer._arrange_image_actors()
+        render_screens(viewer.window.renderer, viewer.window.screens)
+        pixels = np.asarray(viewer.window.renderer.snapshot())
+        height, width = pixels.shape[:2]
+        # Beside the center, where the two other slices are seen edge-on.
+        crop = pixels[height // 2 - 30 : height // 2 - 10]
+        levels.append(crop[:, width // 2 - 30 : width // 2 - 10, 0].mean())
+
+    assert levels[0] > levels[1] + 30
+    npt.assert_allclose(levels[2], levels[0], atol=1)
 
 
 def _wait_for_images(viewer, count):
