@@ -368,6 +368,7 @@ class Skyline:
                 bg_color = (1, 1, 1) if glass_brain else (0, 0, 0)
             self._bg_color = bg_color
             self.window.screens[0].scene.background = self._bg_color
+            self._initial_camera = self.window.screens[0].camera.get_state()
 
             if tract_colors is None:
                 tract_colors = "direction"
@@ -424,6 +425,7 @@ class Skyline:
                     accepts_drops=self._visualizer_type == "standalone",
                     bg_color=tuple(self._bg_color),
                     toggle_callback=self._fit_view_to_sidebar,
+                    reset_view_callback=self.reset_view,
                 )
                 self.window._imgui.set_gui(self.draw_ui)
                 if self._visualizer_type == "standalone":
@@ -841,6 +843,22 @@ class Skyline:
         )
         bounds = slice_slider_bounds(shape, affine=reference.affine)
         return reference.name, values, bounds, visibility
+
+    def reset_view(self):
+        """Look at the scene as when it was opened.
+
+        This undoes rotating, zooming and panning. The slices stay where they
+        are, and the layers keep their settings.
+        """
+        self.enqueue_scene_op(self._reset_camera)
+
+    def _reset_camera(self):
+        """Restore the orientation of the 3D view and frame the scene."""
+        screen = self.window.screens[0]
+        # Pausing also stops a movement that is still slowing down.
+        with screen.controller.pause():
+            screen.camera.set_state(self._initial_camera)
+            update_camera(screen.camera, size=screen.size, target=screen.scene)
 
     def _set_global_slice_position(self, axis, value):
         """Move synchronized slices in the reference's slider coordinates.

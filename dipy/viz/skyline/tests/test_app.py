@@ -1653,6 +1653,35 @@ def test_facing_a_slice_never_mirrors_the_view(image_skyline, axis, right, up):
         npt.assert_allclose(camera.world.up, up, atol=1e-5)
 
 
+def test_reset_view_restores_the_original_3d_view_only(make_skyline):
+    viewer = make_skyline(
+        images=[_image_input()], rois=[_roi_input()], tractograms=[_tractogram_input()]
+    )
+    screen = viewer.window.screens[0]
+    original = screen.camera.get_state()
+    viewer._set_global_slice_position(2, 2)
+    slices = np.array(viewer.active_image.state)
+    rect = screen.viewport.rect
+
+    screen.controller.rotate((0.9, 0.7), rect)
+    screen.controller.rotate((-0.5, 0.8), rect)
+    screen.controller.pan((40, 25), rect)
+    screen.controller.zoom((0.6, 0.6), rect)
+    # A movement that is still slowing down must not undo the reset.
+    screen.controller.rotate((0.4, 0.4), rect, animate=True)
+    assert not np.allclose(screen.camera.get_state()["rotation"], original["rotation"])
+    viewer.reset_view()
+    for _ in range(3):
+        render_screens(viewer.window.renderer, viewer.window.screens)
+
+    for key, value in screen.camera.get_state().items():
+        if original[key] is None:
+            assert value is None, key
+        else:
+            npt.assert_allclose(value, original[key], atol=1e-4, err_msg=key)
+    npt.assert_array_equal(viewer.active_image.state, slices)
+
+
 def test_hiding_or_showing_the_sidebar_keeps_the_view(image_skyline):
     image_skyline.UI_window = SimpleNamespace(size=None, width=SIDEBAR_WIDTH)
     image_skyline.window.resize_callback(image_skyline.handle_resize)

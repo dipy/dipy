@@ -737,6 +737,27 @@ def test_the_last_layer_of_a_collapsed_group_stays_in_the_list(ui):
     assert drawn == [False]
 
 
+def test_reset_view_button_needs_a_layer(ui, monkeypatch):
+    enabled_states = []
+
+    def tool_button(name, _icon, _hint, *, active=False, enabled=True):
+        if name == "Reset view":
+            enabled_states.append(enabled)
+            return enabled
+        return False
+
+    monkeypatch.setattr(manager_module, "tool_button", tool_button)
+    resets = []
+    window = _window(reset_view_callback=lambda: resets.append(True))
+    ui.frame(window.render)
+    assert resets == []
+
+    window.add("tracts", _row, viz_type="tractography")
+    ui.frame(window.render)
+    assert enabled_states == [False, True]
+    assert resets == [True]
+
+
 def test_tab_and_the_buttons_hide_and_show_the_sidebar(ui):
     widths = []
     window = _window(toggle_callback=lambda: widths.append(window.width))

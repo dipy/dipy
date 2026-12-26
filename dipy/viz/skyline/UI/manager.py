@@ -159,6 +159,8 @@ class UIWindow:
         Initial RGB background color of the 3D view.
     toggle_callback : callable, optional
         Called after the sidebar is shown or hidden; :attr:`is_open` tells which.
+    reset_view_callback : callable, optional
+        Command restoring the orientation and zoom of the view.
     """
 
     def __init__(
@@ -183,6 +185,7 @@ class UIWindow:
         accepts_drops=False,
         bg_color=(0, 0, 0),
         toggle_callback=None,
+        reset_view_callback=None,
     ):
         """Initialize the sidebar window.
 
@@ -228,6 +231,8 @@ class UIWindow:
         toggle_callback : callable, optional
             Called after the sidebar is shown or hidden; :attr:`is_open` tells
             which.
+        reset_view_callback : callable, optional
+            Command restoring the orientation and zoom of the view.
         """
         self._sh_basis = _validate_sh_basis(sh_basis)
         self.title = title
@@ -247,6 +252,7 @@ class UIWindow:
         self._face_slice_callback = face_slice_callback
         self.accepts_drops = accepts_drops
         self._toggle_callback = toggle_callback
+        self._reset_view_callback = reset_view_callback
         self.logo_tex_ref = logo_tex_ref
         self._title_text = "DIPY Skyline"
         self._show_loader = False
@@ -556,6 +562,17 @@ class UIWindow:
             imgui.get_color_u32(THEME["border"]),
         )
         imgui.dummy((8.0, TOOL_SIZE))
+
+        if self._reset_view_callback is not None:
+            imgui.same_line(0, gap)
+            hint = "Go back to the original orientation and zoom"
+            if tool_button(
+                "Reset view",
+                icons_fontawesome_6.ICON_FA_ARROW_ROTATE_LEFT,
+                hint if self._sections else "Load something first",
+                enabled=bool(self._sections),
+            ):
+                self._reset_view_callback()
 
         imgui.same_line(0, gap)
         if tool_button(
