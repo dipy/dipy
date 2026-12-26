@@ -181,7 +181,7 @@ class UIWindow:
         draw_roi_callback=None,
         face_slice_callback=None,
         accepts_drops=False,
-        bg_color=(0.1, 0.1, 0.1),
+        bg_color=(0, 0, 0),
         toggle_callback=None,
     ):
         """Initialize the sidebar window.

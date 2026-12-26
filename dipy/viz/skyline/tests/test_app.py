@@ -314,9 +314,9 @@ def test_offscreen_environment_restored_before_start_failure(tmp_path, fury_valu
                     os.environ[key] = value
 
 
-def test_default_background_is_dark(image_skyline):
-    assert image_skyline._bg_color == (0.1, 0.1, 0.1)
-    assert image_skyline.window.screens[0].scene.background == (0.1, 0.1, 0.1)
+def test_default_background_is_black(image_skyline):
+    assert image_skyline._bg_color == (0, 0, 0)
+    assert image_skyline.window.screens[0].scene.background == (0, 0, 0)
 
 
 def test_glass_brain_switches_the_background_to_white(make_skyline):
@@ -975,7 +975,7 @@ def test_update_background_color_is_deferred_while_drawing(image_skyline):
     image_skyline._update_background_color((0.5, 0.5, 0.5))
 
     assert image_skyline._pending_bg_color == (0.5, 0.5, 0.5)
-    assert image_skyline._bg_color == (0.1, 0.1, 0.1)
+    assert image_skyline._bg_color == (0, 0, 0)
     assert image_skyline._refresh_requested is True
 
 

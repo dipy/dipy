@@ -166,7 +166,7 @@ def test_uiwindow_defaults(ui):
     assert window.sections == {}
     assert window.selected_section is None
     assert window.request_file_dialog is False
-    assert window._bg_color == (0.1, 0.1, 0.1)
+    assert window._bg_color == (0, 0, 0)
     assert window._color_picker_popup_id == "bg_color_picker_popup##Image Controls"
     assert window._is_dialog_open is False
 
