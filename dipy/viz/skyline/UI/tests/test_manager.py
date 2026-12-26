@@ -111,6 +111,26 @@ def overlapping_images_viewer(tmp_path):
     )
 
 
+@pytest.fixture
+def cluster_viewer(tmp_path):
+    """Viewer with an ROI and four clusters of one streamline each."""
+    lines = [
+        np.array([[4.0 * index, 0.5 * t, 0.25 * t] for t in range(8)])
+        for index in range(4)
+    ]
+    reference = nib.Nifti1Image(np.zeros((20, 8, 8), dtype=np.float32), AFFINE)
+    return skyline(
+        visualizer_type="stealth",
+        tractograms=[(StatefulTractogram(lines, reference, Space.RASMM), "t.trk")],
+        rois=[(np.ones(SHAPE, dtype=np.uint8), AFFINE, "roi.nii.gz")],
+        is_cluster=True,
+        cluster_thr=3.0,
+        cluster_size_thr=0,
+        cluster_length_thr=0,
+        out_dir=str(tmp_path),
+    )
+
+
 def _window(**kwargs):
     kwargs.setdefault("logo_tex_ref", imgui.ImTextureRef())
     kwargs.setdefault("size", (400, 900))
@@ -843,22 +863,10 @@ def test_the_eye_of_a_collapsed_group_hides_its_layers(
 
 
 def test_a_changed_threshold_applies_while_another_layer_is_selected(
-    ui, tmp_path, monkeypatch
+    ui, cluster_viewer, monkeypatch
 ):
-    lines = [
-        np.array([[4.0 * index, 0.5 * t, 0.25 * t] for t in range(8)])
-        for index in range(4)
-    ]
-    reference = nib.Nifti1Image(np.zeros((20, 8, 8), dtype=np.float32), AFFINE)
-    viewer = skyline(
-        visualizer_type="stealth",
-        tractograms=[(StatefulTractogram(lines, reference, Space.RASMM), "t.trk")],
-        rois=[(np.ones(SHAPE, dtype=np.uint8), AFFINE, "roi.nii.gz")],
-        is_cluster=True,
-        out_dir=str(tmp_path),
-    )
-    cluster = viewer._tractogram_visualizations[0]
-    window = _populate(_window(), viewer)
+    cluster = cluster_viewer._tractogram_visualizations[0]
+    window = _populate(_window(), cluster_viewer)
     reclustered = []
     monkeypatch.setattr(
         cluster, "_perform_clustering", lambda: reclustered.append(cluster.thr)
@@ -866,7 +874,8 @@ def test_a_changed_threshold_applies_while_another_layer_is_selected(
     cluster._pending_thr = 2.0
     cluster._thr_changed_at = time.monotonic()
 
-    window.selected_section = f"{viewer._roi_visualizations[0].path}:roi.nii.gz"
+    roi = cluster_viewer._roi_visualizations[0]
+    window.selected_section = f"{roi.path}:{roi.name}"
     ui.frame(window.render)
     assert reclustered == []
     cluster._thr_changed_at -= 1.0
@@ -874,6 +883,80 @@ def test_a_changed_threshold_applies_while_another_layer_is_selected(
     ui.frame(window.render)
 
     assert reclustered == [2.0]
+
+
+def test_cluster_buttons_act_on_the_selected_clusters(ui, cluster_viewer, monkeypatch):
+    module = importlib.import_module("dipy.viz.skyline.render.streamline")
+    draw_button = module.button
+    cluster = cluster_viewer._tractogram_visualizations[0]
+    centers = {}
+
+    def recording_button(label, **kwargs):
+        clicked = draw_button(label, **kwargs)
+        start, end = imgui.get_item_rect_min(), imgui.get_item_rect_max()
+        centers[label] = ((start.x + end.x) / 2, (start.y + end.y) / 2)
+        return clicked
+
+    def press(label):
+        ui.draw(cluster.render_widgets)
+        ui.press_release(cluster.render_widgets, at=centers[label])
+
+    def values(key):
+        return [state[key] for state in cluster._cluster_state.values()]
+
+    def shown():
+        return [centroid.visible for centroid in cluster._cluster_state]
+
+    monkeypatch.setattr(module, "button", recording_button)
+    assert len(cluster._cluster_state) == 4
+
+    # Disabled while nothing is selected, as it would hide everything.
+    press("Hide others")
+    assert shown() == [True] * 4
+    press("Select all")
+    assert values("selected") == [True] * 4
+    press("Expand")
+    assert values("expanded") == [True] * 4
+    press("Collapse")
+    assert values("expanded") == [False] * 4
+    press("Deselect all")
+    assert values("selected") == [False] * 4
+
+    next(iter(cluster._cluster_state.values()))["selected"] = True
+    press("Hide others")
+    assert shown() == [True, False, False, False]
+    press("Show all")
+    assert shown() == [True] * 4
+
+
+def test_more_adds_settings_to_every_kind_of_layer(ui, viewer, cluster_viewer):
+    layers = [*viewer.visualizations, *cluster_viewer._tractogram_visualizations]
+    kinds = set()
+
+    for viz in layers:
+
+        def drawn_height(viz=viz):
+            top = imgui.get_cursor_pos_y()
+            viz.render_settings()
+            return imgui.get_cursor_pos_y() - top
+
+        if not viz._has_more_widgets:
+            continue
+        kinds.add(type(viz).__name__)
+        closed = ui.draw(drawn_height)
+        viz._more_open.add(viz.viz_type)
+        try:
+            assert ui.draw(drawn_height) > closed, viz.name
+        finally:
+            viz._more_open.clear()
+
+    assert kinds == {
+        "Image3D",
+        "Peak3D",
+        "SHGlyph3D",
+        "Streamline3D",
+        "ClusterStreamline3D",
+    }
 
 
 def test_closing_the_color_picker_unchanged_keeps_the_direction_colors(
