@@ -17,10 +17,10 @@ from dipy.viz.skyline.render.sh_slicer import SHSlicer
 fury, has_fury, _ = optional_package("fury", min_version="2.2.0")
 if has_fury:
     from fury.actor import *
-    from fury.lib import PointerEvent
+    from fury.lib import PointerEvent, gfx
     from fury.transform import apply_transformation
 else:
-    PointerEvent = apply_transformation = fury
+    PointerEvent = apply_transformation = gfx = fury
 
 
 _SH_BASIS_FUNCTIONS = {
@@ -250,15 +250,50 @@ def gizmo(
     Clicking an axis label snaps the camera to that side of the scene, with
     superior up for L/R/A/P views and anterior up for S/I views.
     """
-    return show_manager.show_axes_gizmo(
+    anchor = show_manager.show_axes_gizmo(
         screen=screen,
         size=size,
         thickness=thickness,
         position=position,
         labels=list(labels),
+        click_callback=lambda _direction: orient(),
         view_ups=_GIZMO_VIEW_UPS,
         flip_on_repeat=False,
     )
+    # FURY falls back to a valid screen as well.
+    screen = min(max(screen or 0, 0), len(show_manager.screens) - 1)
+    camera = show_manager.screens[screen].camera
+    axes = anchor.children[0]
+    # The disks and labels always face the viewer; the lines turn with the axes.
+    facing = [part for part in axes.children if not isinstance(part, gfx.Line)]
+
+    def orient():
+        """Turn the axes as the camera sees them.
+
+        FURY mirrors the axes in depth but adds up the turns of the camera without
+        reversing its roll, so its gizmo is wrong once the camera jumps to a view.
+        This is until a FURY release takes the orientation from the camera.
+        """
+        # Inverse of the camera rotation, for axes that are mirrored in depth.
+        x, y, z, w = camera.world.rotation
+        axes.local.rotation = (x, y, -z, w)
+        for part in facing:
+            part.local.rotation = (-x, -y, z, w)
+
+    # FURY still fades the axes that point away from the viewer.
+    fade = show_manager.callbacks["axes_helper_rotation"][0]
+
+    def follow_camera():
+        """Fade and turn the axes in one step."""
+        fade()
+        orient()
+
+    # A new name, or the timer already running would keep calling FURY's update.
+    show_manager.cancel_callback("axes_helper_rotation")
+    show_manager.register_callback(
+        follow_camera, time=0.016, repeat=True, name="gizmo_rotation"
+    )
+    return anchor
 
 
 def click_gizmo(show_manager, gizmo_actor, label):

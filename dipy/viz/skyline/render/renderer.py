@@ -9,7 +9,14 @@ import numpy as np
 from dipy.core.gradients import get_orientation_from_affine
 from dipy.utils.logging import logger
 from dipy.utils.optpkg import optional_package
-from dipy.viz.skyline.UI.elements import render_section_header
+from dipy.viz.skyline.UI.elements import (
+    ROW_HEIGHT,
+    disclosure,
+    fit_text,
+    icon_button,
+    render_layer_row,
+    slice_controls,
+)
 from dipy.viz.skyline.UI.theme import LOGO_SMALL
 
 fury_trip_msg = (
@@ -34,6 +41,7 @@ else:
 imgui_bundle, has_imgui, _ = optional_package("imgui_bundle", min_version="1.93.0")
 if has_imgui:
     imgui = imgui_bundle.imgui
+    icons_fontawesome_6 = imgui_bundle.icons_fontawesome_6
 
 
 def affine_voxel_sizes(affine):
@@ -195,6 +203,10 @@ class Visualization:
         Callback used to request a render/update.
     """
 
+    # Layer types whose less used settings are shown. Shared by all layers, so
+    # that the choice holds while selecting others.
+    _more_open = set()
+
     def __init__(self, path, render_callback):
         """Initialize the visualization layer.
 
@@ -293,23 +305,34 @@ class Visualization:
             return "sh_glyph"
         return None
 
-    def renderer(self, is_open, *, group_visible=True):
-        """Draw the sidebar header and optional widget body for this layer.
-
-        Parameters
-        ----------
-        is_open : bool
-            Whether the collapsible section should start expanded this frame.
-        group_visible : bool, optional
-            Whether the parent group is visible. When False, the actor is
-            hidden regardless of the individual visibility toggle.
+    @property
+    def swatch(self):
+        """Colors this layer has in the scene, for its key in the layer list.
 
         Returns
         -------
-        is_open : bool
-            Updated expanded state after handling input.
-        is_removed : bool
-            True if the user requested removal.
+        sequence of tuple of float or None
+            RGB colors in ``[0, 1]``, or None when the layer has no color key.
+        """
+        return None
+
+    def render_row(self, is_selected, *, group_visible=True, indent=False):
+        """Draw this layer in the layer list.
+
+        Parameters
+        ----------
+        is_selected : bool
+            Whether the settings of this layer are shown.
+        group_visible : bool, optional
+            Whether the parent group is visible. When False, the actor is
+            hidden regardless of the individual visibility toggle.
+        indent : bool, optional
+            Whether the row is below a group heading.
+
+        Returns
+        -------
+        is_selected : bool
+            True if the layer was selected already or was clicked this frame.
         should_enable_group : bool
             True if a hidden group must be re-enabled because visibility was toggled.
         """
@@ -319,13 +342,13 @@ class Visualization:
                 f"Visualization type '{self.__class__.__name__}' is not recognized. "
                 "UI rendering may not be fully functional for this visualization."
             )
-        effective_visible = self._visible and group_visible
-        is_open, new_visible, is_removed, is_selected = render_section_header(
+        new_visible, is_clicked = render_layer_row(
             self.name,
-            is_open=is_open,
-            is_visible=effective_visible,
-            info=self._info,
-            type=viz_type,
+            kind=viz_type,
+            is_selected=is_selected,
+            is_visible=self._visible and group_visible,
+            swatch=self.swatch,
+            indent=indent,
         )
 
         should_enable_group = False
@@ -339,23 +362,79 @@ class Visualization:
         # If group hidden and user kept it off (new_visible=False), do nothing
 
         self.apply_scene_op(self._set_actor_visible, self._visible and group_visible)
-        self.active = is_selected
-        if is_open:
-            padding = 20
-            imgui.begin_group()
-            imgui.push_style_var(imgui.StyleVar_.window_padding, (padding, padding / 2))
-            child_flags = (
-                imgui.ChildFlags_.always_use_window_padding
-                | imgui.ChildFlags_.auto_resize_y
-            )
-            if imgui.begin_child(f"{self.name}_content_child", (0, 0), child_flags):
-                self.render_widgets()
-            imgui.end_child()
-            imgui.pop_style_var()
-            imgui.dummy((0, padding / 2))
-            imgui.end_group()
+        self.active = is_clicked
+        return is_selected or is_clicked, should_enable_group
 
-        return is_open, is_removed, should_enable_group
+    def render_settings(self):
+        """Draw the name and controls of this layer.
+
+        Less used controls stay under *More* until it is opened.
+
+        Returns
+        -------
+        bool
+            True if the user asked to remove the layer.
+        """
+        start = imgui.get_cursor_screen_pos()
+        width = imgui.get_content_region_avail().x
+        buttons_x = start.x + width - 2 * ROW_HEIGHT
+        name = fit_text(self.name, buttons_x - start.x - 8.0)
+        text_y = start.y + (ROW_HEIGHT - imgui.get_text_line_height()) * 0.5
+        imgui.set_cursor_screen_pos((start.x, text_y))
+        imgui.text(name)
+        if name != self.name and imgui.is_item_hovered():
+            imgui.set_tooltip(self.name)
+        imgui.set_cursor_screen_pos((buttons_x, start.y))
+        icon_button("info", icons_fontawesome_6.ICON_FA_CIRCLE_INFO, self._info.strip())
+        imgui.same_line(0, 0)
+        is_removed = icon_button(
+            "remove",
+            icons_fontawesome_6.ICON_FA_TRASH_CAN,
+            "Remove this layer from the view. The file is not deleted.",
+        )
+        imgui.dummy((0, 2))
+        self.render_widgets()
+        if self._has_more_widgets:
+            is_open = self.viz_type in self._more_open
+            if disclosure("More", is_open) != is_open:
+                self._more_open.symmetric_difference_update({self.viz_type})
+            if self.viz_type in self._more_open:
+                self.render_more_widgets()
+        return is_removed
+
+    @property
+    def _has_more_widgets(self):
+        """Whether this type of layer has less used settings."""
+        return type(self).render_more_widgets is not Visualization.render_more_widgets
+
+    def render_more_widgets(self):
+        """Render the less used control widgets, shown under *More*."""
+
+    def _render_slice_widgets(self, shape, apply_position):
+        """Draw the slice controls of a layer that is not synchronized.
+
+        Parameters
+        ----------
+        shape : tuple of int
+            Spatial shape of the volume.
+        apply_position : callable
+            Scene operation that moves the actor to :attr:`state`.
+        """
+        values = np.array(
+            slice_slider_values_from_state(self.state, affine=self.affine)
+        )
+        position, visibility, _ = slice_controls(
+            values,
+            slice_slider_bounds(shape, affine=self.affine),
+            self._slice_visibility,
+        )
+        if position is not None:
+            axis, value = position
+            values[axis] = value
+            self.state = slice_state_from_slider_values(values, affine=self.affine)
+            self.apply_scene_op(apply_position)
+        if visibility != self._slice_visibility:
+            self.set_slice_visibility(visibility)
 
     def render_widgets(self):
         """Render control widgets for visualization.

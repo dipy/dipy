@@ -161,6 +161,71 @@ def test_click_gizmo_snaps_camera_to_label_side(label, forward, up):
         manager.close()
 
 
+def _assert_gizmo_matches_camera(manager, anchor):
+    view = np.array(manager.screens[0].camera.view_matrix)[:3, :3]
+    directions = {
+        "L": (-1, 0, 0),
+        "R": (1, 0, 0),
+        "P": (0, -1, 0),
+        "A": (0, 1, 0),
+        "S": (0, 0, 1),
+        "I": (0, 0, -1),
+    }
+    for label, direction in directions.items():
+        disk = anchor.endpoints[label]
+        offset = np.array(disk.world.position) - np.array(anchor.world.position)
+        npt.assert_allclose(
+            offset[:2] / 30, (view @ direction)[:2], atol=1e-4, err_msg=label
+        )
+
+
+def test_gizmo_follows_the_camera_and_returns_with_it():
+    manager = _offscreen_manager()
+    screen = manager.screens[0]
+    try:
+        screen.scene.add(actor.box(np.zeros((1, 3))))
+        anchor = actor.gizmo(manager)
+        (follow_camera, *_), *others = manager.callbacks.values()
+        assert not others
+        original = screen.camera.get_state()
+        for turn in [(0.9, 0.7), (-0.5, 0.8), (0.3, -1.1), (1.4, 0.2)]:
+            screen.controller.rotate(turn, screen.viewport.rect)
+            follow_camera()
+            _assert_gizmo_matches_camera(manager, anchor)
+        assert not np.allclose(
+            screen.camera.get_state()["rotation"], original["rotation"]
+        )
+
+        screen.camera.set_state(original)
+        follow_camera()
+        _assert_gizmo_matches_camera(manager, anchor)
+    finally:
+        manager.close()
+
+
+@pytest.mark.parametrize("label", ["L", "R", "P", "A", "S", "I"])
+def test_clicked_gizmo_matches_the_new_view_at_once(label):
+    manager = _offscreen_manager()
+    try:
+        manager.screens[0].scene.add(actor.box(np.zeros((1, 3))))
+        anchor = actor.gizmo(manager)
+        actor.click_gizmo(manager, anchor, label)
+        _assert_gizmo_matches_camera(manager, anchor)
+    finally:
+        manager.close()
+
+
+@pytest.mark.parametrize("screen", [None, -1, 5])
+def test_gizmo_falls_back_to_a_valid_screen(screen):
+    manager = _offscreen_manager()
+    try:
+        anchor = actor.gizmo(manager, screen=screen)
+        actor.click_gizmo(manager, anchor, "A")
+        _assert_gizmo_matches_camera(manager, anchor)
+    finally:
+        manager.close()
+
+
 def test_click_gizmo_rejects_unknown_label():
     manager = _offscreen_manager()
     try:

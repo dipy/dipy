@@ -1,5 +1,7 @@
 """NIfTI-backed volume slicers with linked UI controls for Skyline."""
 
+from functools import cache
+
 import nibabel as nib
 import numpy as np
 
@@ -8,20 +10,17 @@ from dipy.io.utils import has_rgb_dtype, is_rgb_compatible_data, unpack_rgb_arra
 from dipy.utils.logging import logger
 from dipy.utils.optpkg import optional_package
 from dipy.viz.skyline.UI.elements import (
+    LABEL_WIDTH,
     dropdown,
-    render_group,
     segmented_switch,
     thin_slider,
     toggle_button,
     two_disk_slider,
 )
-from dipy.viz.skyline.UI.theme import THEME
+from dipy.viz.skyline.UI.theme import DIRECTION_SWATCH
 from dipy.viz.skyline.render.renderer import (
     Visualization,
     format_affine_info,
-    slice_slider_bounds,
-    slice_slider_values_from_state,
-    slice_state_from_slider_values,
     voxel_values_from_slice_state,
 )
 
@@ -47,6 +46,33 @@ if has_fury_v2:
 imgui_bundle, has_imgui, _ = optional_package("imgui_bundle", min_version="1.93.0")
 if has_imgui:
     imgui = imgui_bundle.imgui
+
+
+@cache
+def colormap_swatch(name):
+    """Sample a colormap of the image settings.
+
+    Parameters
+    ----------
+    name : str
+        One of the names listed in the *Colormap* dropdown.
+
+    Returns
+    -------
+    tuple of tuple of float
+        RGB colors from the lowest to the highest intensity.
+    """
+    name = name.lower()
+    if name == "gray":
+        colors = np.repeat(np.linspace(0, 1, 9)[:, None], 3, axis=1)
+    elif name == "divergent":
+        colors = [(0, 0, 1), (1, 0, 0)]
+    elif name == "distinct":
+        colors = distinguishable_colormap(nb_colors=9)
+    else:
+        colors = np.asarray(getattr(gfx.cm, name).texture.data).squeeze()
+        colors = colors[np.linspace(0, len(colors) - 1, 9).astype(int)]
+    return tuple(tuple(float(channel) for channel in color[:3]) for color in colors)
 
 
 def create_image_visualization(
@@ -159,7 +185,8 @@ class Image3D(Visualization):
 
     Renders orthogonal image slices with ``fury.actor.volume_slicer`` and
     exposes opacity, slice position, intensity range, colormap, and (for
-    non-RGB 4D data) directional-volume controls through ``render_widgets``.
+    non-RGB 4D data) directional-volume controls through ``render_widgets`` and
+    ``render_more_widgets``.
 
     Parameters
     ----------
@@ -779,29 +806,39 @@ class Image3D(Visualization):
             actor.material.interpolation = interpolation
         self.interpolation = interpolation
 
-    def render_widgets(self):
-        """Draw the ImGui controls for opacity, slices, colormap, and voxel info.
+    @property
+    def swatch(self):
+        """Colormap of the image, or the direction colors in RGB mode.
 
-        Renders toggles for slice synchronization and RGB mode, an opacity
-        slider, per-axis slice position sliders (hidden while synchronized, as
-        the global slice controls drive them), an intensity percentile
-        slider, a directional-volume slider (for non-RGB 4D data), a
-        colormap dropdown, picked voxel/intensity text, and an interpolation
-        switch. Committed changes queue scene updates via
-        :meth:`apply_scene_op` and, when synchronization is enabled, forward
-        the new state through ``sync_callabck``.
+        Returns
+        -------
+        tuple of tuple of float
+            RGB colors from the lowest to the highest intensity.
         """
-        changed, new = toggle_button(self._synchronize, label="Synchronize Slices")
-        if changed:
-            self._synchronize = new
+        return DIRECTION_SWATCH if self.rgb else colormap_swatch(self.colormap)
 
-        if self._rgb_capable and self._rgb_user is not False:
-            imgui.same_line()
-            changed, new = toggle_button(self.rgb, label="RGB")
-            if changed:
-                self.rgb = new
-                self._has_directions = not new
-                self.apply_scene_op(self._create_slicer_actor)
+    def _render_voxel_info(self):
+        """Draw the voxel picked in the 3D view and its intensity, if any."""
+        if self._picked_voxel is None:
+            return
+        voxel = ", ".join(str(index) for index in self._picked_voxel)
+        intensity = np.array2string(self.picked_intensity, precision=4, separator=", ")
+        for label, text in (("Voxel", voxel), ("Intensity", intensity)):
+            imgui.text_disabled(label)
+            imgui.same_line(imgui.get_cursor_start_pos().x + LABEL_WIDTH)
+            imgui.text(text)
+        imgui.dummy((0, 4))
+
+    def render_widgets(self):
+        """Draw the ImGui controls for opacity, intensities, colormap and voxel.
+
+        Renders the picked voxel and its intensity, an opacity slider, an
+        intensity percentile slider, a colormap dropdown, and a
+        directional-volume slider (for non-RGB 4D data). Committed changes queue
+        scene updates via :meth:`apply_scene_op` and, when synchronization is
+        enabled, forward the new state through ``sync_callabck``.
+        """
+        self._render_voxel_info()
 
         changed, new = thin_slider(
             "Opacity",
@@ -817,54 +854,16 @@ class Image3D(Visualization):
             self.opacity = new
             self.apply_scene_op(self._set_opacity, self.opacity)
 
-        imgui.spacing()
-
-        if not self._synchronize:
-            axis_labels = ("X", "Y", "Z")
-            slider_bounds = slice_slider_bounds(self.dwi.shape[:3], affine=self.affine)
-            slider_state = slice_slider_values_from_state(
-                self.state, affine=self.affine
-            )
-            slicers = []
-            for axis, label in enumerate(axis_labels):
-                min_bound, max_bound = slider_bounds[axis]
-                slicers.append(
-                    (
-                        thin_slider,
-                        (label, slider_state[axis], min_bound, max_bound),
-                        {
-                            "value_type": "float",
-                            "text_format": ".0f",
-                            "step": 1,
-                            "show_toggle": True,
-                            "toggle": self._slice_visibility[axis],
-                        },
-                    )
-                )
-            render_data = render_group("Slice", slicers)
-            visibility = self._slice_visibility.copy()
-            for idx, (changed, new, toggle) in enumerate(render_data):
-                if changed:
-                    slider_state[idx] = round(new)
-                    self.state = slice_state_from_slider_values(
-                        slider_state, affine=self.affine
-                    )
-                    self.apply_scene_op(self._apply_slice_position)
-                visibility[idx] = toggle
-            if visibility != self._slice_visibility:
-                self.set_slice_visibility(visibility)
-
-            imgui.spacing()
         volume_for_range = (
             self.dwi[..., self._volume_idx] if self._has_directions else self.dwi
         )
         if not self._is_divergent_colormap():
             intensity_changed, new_percentiles = two_disk_slider(
-                "Intensities",
+                "Intensity range",
                 self._value_percentiles,
                 0,
                 100,
-                text_format=".1f",
+                text_format=".5g",
                 step=1,
                 min_gap=0.1,
                 display_values=self.value_range,
@@ -874,10 +873,15 @@ class Image3D(Visualization):
                 self.value_range = self._value_range_from_percentile(volume_for_range)
                 self.apply_scene_op(self._set_clim, self.value_range)
 
+        colormap_changed, new_cmap = dropdown(
+            "Colormap", self._colormap_options, self.colormap, preview=colormap_swatch
+        )
+        if colormap_changed:
+            self.apply_scene_op(self._apply_colormap, new_cmap)
+
         if self._has_directions and not self.rgb:
-            imgui.spacing()
             volume_changed, new_idx = thin_slider(
-                "Directions",
+                "Direction",
                 self._volume_idx,
                 0,
                 self.dwi.shape[3] - 1,
@@ -893,38 +897,12 @@ class Image3D(Visualization):
                     )
                 self.apply_scene_op(self._create_slicer_actor)
 
-        imgui.spacing()
-        colormap_changed, new_cmap = dropdown(
-            "Colormap", self._colormap_options, self.colormap, height=26
-        )
-        if colormap_changed:
-            self.apply_scene_op(self._apply_colormap, new_cmap)
+    def render_more_widgets(self):
+        """Draw the interpolation, RGB and synchronization controls.
 
-        imgui.spacing()
-
-        voxel = str(self._picked_voxel) if self._picked_voxel is not None else ""
-        picked_intensity = self.picked_intensity
-        intensity = (
-            np.array2string(picked_intensity, precision=2, separator=", ")
-            if picked_intensity is not None
-            else ""
-        )
-        value_color = THEME["primary"]
-        label_color = THEME["text"]
-        intesity_pos_x = imgui.get_content_region_avail().x * 0.5
-        imgui.push_id("voxel_info")
-        imgui.text_colored(label_color, "Voxel ")
-        imgui.same_line()
-        imgui.text_colored(value_color, voxel)
-        imgui.same_line()
-        imgui.set_cursor_pos_x(intesity_pos_x)
-        imgui.text_colored(label_color, "Intensity ")
-        imgui.same_line()
-        imgui.text_colored(value_color, intensity)
-        imgui.pop_id()
-
-        imgui.spacing()
-        imgui.spacing()
+        The per-axis slice sliders are hidden while synchronized, as the global
+        slice controls drive them.
+        """
         changed, new = segmented_switch(
             "Interpolation",
             ["Linear", "Nearest"],
@@ -933,7 +911,18 @@ class Image3D(Visualization):
         if changed:
             self.apply_scene_op(self._set_interpolation, new.lower())
 
-        imgui.spacing()
+        if self._rgb_capable and self._rgb_user is not False:
+            changed, new = toggle_button(self.rgb, label="RGB")
+            if changed:
+                self.rgb = new
+                self._has_directions = not new
+                self.apply_scene_op(self._create_slicer_actor)
+
+        changed, new = toggle_button(self._synchronize, label="Synchronize slices")
+        if changed:
+            self._synchronize = new
+        if not self._synchronize:
+            self._render_slice_widgets(self.dwi.shape[:3], self._apply_slice_position)
 
 
 if not has_fury_v2:

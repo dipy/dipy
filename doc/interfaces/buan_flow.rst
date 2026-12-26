@@ -218,7 +218,7 @@ The same command works for any other bundle, for example the left corticospinal 
 
     dipy_skyline bundles/CST_L.trk --buan_pvals lmm_plots/CST_L_fa_pvalues.npy
 
-A p-values file can also be loaded into a running window with *Upload BUAN P values* in the tractogram controls,
+A p-values file can also be loaded into a running window with *Color by BUAN p-values*, under *More* in the tractogram settings,
 and *Reset colors* restores the original colors. See :ref:`viz_flow` for the other viewer options.
 
 

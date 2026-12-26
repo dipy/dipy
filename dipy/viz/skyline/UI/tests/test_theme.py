@@ -48,67 +48,38 @@ def test_theme_entries_are_rgba_tuples_in_unit_range():
         assert all(0.0 <= channel <= 1.0 for channel in color), name
 
 
-def test_theme_matches_the_documented_hex_palette():
-    assert theme.THEME["background"] == theme.hex_to_rgba("#191919")
-    assert theme.THEME["primary"] == theme.hex_to_rgba("#EE942E")
-    assert theme.THEME["secondary"] == theme.hex_to_rgba("#FFFFFF")
-    assert theme.THEME["text"] == theme.hex_to_rgba("#838383")
-    assert theme.THEME["text_highlight"] == theme.THEME["primary"]
-    assert theme.THEME["shadow"] == theme.hex_to_rgba("#838383", alpha=0.12)
+def _contrast(color_a, color_b):
+    """WCAG contrast ratio of two sRGB colors."""
+
+    def luminance(color):
+        linear = [
+            c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+            for c in color[:3]
+        ]
+        return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+
+    dark, light = sorted((luminance(color_a), luminance(color_b)))
+    return (light + 0.05) / (dark + 0.05)
 
 
 @pytest.mark.parametrize(
-    "palette,keys",
+    "text, background",
     [
-        (
-            "SLIDER_THEME",
-            [
-                "track_color",
-                "track_bg",
-                "thumb_color",
-                "track_covered_color",
-                "label_color",
-                "value_color",
-                "shadow_color",
-            ],
-        ),
-        (
-            "WINDOW_THEME",
-            [
-                "title_color",
-                "title_active_color",
-                "background_color",
-                "collapse_color",
-            ],
-        ),
-        (
-            "SWITCH_THEME",
-            [
-                "background_color",
-                "active_color",
-                "inactive_text_color",
-                "active_text_color",
-                "border_color",
-            ],
-        ),
-        (
-            "DROPDOWN_THEME",
-            [
-                "background_color",
-                "border_color",
-                "hover_color",
-                "selected_color",
-                "arrow_color",
-            ],
-        ),
+        ("text", "surface"),
+        ("text", "control_hover"),
+        ("text_muted", "surface"),
+        ("text_muted", "control"),
+        ("on_accent", "accent"),
+        ("accent", "control"),
     ],
 )
-def test_component_palettes_reuse_the_base_theme(palette, keys):
-    values = getattr(theme, palette)
+def test_text_is_readable_on_its_background(text, background):
+    assert _contrast(theme.THEME[text], theme.THEME[background]) >= 4.5
 
-    assert sorted(values) == sorted(keys)
-    for color in values.values():
-        assert color in theme.THEME.values()
+
+def test_axis_letters_are_readable_on_the_panel():
+    for color in theme.AXIS_COLORS:
+        assert _contrast(color, theme.THEME["surface"]) >= 4.5
 
 
 def test_asset_directories_exist():
@@ -134,4 +105,4 @@ def test_logo_is_kept_as_downloaded_and_small_logo_is_resized():
     digest = hashlib.sha256(theme.LOGO.read_bytes()).hexdigest()
     assert digest == ASSET_SHA256["dipy-skyline/images/dipy-logo.png"]
     with Image.open(theme.LOGO_SMALL) as logo_small:
-        assert logo_small.size == (32, 32)
+        assert logo_small.size == (64, 64)

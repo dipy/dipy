@@ -9,6 +9,7 @@ import gc
 import logging
 import os
 import time
+from types import SimpleNamespace
 import weakref
 
 import nibabel as nib
@@ -30,7 +31,7 @@ from dipy.viz.skyline.compute import process_async_callbacks
 _, has_pygfx, _ = optional_package("pygfx")
 if has_pygfx:
     from fury.actor import Line
-    from fury.window import render_screens
+    from fury.window import render_screens, set_camera_from_axis
     from pygfx.objects import KeyboardEvent, PointerEvent
 
 _, has_fury, _ = optional_package("fury", min_version="2.2.0")
@@ -41,6 +42,7 @@ else:
     from fury.lib import PointerEvent
 
     from dipy.viz import skyline, skyline_from_files
+    from dipy.viz.skyline.UI.theme import SIDEBAR_WIDTH
     from dipy.viz.skyline.app import Skyline
     from dipy.viz.skyline.render.image import Image3D
     from dipy.viz.skyline.render.peak import Peak3D
@@ -312,9 +314,9 @@ def test_offscreen_environment_restored_before_start_failure(tmp_path, fury_valu
                     os.environ[key] = value
 
 
-def test_default_background_is_dark(image_skyline):
-    assert image_skyline._bg_color == (0.1, 0.1, 0.1)
-    assert image_skyline.window.screens[0].scene.background == (0.1, 0.1, 0.1)
+def test_default_background_is_black(image_skyline):
+    assert image_skyline._bg_color == (0, 0, 0)
+    assert image_skyline.window.screens[0].scene.background == (0, 0, 0)
 
 
 def test_glass_brain_switches_the_background_to_white(make_skyline):
@@ -973,7 +975,7 @@ def test_update_background_color_is_deferred_while_drawing(image_skyline):
     image_skyline._update_background_color((0.5, 0.5, 0.5))
 
     assert image_skyline._pending_bg_color == (0.5, 0.5, 0.5)
-    assert image_skyline._bg_color == (0.1, 0.1, 0.1)
+    assert image_skyline._bg_color == (0, 0, 0)
     assert image_skyline._refresh_requested is True
 
 
@@ -1634,6 +1636,72 @@ def test_global_reference_excludes_removed_and_unsynchronized_datasets(make_skyl
     assert viewer._get_global_slice_controls() is None
 
 
+@pytest.mark.parametrize(
+    "axis, right, up",
+    [
+        (0, (0, -1, 0), (0, 0, 1)),
+        (1, (1, 0, 0), (0, 0, 1)),
+        (2, (1, 0, 0), (0, 1, 0)),
+    ],
+)
+def test_facing_a_slice_never_mirrors_the_view(image_skyline, axis, right, up):
+    camera = image_skyline.window.screens[0].camera
+
+    for _ in range(2):
+        image_skyline._face_slice(axis)
+        npt.assert_allclose(camera.world.right, right, atol=1e-5)
+        npt.assert_allclose(camera.world.up, up, atol=1e-5)
+
+
+def test_reset_view_restores_the_original_3d_view_only(make_skyline):
+    viewer = make_skyline(
+        images=[_image_input()], rois=[_roi_input()], tractograms=[_tractogram_input()]
+    )
+    screen = viewer.window.screens[0]
+    original = screen.camera.get_state()
+    viewer._set_global_slice_position(2, 2)
+    slices = np.array(viewer.active_image.state)
+    rect = screen.viewport.rect
+
+    screen.controller.rotate((0.9, 0.7), rect)
+    screen.controller.rotate((-0.5, 0.8), rect)
+    screen.controller.pan((40, 25), rect)
+    screen.controller.zoom((0.6, 0.6), rect)
+    # A movement that is still slowing down must not undo the reset.
+    screen.controller.rotate((0.4, 0.4), rect, animate=True)
+    assert not np.allclose(screen.camera.get_state()["rotation"], original["rotation"])
+    viewer.reset_view()
+    for _ in range(3):
+        render_screens(viewer.window.renderer, viewer.window.screens)
+
+    for key, value in screen.camera.get_state().items():
+        if original[key] is None:
+            assert value is None, key
+        else:
+            npt.assert_allclose(value, original[key], atol=1e-4, err_msg=key)
+    npt.assert_array_equal(viewer.active_image.state, slices)
+
+
+def test_hiding_or_showing_the_sidebar_keeps_the_view(image_skyline):
+    image_skyline.UI_window = SimpleNamespace(size=None, width=SIDEBAR_WIDTH)
+    image_skyline.window.resize_callback(image_skyline.handle_resize)
+    width = image_skyline.size[0]
+    screen = image_skyline.window.screens[0]
+    rect = screen.viewport.rect
+    screen.controller.rotate((0.9, 0.7), rect)
+    screen.controller.rotate((-0.5, 0.8), rect)
+    screen.controller.pan((30, 10), rect)
+    screen.controller.zoom((0.5, 0.5), rect)
+    before = screen.camera.get_state()
+
+    for sidebar_width in (0, SIDEBAR_WIDTH):
+        image_skyline.UI_window.width = sidebar_width
+        image_skyline._fit_view_to_sidebar()
+
+        assert screen.viewport.rect[2] == width - sidebar_width
+        npt.assert_equal(screen.camera.get_state(), before)
+
+
 def test_new_slice_datasets_inherit_aggregate_visibility(make_skyline):
     viewer = make_skyline(images=[_image_input("original")])
     viewer._set_global_slice_visibility(0, False)
@@ -1696,6 +1764,61 @@ def test_global_position_preserves_unsynchronized_shared_state_without_affine(
         [child.material.plane[3] for child in fixed.actor.children],
         before_planes[:, 3] + len(viewer._image_visualizations) * 0.005,
     )
+
+
+def test_layers_opened_together_start_at_the_same_slices(make_skyline):
+    shifted = (_volume(seed=1), SHIFTED_SCALED_AFFINE, "shifted.nii.gz")
+    viewer = make_skyline(
+        images=[_image_input(), shifted], peaks=[_peak_input()], sh_coeffs=[_sh_input()]
+    )
+    middle = np.mean(viewer.active_image.bounds, axis=0)
+
+    for viz in viewer.visualizations:
+        npt.assert_allclose(viz.state[:3], middle, err_msg=viz.name)
+
+
+@pytest.mark.parametrize(
+    "white_opacity, black_opacity", [(100, 100), (50, 50), (50, 100)]
+)
+@pytest.mark.parametrize(
+    "direction, view_up",
+    [
+        ((-1, 0, 0), (0, 0, 1)),
+        ((1, 0, 0), (0, 0, 1)),
+        ((0, -1, 0), (0, 0, 1)),
+        ((0, 1, 0), (0, 0, 1)),
+        ((0, 0, -1), (0, 1, 0)),
+        ((0, 0, 1), (0, 1, 0)),
+    ],
+)
+def test_the_active_image_is_on_top_from_every_side(
+    make_skyline, direction, view_up, white_opacity, black_opacity
+):
+    # The corners differ, as they must not decide which image is on top.
+    shifted = (_volume(), np.diag([1.5, 1.5, 1.5, 1.0]), "black.nii.gz")
+    viewer = make_skyline(images=[_image_input("white.nii.gz"), shifted])
+    white, black = viewer._image_visualizations
+    white._set_clim((-2, -1))
+    black._set_clim((2, 3))
+    white._set_opacity(white_opacity)
+    black._set_opacity(black_opacity)
+    screen = viewer.window.screens[0]
+    set_camera_from_axis(screen, direction, view_up=view_up, flip_on_repeat=False)
+
+    levels = []
+    for active in (white, black, white):
+        for image in (white, black):
+            image.active = image is active
+        viewer._arrange_image_actors()
+        render_screens(viewer.window.renderer, viewer.window.screens)
+        pixels = np.asarray(viewer.window.renderer.snapshot())
+        height, width = pixels.shape[:2]
+        # Beside the center, where the two other slices are seen edge-on.
+        crop = pixels[height // 2 - 30 : height // 2 - 10]
+        levels.append(crop[:, width // 2 - 30 : width // 2 - 10, 0].mean())
+
+    assert levels[0] > levels[1] + 30
+    npt.assert_allclose(levels[2], levels[0], atol=1)
 
 
 def _wait_for_images(viewer, count):

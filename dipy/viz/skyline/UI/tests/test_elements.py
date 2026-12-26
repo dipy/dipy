@@ -23,16 +23,25 @@ else:
 _, has_imgui, _ = optional_package("imgui_bundle", min_version="1.93.0")
 
 if has_imgui:
+    from imgui_bundle import imgui
+
     from dipy.viz.skyline.UI.elements import (
+        LAYER_ICON_SIZE,
+        LAYER_NAMES,
+        button,
         color_picker,
         create_numeric_input,
+        disclosure,
         downloader,
+        draw_layer_icon,
         dropdown,
+        fit_text,
         loading,
         open_confirmation_dialog,
-        render_group,
-        render_section_header,
+        render_group_header,
+        render_layer_row,
         segmented_switch,
+        slice_controls,
         thin_slider,
         toggle_button,
         two_disk_slider,
@@ -45,20 +54,18 @@ requires_imgui = pytest.mark.skipif(
 )
 
 # Hit points measured from a real frame drawn at the harness origin (50, 50).
-# The section header is laid out right-to-left as show / close / info / arrow.
-HEADER_WIDTH = 300
-HEADER_BODY = (120, 70)
-HEADER_SHOW_ICON = (266, 70)
-HEADER_CLOSE_ICON = (286, 70)
-HEADER_ARROW_ICON = (324, 70)
+# Layer, group and slice rows end with their eye, at the right of the window.
+ROW_BODY = (120, 64)
+ROW_EYE = (472, 64)
 # ``create_numeric_input`` with a hidden label draws its spinner column here.
-SPINNER_UP = (145, 58)
-SPINNER_DOWN = (145, 74)
-# ``thin_slider(label="", width=200)`` track extent; a visible label shifts the
-# track right by its text width, so the interactive tests draw an empty label.
-SLIDER_TRACK_LEFT = (70, 60)
-SLIDER_TRACK_MID = (140, 60)
-SLIDER_TRACK_RIGHT = (205, 60)
+SPINNER_UP = (145, 56)
+SPINNER_DOWN = (145, 72)
+# ``thin_slider(label="", width=200)``: the track, then the editable value. A
+# visible label shifts both right, so the interactive tests draw an empty label.
+SLIDER_TRACK_LEFT = (54, 64)
+SLIDER_TRACK_MID = (120, 64)
+SLIDER_TRACK_RIGHT = (185, 64)
+SLIDER_VALUE = (235, 64)
 
 
 @pytest.mark.parametrize(
@@ -174,21 +181,6 @@ def test_imgui_add_rect_exposes_thickness_keyword():
 
 
 @requires_imgui
-@pytest.mark.parametrize(
-    "pos,size,padding,expected",
-    [
-        ((10, 20), (30, 40), 4, ((6, 16), (44, 64))),
-        ((0, 0), (10, 10), 0, ((0, 0), (10, 10))),
-    ],
-)
-def test_calculate_hit_box_expands_by_the_padding(pos, size, padding, expected):
-    hit_min, hit_max = elements._calculate_hit_box(pos, size, padding=padding)
-
-    assert (hit_min.x, hit_min.y) == expected[0]
-    assert (hit_max.x, hit_max.y) == expected[1]
-
-
-@requires_imgui
 def test_toggle_button_is_unchanged_without_input(ui):
     assert ui.draw(lambda: toggle_button(False, label="Show")) == (False, False)
     assert ui.draw(lambda: toggle_button(True)) == (False, True)
@@ -231,10 +223,11 @@ def test_color_picker_is_closed_until_clicked(ui):
 
 @requires_imgui
 def test_color_picker_opens_its_popup_on_click(ui):
-    changed, color, is_open = ui.click(
+    changed, color, is_open = ui.press_release(
         lambda: color_picker(
             label="Color", selected_color=(0.2, 0.4, 0.6), popup_id="p"
-        )
+        ),
+        at=(190, 64),
     )
 
     assert is_open is True
@@ -243,143 +236,140 @@ def test_color_picker_opens_its_popup_on_click(ui):
 
 
 @requires_imgui
-def test_section_header_is_inert_without_input(ui):
-    result = ui.draw(
-        lambda: render_section_header(
-            "Images", is_open=False, type="image", width=HEADER_WIDTH
-        )
-    )
+@pytest.mark.parametrize("enabled", [True, False])
+def test_button_reports_a_click_only_while_enabled(ui, enabled):
+    def render():
+        return button("Open", width=80, enabled=enabled)
 
-    assert result == (False, True, False, False)
+    assert ui.press_release(render, at=(90, 64)) is enabled
 
 
 @requires_imgui
-@pytest.mark.parametrize("is_open", [False, True])
-@pytest.mark.parametrize("is_visible", [False, True])
-def test_section_header_body_click_preserves_expansion_and_selects(
-    ui, is_open, is_visible
-):
+@pytest.mark.parametrize("is_visible", [True, False])
+def test_layer_row_click_selects_without_changing_visibility(ui, is_visible):
     result = ui.click(
-        lambda: render_section_header(
-            "Images",
-            is_open=is_open,
-            is_visible=is_visible,
-            type="image",
-            width=HEADER_WIDTH,
-        ),
-        at=HEADER_BODY,
+        lambda: render_layer_row("fa.nii.gz", is_visible=is_visible), at=ROW_BODY
     )
 
-    assert result == (is_open, is_visible, False, True)
+    assert result == (is_visible, True)
 
 
 @requires_imgui
-def test_section_header_arrow_toggles_open_without_reporting_a_change(ui):
+@pytest.mark.parametrize("is_visible", [True, False])
+def test_layer_row_eye_toggles_visibility_without_selecting(ui, is_visible):
     result = ui.click(
-        lambda: render_section_header(
-            "Images", is_open=False, type="image", width=HEADER_WIDTH
+        lambda: render_layer_row(
+            "fa.nii.gz", is_visible=is_visible, swatch=[(1, 0, 0), (0, 0, 1)]
         ),
-        at=HEADER_ARROW_ICON,
+        at=ROW_EYE,
     )
 
-    assert result == (True, True, False, False)
+    assert result == (not is_visible, False)
 
 
 @requires_imgui
-def test_section_header_arrow_closes_an_open_section(ui):
-    result = ui.click(
-        lambda: render_section_header(
-            "Images", is_open=True, type="image", width=HEADER_WIDTH
-        ),
-        at=HEADER_ARROW_ICON,
-    )
-
-    assert result == (False, True, False, False)
-
-
-@requires_imgui
-def test_section_header_show_icon_toggles_visibility(ui):
-    result = ui.click(
-        lambda: render_section_header(
-            "Images", is_open=False, is_visible=True, type="image", width=HEADER_WIDTH
-        ),
-        at=HEADER_SHOW_ICON,
-    )
-
-    assert result == (False, False, False, False)
-
-
-@requires_imgui
-def test_section_header_close_icon_requests_removal(ui):
-    result = ui.click(
-        lambda: render_section_header(
-            "Images", is_open=False, type="image", width=HEADER_WIDTH
-        ),
-        at=HEADER_CLOSE_ICON,
-    )
-
-    assert result == (False, True, True, False)
-
-
-@requires_imgui
-def test_section_header_without_close_and_info_icons_moves_the_arrow(ui):
-    with_icons = ui.click(
-        lambda: render_section_header(
-            "Images", is_open=False, type="image", width=HEADER_WIDTH
-        ),
-        at=HEADER_CLOSE_ICON,
-    )
-    without_icons = ui.click(
-        lambda: render_section_header(
-            "Images",
-            is_open=False,
-            type="image",
-            width=HEADER_WIDTH,
-            show_close=False,
-            show_info=False,
-        ),
-        at=HEADER_CLOSE_ICON,
-    )
-
-    assert with_icons == (False, True, True, False)
-    assert without_icons[2] is False
-
-
-@requires_imgui
+@pytest.mark.parametrize("kind", [*LAYER_NAMES, None])
 @pytest.mark.parametrize(
-    "viz_type",
-    ["image", "roi", "surface", "peak", "tractography", "sh_glyph", None],
+    "colors", [None, [(0, 0, 0)], [(0.1 * i, 0, 1) for i in range(9)]]
 )
-def test_section_header_draws_every_visualization_icon(ui, viz_type):
-    result = ui.draw(
-        lambda: render_section_header(
-            "Section", is_open=True, type=viz_type, width=HEADER_WIDTH
-        )
-    )
+def test_every_kind_of_layer_has_an_icon_within_its_box(ui, kind, colors):
+    def render():
+        draw_list = imgui.get_window_draw_list()
+        before = len(draw_list.vtx_buffer)
+        draw_layer_icon(draw_list, (60, 60), kind, colors=colors)
+        return [
+            (vertex.pos.x, vertex.pos.y)
+            for vertex in list(draw_list.vtx_buffer)[before:]
+        ]
 
-    assert result == (True, True, False, False)
+    points = np.array(ui.draw(render))
 
-
-@requires_imgui
-def test_section_header_truncates_a_long_label(ui):
-    result = ui.draw(
-        lambda: render_section_header(
-            "an extremely long visualization name that will not fit at all",
-            is_open=False,
-            type="image",
-            width=160,
-            info="tooltip body",
-        )
-    )
-
-    assert result == (False, True, False, False)
+    assert len(points)
+    # Antialiasing may add a pixel around the icon.
+    assert points.min() >= 58.5
+    assert points.max() <= 60 + LAYER_ICON_SIZE + 1.5
 
 
 @requires_imgui
-def test_section_header_uses_the_available_width_by_default(ui):
-    result = ui.draw(lambda: render_section_header("Images", type="image"))
+def test_group_header_click_collapses_and_its_eye_hides(ui):
+    def render():
+        return render_group_header("Images", count=2)
 
-    assert result == (True, True, False, False)
+    assert ui.click(render, at=ROW_BODY) == (False, True)
+    assert ui.click(render, at=ROW_EYE) == (True, False)
+
+
+@requires_imgui
+def test_disclosure_toggles_when_clicked(ui):
+    assert ui.draw(lambda: disclosure("More", False)) is False
+    assert ui.click(lambda: disclosure("More", False)) is True
+    assert ui.click(lambda: disclosure("More", True)) is False
+
+
+@requires_imgui
+def test_fit_text_keeps_both_ends_of_a_long_name(ui):
+    name = "sub-01_ses-02_space-T1w_desc-preproc_fa.nii.gz"
+
+    short, width = ui.draw(
+        lambda: (fit_text(name, 160), imgui.calc_text_size(fit_text(name, 160)).x)
+    )
+
+    start, end = short.split("...")
+    assert name.startswith(start) and name.endswith(end)
+    assert start and end
+    assert width <= 160
+    assert ui.draw(lambda: fit_text("fa.nii", 160)) == "fa.nii"
+
+
+@requires_imgui
+def test_slice_controls_report_the_moved_hidden_and_faced_axis(ui):
+    def render(**kwargs):
+        return slice_controls(
+            (5.0, 5.0, 5.0), ((0, 10),) * 3, [True] * 3, can_face=True, **kwargs
+        )
+
+    unchanged = (None, [True, True, True], None)
+    name, track_start = (90, 64), (136, 64)
+    assert ui.draw(render) == unchanged
+    assert ui.click(render, at=ROW_EYE) == (None, [False, True, True], None)
+    assert ui.press_release(render, at=name) == (None, [True] * 3, 0)
+    assert ui.click(render, at=track_start) == ((0, 0), [True] * 3, None)
+    assert ui.click(lambda: render(enabled=False), at=track_start) == unchanged
+
+
+@requires_imgui
+def test_slow_scrolling_over_a_slice_adds_up(ui):
+    position = [5]
+
+    def render():
+        moved, _, _ = slice_controls(
+            (position[0], 5, 5), ((0, 20),) * 3, [True] * 3, can_face=True
+        )
+        if moved is not None:
+            position[0] = moved[1]
+
+    for _ in range(3):
+        ui.draw(render, mouse=(150, 64))
+    for _ in range(16):
+        ui.io.add_mouse_wheel_event(0.0, 0.25)
+        ui.draw(render, mouse=(150, 64))
+
+    assert position == [9]
+
+
+@requires_imgui
+def test_numeric_input_ignores_clicks_in_a_popup_over_it(ui):
+    def render():
+        result = create_numeric_input("##b", 5, width=106)
+        if not imgui.is_popup_open("cover"):
+            imgui.open_popup("cover")
+        imgui.set_next_window_pos((40, 40))
+        if imgui.begin_popup("cover"):
+            imgui.dummy((200, 60))
+            imgui.end_popup()
+        return result
+
+    assert ui.click(render, at=SPINNER_UP) == (False, 5)
 
 
 @requires_imgui
@@ -446,16 +436,6 @@ def test_numeric_input_warns_when_a_float_is_given_to_an_int_field(ui, caplog):
 def test_numeric_input_rejects_an_unknown_value_type(ui):
     with pytest.raises(ValueError, match="value_type must be either"):
         ui.draw(lambda: create_numeric_input("##h", 1, value_type="complex"))
-
-
-@requires_imgui
-def test_numeric_input_draws_a_visible_label_and_a_fixed_label_column(ui):
-    assert ui.draw(lambda: create_numeric_input("Slices", 3)) == (False, 3)
-    assert ui.draw(lambda: create_numeric_input("Slices", 3, label_width=80)) == (
-        False,
-        3,
-    )
-    assert ui.draw(lambda: create_numeric_input("##i", 3, label_width=80)) == (False, 3)
 
 
 @requires_imgui
@@ -532,17 +512,28 @@ def test_dropdown_falls_back_to_the_first_option(ui):
 
 
 @requires_imgui
-def test_dropdown_accepts_explicit_width_and_height(ui):
+def test_dropdown_previews_only_the_current_option_until_it_opens(ui):
+    previewed = []
+
+    def preview(option):
+        previewed.append(option)
+        return [(0, 0, 0), (1, 1, 1)]
+
     assert ui.draw(
-        lambda: dropdown("Colormap", ["Gray", "Jet"], "Jet", width=200, height=36)
+        lambda: dropdown("Colormap", ["Gray", "Jet"], "Jet", width=200, preview=preview)
     ) == (False, "Jet")
+    assert set(previewed) == {"Jet"}
 
 
 @requires_imgui
 def test_dropdown_opens_its_list_on_click(ui):
-    assert ui.click(
-        lambda: dropdown("Colormap", ["Gray", "Jet", "Viridis"], "Gray")
-    ) == (False, "Gray")
+    def render():
+        dropdown("Colormap", ["Gray", "Jet", "Viridis"], "Gray", width=200)
+        return imgui.is_popup_open("", imgui.PopupFlags_.any_popup)
+
+    assert ui.draw(render) is False
+    ui.click(render, at=(200, 64))
+    assert ui.draw(render) is True
 
 
 @requires_imgui
@@ -616,36 +607,40 @@ def test_thin_slider_rejects_an_unknown_value_type(ui):
 
 
 @requires_imgui
-def test_thin_slider_shows_a_unit_and_a_visibility_toggle(ui):
-    result = ui.draw(
-        lambda: thin_slider(
-            "Length",
-            5.0,
-            0.0,
-            10.0,
-            width=200,
-            value_unit="mm",
-            show_toggle=True,
-            toggle=True,
-        )
-    )
+@pytest.mark.parametrize("typed, expected", [("42", 42.0), ("900", 100.0)])
+def test_thin_slider_accepts_a_typed_value_within_its_bounds(ui, typed, expected):
+    state = {"value": 50.0}
 
-    assert result == (False, 5.0, True)
+    def render():
+        changed, state["value"] = thin_slider(
+            "", state["value"], 0.0, 100.0, width=200, text_format=".0f"
+        )
+        return changed
+
+    ui.press_release(render, at=SLIDER_VALUE)
+    for character in typed:
+        ui.io.add_input_character(ord(character))
+        ui.draw(render)
+    ui.io.add_key_event(imgui.Key.enter, True)
+    for _ in range(3):
+        ui.draw(render)
+
+    assert state["value"] == expected
 
 
 @requires_imgui
-def test_thin_slider_toggle_can_be_switched_off(ui):
+@pytest.mark.parametrize(
+    "wheel, expected", [(True, (True, 52.0)), (False, (False, 50.0))]
+)
+def test_thin_slider_follows_the_wheel_only_when_asked(ui, wheel, expected):
     def render():
-        return thin_slider(
-            "Length", 5.0, 0.0, 10.0, width=200, show_toggle=True, toggle=True
-        )
+        return thin_slider("", 50.0, 0.0, 100.0, width=200, step=2, wheel=wheel)
 
-    ui.draw(render)
+    for _ in range(3):
+        ui.draw(render, mouse=SLIDER_TRACK_MID)
+    ui.io.add_mouse_wheel_event(0.0, 1.0)
 
-    changed, value, toggle = ui.click(render, at=(52, 60))
-
-    assert (changed, value) == (False, 5.0)
-    assert toggle is False
+    assert ui.draw(render) == expected
 
 
 @requires_imgui
@@ -741,35 +736,6 @@ def test_two_disk_slider_uses_the_available_width_by_default(ui):
         False,
         (10.0, 90.0),
     )
-
-
-@requires_imgui
-def test_render_group_returns_each_row_result(ui):
-    results = ui.draw(
-        lambda: render_group(
-            "Sliders",
-            [
-                (thin_slider, ("X", 1.0, 0.0, 10.0), {"width": 120}),
-                (thin_slider, ("Y", 2.0, 0.0, 10.0), {"width": 120}),
-            ],
-        )
-    )
-
-    assert results == [(False, 1.0), (False, 2.0)]
-
-
-@requires_imgui
-def test_render_group_accepts_rows_without_arguments(ui):
-    results = ui.draw(lambda: render_group("Toggles", [(lambda: toggle_button(True),)]))
-
-    assert results == [(False, True)]
-
-
-@requires_imgui
-def test_render_group_accepts_rows_with_positional_arguments_only(ui):
-    results = ui.draw(lambda: render_group("Toggles", [(toggle_button, (False,))]))
-
-    assert results == [(False, False)]
 
 
 @requires_imgui

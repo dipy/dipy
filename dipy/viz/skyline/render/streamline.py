@@ -1,5 +1,6 @@
 """Tractography layers, clustering, and BUAN coloring for Skyline."""
 
+from itertools import islice
 from pathlib import Path
 import time
 
@@ -17,10 +18,12 @@ from dipy.utils.logging import logger
 from dipy.utils.optpkg import optional_package
 from dipy.viz import colormap
 from dipy.viz.skyline.UI.elements import (
+    button,
     color_picker,
     colors_equal,
     create_numeric_input,
     downloader,
+    icon_button,
     normalize_picker_color,
     open_confirmation_dialog,
     segmented_switch,
@@ -29,6 +32,7 @@ from dipy.viz.skyline.UI.elements import (
     two_disk_slider,
     uploader,
 )
+from dipy.viz.skyline.UI.theme import DIRECTION_SWATCH, FONT_SIZE_SMALL, THEME
 from dipy.viz.skyline.compute import run_async
 from dipy.viz.skyline.io import load_npy
 from dipy.viz.skyline.render.renderer import Visualization
@@ -46,7 +50,6 @@ if has_fury_v2:
     from fury import distinguishable_colormap
     from fury.actor import Group, line, streamtube
     from fury.colormap import line_colors
-    from fury.ui import TextBlock2D
 
 else:
     actor = fury
@@ -111,44 +114,6 @@ def apply_buan_colors(
     buan_colors = lut[buan_color_idx]
 
     return buan_colors, buan_color_idx
-
-
-def create_cluster_help(*, position=(0, 0), size=(200, 180)):
-    """Create a 2D text panel summarizing cluster interaction shortcuts.
-
-    Parameters
-    ----------
-    position : tuple of float, optional
-        Screen-space anchor for the block.
-    size : tuple of float, optional
-        Pixel width and height of the background rectangle.
-
-    Returns
-    -------
-    TextBlock2D
-        Fury overlay actor ready to be inserted into the scene.
-    """
-    help_text = (
-        "        Cluster Instructions:\n"
-        "          Click to select/deselect.\n"
-        "          'e' to expand.\n"
-        "          'c' to collapse.\n"
-        "          'a' to select all.\n"
-        "          'd' to deselect all.\n"
-        "          'h' to hide.\n"
-        "          's' to show.\n"
-    )
-    text_block = TextBlock2D(
-        text=help_text,
-        position=position,
-        vertical_justification="middle",
-        justification="left",
-        font_size=16,
-        color=(1, 1, 1),
-        bg_color=(0.2, 0.2, 0.2),
-        size=size,
-    )
-    return text_block
 
 
 def create_streamline_visualization(
@@ -384,7 +349,6 @@ def _line_appearance_widgets(opacity, thickness):
     thickness : float
         Updated line width.
     """
-    imgui.spacing()
     opacity_changed, opacity = thin_slider(
         "Opacity",
         opacity,
@@ -395,7 +359,6 @@ def _line_appearance_widgets(opacity, thickness):
         value_unit="%",
         step=1,
     )
-    imgui.spacing()
     thickness_changed, thickness = thin_slider(
         "Thickness",
         thickness,
@@ -573,21 +536,85 @@ class Streamline3D(Visualization):
         self.apply_scene_op(self._create_streamline_actor)
         self.render()
 
+    @property
+    def swatch(self):
+        """Color of the streamlines.
+
+        Returns
+        -------
+        tuple of tuple of float
+            One RGB color, the direction colors, or a sample of the BUAN colors.
+        """
+        if isinstance(self.color, str):
+            return DIRECTION_SWATCH
+        color = np.asarray(self.color)
+        if color.ndim == 1:
+            return (tuple(color[:3]),)
+        return tuple(map(tuple, color[:: max(1, len(color) // 6), :3][:6]))
+
     def render_widgets(self):
-        """Draw the line-type, color, and BUAN coloring controls for this layer."""
+        """Draw the line appearance, color, and clustering controls."""
         if self._apply_line_change_next_frame:
             self._apply_line_change_next_frame = False
             self.apply_scene_op(self._create_streamline_actor)
             self._loader(False)
             self.render()
 
-        changed, is_clustered = toggle_button(False, label="Cluster")
+        if self._line_type == "Line":
+            changed, opacity, thickness = _line_appearance_widgets(
+                self._line_opacity, self._line_thickness
+            )
+            if changed:
+                self._line_opacity = opacity
+                self._line_thickness = thickness
+                self.apply_scene_op(self._apply_line_appearance)
+                self.render()
+
+        text = None
+        if isinstance(self.color, str):
+            text = "By direction"
+        elif np.ndim(self.color) > 1:
+            text = "By p-value"
+        changed, new_color, is_open = color_picker(
+            label="Color",
+            text=text,
+            selected_color=normalize_picker_color(self._draft_color),
+            swatch=self.swatch,
+            tooltip="Pick one color for all streamlines",
+            popup_id=self._color_picker_popup_id,
+        )
+        if is_open and not self._color_picker_open:
+            self._draft_color = self.color
+        if changed:
+            self._draft_color = new_color
+        if self._color_picker_open and not is_open:
+            if self._draft_color is not self.color and not colors_equal(
+                self._draft_color, self.color
+            ):
+                self.color = self._draft_color
+                self.apply_scene_op(self._create_streamline_actor)
+                self.render()
+            self._draft_color = self.color
+        self._color_picker_open = is_open
+        if self.color is not self._original_color:
+            imgui.same_line(0, 4)
+            if icon_button(
+                "reset_color", icons_fontawesome_6.ICON_FA_ROTATE_LEFT, "Reset colors"
+            ):
+                self._buan_pvals_file = None
+                self._buan_pvals_data = None
+                self.color = self._original_color
+                self._draft_color = self._original_color
+                self.apply_scene_op(self._create_streamline_actor)
+                self.render()
+
+        changed, is_clustered = toggle_button(False, label="Group into clusters")
         if changed and self._switch_render_callback is not None:
             self._switch_render_callback(self, is_clustered)
 
-        imgui.spacing()
-
-        changed, new = segmented_switch("Line Type", ["Line", "Tube"], self._line_type)
+    def render_more_widgets(self):
+        """Draw the line-type switch and the BUAN coloring controls."""
+        changed, new = segmented_switch("Draw as", ["Line", "Tube"], self._line_type)
         if changed:
             requested_line_type = new.title()
             require_confirmation = (
@@ -623,63 +650,16 @@ class Streamline3D(Visualization):
         elif line_type_dialog_state == "cancel":
             self._requested_line_type = None
 
-        if self._line_type == "Line":
-            changed, opacity, thickness = _line_appearance_widgets(
-                self._line_opacity, self._line_thickness
-            )
-            if changed:
-                self._line_opacity = opacity
-                self._line_thickness = thickness
-                self.apply_scene_op(self._apply_line_appearance)
-                self.render()
-
-        imgui.spacing()
-        imgui.spacing()
-        imgui.spacing()
-        imgui.spacing()
-
         uploader(
-            "Upload BUAN P values",
+            "Color by BUAN p-values",
             callback=self.handle_color_change,
             extension="*.npy",
             selected=self._buan_pvals_file,
             type="buan_pvals",
+            width=imgui.get_content_region_avail().x,
         )
 
-        imgui.same_line(0, 10)
-        close_icon = icons_fontawesome_6.ICON_FA_XMARK
-        imgui.text(close_icon)
-        if imgui.is_item_hovered():
-            imgui.set_tooltip("Reset colors")
-        if imgui.is_item_clicked():
-            self._buan_pvals_file = False
-            self._buan_pvals_data = None
-            self.color = self._original_color
-            self._draft_color = self._original_color
-            self.apply_scene_op(self._create_streamline_actor)
-            self.render()
-
-        imgui.same_line(0, 10)
-        selected_color = normalize_picker_color(self._draft_color)
-        changed, new_color, is_open = color_picker(
-            selected_color=selected_color,
-            tooltip="Pick a color for the streamlines.",
-            popup_id=self._color_picker_popup_id,
-        )
-        if is_open and not self._color_picker_open:
-            self._draft_color = normalize_picker_color(self.color)
-        if changed:
-            self._draft_color = new_color
-        if self._color_picker_open and not is_open:
-            if not colors_equal(self._draft_color, self.color):
-                self.color = self._draft_color
-                self.apply_scene_op(self._create_streamline_actor)
-                self.render()
-            self._draft_color = self.color
-        self._color_picker_open = is_open
-
-        if self._buan_pvals_file is not None and self._buan_pvals_data is not None:
-            imgui.spacing()
+        if self._buan_pvals_data is not None:
             changed, (hue_low, hue_high) = two_disk_slider(
                 "Hue",
                 (self._hue_low, self._hue_high),
@@ -693,7 +673,6 @@ class Streamline3D(Visualization):
                 self._hue_high = hue_high
                 self._update_buan_colors_on_sliders()
 
-            imgui.spacing()
             changed, (sat_low, sat_high) = two_disk_slider(
                 "Saturation",
                 (self._saturation_low, self._saturation_high),
@@ -707,7 +686,6 @@ class Streamline3D(Visualization):
                 self._saturation_high = sat_high
                 self._update_buan_colors_on_sliders()
 
-            imgui.spacing()
             changed, value = thin_slider(
                 "Value",
                 self._value,
@@ -1207,15 +1185,149 @@ class ClusterStreamline3D(Visualization):
         """
         return self._actor
 
+    @property
+    def swatch(self):
+        """Colors of the first clusters.
+
+        Returns
+        -------
+        tuple of tuple of float or None
+            Up to six RGB colors; None before the first clustering.
+        """
+        states = islice(self._cluster_state.values(), 6)
+        return tuple(tuple(state["color"][:3]) for state in states) or None
+
+    def _render_cluster_actions(self):
+        """Draw the buttons acting on the clusters, with their keys."""
+        selected = sum(state["selected"] for state in self._cluster_state.values())
+        total = len(self._cluster_state)
+        imgui.text(f"{selected} of {total} clusters selected")
+        imgui.push_font(None, FONT_SIZE_SMALL)
+        imgui.push_style_color(imgui.Col_.text, THEME["text_muted"])
+        imgui.text_wrapped("Click a cluster in the 3D view to select it.")
+        imgui.pop_style_color()
+        gap = 6.0
+        width = (imgui.get_content_region_avail().x - gap) / 2
+        for index, (label, key, needs_selection, action) in enumerate(
+            (
+                ("Select all", "A", False, self._select_all_clusters),
+                ("Deselect all", "D", True, self._deselect_all_clusters),
+                ("Expand", "E", True, self._expand_clusters),
+                ("Collapse", "C", True, self._collapse_clusters),
+                ("Hide others", "H", True, self._hide_deselected_clusters),
+                ("Show all", "S", False, self._show_all_clusters_and_refresh),
+            )
+        ):
+            if index % 2:
+                imgui.same_line(0, gap)
+            if button(
+                label,
+                shortcut=key,
+                width=width,
+                enabled=total > 0 and (selected > 0 or not needs_selection),
+            ):
+                self.apply_scene_op(action)
+        imgui.pop_font()
+        imgui.dummy((0, 2))
+        downloader(
+            "Save selected streamlines",
+            callback=self.save_tractogram,
+            extension="*.trx *.trk",
+            file_name=f"{split_filename_extension(self.name)[0]}_visible_tractogram.trx",
+            enabled=selected > 0,
+            tooltip=(
+                "Save the streamlines of the selected clusters as a new file"
+                if selected
+                else "Select at least one cluster first"
+            ),
+            width=imgui.get_content_region_avail().x,
+        )
+
+    def render_row(self, is_selected, *, group_visible=True, indent=False):
+        """Draw this layer in the layer list, and apply a changed threshold.
+
+        The settings are only drawn while the layer is selected, but clustering
+        waits for the threshold to settle.
+
+        Parameters
+        ----------
+        is_selected : bool
+            Whether the settings of this layer are shown.
+        group_visible : bool, optional
+            Whether the parent group is visible.
+        indent : bool, optional
+            Whether the row is below a group heading.
+
+        Returns
+        -------
+        is_selected : bool
+            True if the layer was selected already or was clicked this frame.
+        should_enable_group : bool
+            True if a hidden group must be re-enabled because visibility was toggled.
+        """
+        self._apply_pending_threshold()
+        return super().render_row(
+            is_selected, group_visible=group_visible, indent=indent
+        )
+
+    def _apply_pending_threshold(self):
+        """Cluster again once the threshold has not changed for a moment."""
+        if self._pending_thr is None or self._thr_changed_at is None:
+            return
+        if time.monotonic() - self._thr_changed_at < self._recluster_debounce_sec:
+            return
+        if not np.isclose(self._pending_thr, self.thr):
+            self.thr = self._pending_thr
+            self._perform_clustering()
+        self._pending_thr = None
+        self._thr_changed_at = None
+
     def render_widgets(self):
-        """Draw the line-type, threshold, size/length, and download controls."""
-        changed, is_clustered = toggle_button(True, label="Cluster")
+        """Draw the cluster actions, threshold, and clustering toggle."""
+        self._render_cluster_actions()
+        imgui.dummy((0, 6))
+
+        threshold_value = (
+            self._pending_thr if self._pending_thr is not None else self.thr
+        )
+        changed, new_thr = create_numeric_input(
+            "Threshold",
+            threshold_value,
+            value_type="float",
+            step=0.5,
+            format="%.1f",
+        )
+        if imgui.is_item_hovered():
+            imgui.set_tooltip("Largest distance (mm) between streamlines of a cluster")
+        if changed:
+            self._pending_thr = max(0.1, float(new_thr))
+            self._thr_changed_at = time.monotonic()
+
+        changed, is_clustered = toggle_button(True, label="Group into clusters")
         if changed and self._switch_render_callback is not None:
             self._switch_render_callback(self, is_clustered)
 
-        imgui.spacing()
+    def render_more_widgets(self):
+        """Draw the size and length filters and the line appearance controls."""
+        changed, new_size = create_numeric_input(
+            "Min. size", self.size, value_type="int", step=1
+        )
+        if changed:
+            self.size = max(0, int(new_size))
+            self.apply_scene_op(self._refresh_cluster_visibility)
 
-        changed, new = segmented_switch("Line Type", ["Line", "Tube"], self._line_type)
+        changed, new_length = create_numeric_input(
+            "Min. length",
+            self.length,
+            value_type="float",
+            step=1,
+            format="%.1f",
+        )
+        if changed:
+            self.length = max(0.0, float(new_length))
+            self.apply_scene_op(self._refresh_cluster_visibility)
+
+        changed, new = segmented_switch("Draw as", ["Line", "Tube"], self._line_type)
         if changed:
             self._line_type = new.title()
             self.apply_scene_op(self._apply_cluster_line_type_change)
@@ -1230,74 +1342,11 @@ class ClusterStreamline3D(Visualization):
                 self.apply_scene_op(self._apply_line_appearance)
                 self.render()
 
-        imgui.spacing()
-        imgui.spacing()
-
-        threshold_value = (
-            self._pending_thr if self._pending_thr is not None else self.thr
-        )
-        changed, new_thr = create_numeric_input(
-            "Threshold",
-            threshold_value,
-            value_type="float",
-            step=0.5,
-            format="%.1f",
-            label_width=100,
-            height=26,
-        )
-        if changed:
-            self._pending_thr = max(0.1, float(new_thr))
-            self._thr_changed_at = time.monotonic()
-        if self._pending_thr is not None and self._thr_changed_at is not None:
-            elapsed = time.monotonic() - self._thr_changed_at
-            if elapsed >= self._recluster_debounce_sec:
-                if not np.isclose(self._pending_thr, self.thr):
-                    self.thr = self._pending_thr
-                    self._perform_clustering()
-                self._pending_thr = None
-                self._thr_changed_at = None
-
-        imgui.spacing()
-        changed, new_size = create_numeric_input(
-            "Size", self.size, value_type="int", step=1, label_width=100, height=26
-        )
-        if changed:
-            self.size = max(0, int(new_size))
-            self.apply_scene_op(self._refresh_cluster_visibility)
-
-        imgui.spacing()
-        changed, new_length = create_numeric_input(
-            "Length",
-            self.length,
-            value_type="float",
-            step=1,
-            format="%.1f",
-            label_width=100,
-            height=26,
-        )
-        if changed:
-            self.length = max(0.0, float(new_length))
-            self.apply_scene_op(self._refresh_cluster_visibility)
-
-        imgui.spacing()
-        imgui.spacing()
-
-        downloader(
-            "Tractogram",
-            callback=self.save_tractogram,
-            extension="*.trx *.trk",
-            file_name=f"{split_filename_extension(self.name)[0]}_visible_tractogram.trx",
-        )
-
-        if imgui.is_item_hovered():
-            imgui.set_tooltip("Download the selected cluster tractogram as a .trx file")
-
 
 if not has_fury_v2:
     (
-        create_cluster_help,
         create_streamline_visualization,
         create_streamline,
         Streamline3D,
         ClusterStreamline3D,
-    ) = (fury,) * 5
+    ) = (fury,) * 4

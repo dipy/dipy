@@ -18,7 +18,7 @@ from dipy.utils.logging import logger
 from dipy.utils.optpkg import optional_package
 from dipy.viz import actor as viz_actor
 from dipy.viz.skyline.UI.manager import UIWindow
-from dipy.viz.skyline.UI.theme import LOGO_SMALL
+from dipy.viz.skyline.UI.theme import LOGO_SMALL, SIDEBAR_WIDTH
 from dipy.viz.skyline.compute import process_async_callbacks, run_async
 from dipy.viz.skyline.io import _valid_shm_coeffs, _validate_sh_basis, load_files
 
@@ -36,7 +36,7 @@ if has_fury_v2:
     from fury.colormap import distinguishable_colormap
     from fury.io import load_image_as_wgpu_texture_view
     from fury.lib import loop
-    from fury.window import update_camera
+    from fury.window import set_camera_from_axis, update_camera
 
     from dipy.viz.skyline.render.image import Image3D, create_image_visualization
     from dipy.viz.skyline.render.peak import Peak3D, create_peak_visualization
@@ -54,12 +54,19 @@ if has_fury_v2:
     from dipy.viz.skyline.render.streamline import (
         ClusterStreamline3D,
         Streamline3D,
-        create_cluster_help,
         create_streamline_visualization,
     )
     from dipy.viz.skyline.render.surface import Surface, create_surface_visualization
 
 _WINDOW_POLL_SECONDS = 0.25
+# Side each slice is seen from, and the direction then up on the screen: sagittal
+# from the left, coronal from behind and axial from above, so that left stays on
+# the left (neurological convention).
+_SLICE_VIEWS = (
+    ((-1, 0, 0), (0, 0, 1)),
+    ((0, -1, 0), (0, 0, 1)),
+    ((0, 0, 1), (0, 1, 0)),
+)
 
 
 class Skyline:
@@ -120,8 +127,7 @@ class Skyline:
         25% opacity and default the background to white.
     bg_color : tuple of float, optional
         Background color of the scene as an RGB tuple in ``[0, 1]``. If
-        None, it is white when ``glass_brain`` is True, otherwise dark
-        gray.
+        None, it is white when ``glass_brain`` is True, otherwise black.
     tract_colors : str or tuple of float or None, optional
         Coloring scheme for the tractograms: ``"direction"`` for
         directionally colored streamlines, ``"random"`` for the next color
@@ -259,8 +265,7 @@ class Skyline:
             25% opacity and default the background to white.
         bg_color : tuple of float, optional
             Background color of the scene as an RGB tuple in ``[0, 1]``. If
-            None, it is white when ``glass_brain`` is True, otherwise dark
-            gray.
+            None, it is white when ``glass_brain`` is True, otherwise black.
         tract_colors : str or tuple of float or None, optional
             Coloring scheme for the tractograms: ``"direction"`` for
             directionally colored streamlines, ``"random"`` for the next color
@@ -312,7 +317,7 @@ class Skyline:
         """
         sh_basis = _validate_sh_basis(sh_basis)
         self.size = (1200, 1000)
-        self.ui_size = (400, self.size[1])
+        self.ui_size = (SIDEBAR_WIDTH, self.size[1])
         dipy_offscreen_requested = os.environ.get("DIPY_OFFSCREEN", "").lower() in (
             "1",
             "true",
@@ -360,9 +365,10 @@ class Skyline:
                 )
             self.window.renderer.add_event_handler(self._end_roi_stroke, "pointer_up")
             if bg_color is None:
-                bg_color = (1, 1, 1) if glass_brain else (0.1, 0.1, 0.1)
+                bg_color = (1, 1, 1) if glass_brain else (0, 0, 0)
             self._bg_color = bg_color
             self.window.screens[0].scene.background = self._bg_color
+            self._initial_camera = self.window.screens[0].camera.get_state()
 
             if tract_colors is None:
                 tract_colors = "direction"
@@ -388,7 +394,6 @@ class Skyline:
             self._is_cluster = is_cluster
             self._streamlines_as_tubes = streamlines_as_tubes
             self._glass_brain = glass_brain
-            self._tractogram_help = False
             self.window.renderer.add_event_handler(self.handle_key_events, "key_down")
             self.window.resize_callback(self.handle_resize)
             self._color_gen = distinguishable_colormap()
@@ -416,6 +421,11 @@ class Skyline:
                     slice_position_callback=self._set_global_slice_position,
                     slice_visibility_callback=self._set_global_slice_visibility,
                     draw_roi_callback=self.set_roi_drawing,
+                    face_slice_callback=self._face_slice,
+                    accepts_drops=self._visualizer_type == "standalone",
+                    bg_color=tuple(self._bg_color),
+                    toggle_callback=self._fit_view_to_sidebar,
+                    reset_view_callback=self.reset_view,
                 )
                 self.window._imgui.set_gui(self.draw_ui)
                 if self._visualizer_type == "standalone":
@@ -519,61 +529,28 @@ class Skyline:
                 self._remove_visualization(viz)
 
     def _arrange_image_actors(self):
-        """Stagger overlapping image slicer actors to avoid z-fighting.
+        """Show the active image above the other images, from any side.
 
-        Restores the previously active image to its base slice state, then
-        offsets the newly active image slightly further along its slice
-        axis for each additional loaded image.
+        The slices of all images share their planes, so those of the active image
+        move slightly toward the camera. Translucent images ignore depth; the
+        active one is drawn after the others instead.
         """
         for viz in self._image_visualizations:
             if viz.active:
-                show_slices(
-                    self.active_image.actor,
-                    self.active_image.state,
-                )
                 self.active_image = viz
-        show_slices(
-            self.active_image.actor,
-            self.active_image.state + (len(self._image_visualizations) * 0.005),
-        )
-
-    def _update_tractogram_helper(self, *, remove=False):
-        """Show or hide the cluster interaction help overlay.
-
-        The overlay is added when a ``ClusterStreamline3D`` visualization is
-        present and removed once none remain, or immediately when
-        ``remove`` is True.
-
-        Parameters
-        ----------
-        remove : bool, optional
-            Whether to force-remove the overlay regardless of its current
-            visualizations.
-        """
-        if remove and self._tractogram_help:
-            self.window.screens[0].scene.remove(self._tractogram_help)
-            self._tractogram_help = False
-
-        if (
-            any(
-                isinstance(viz, ClusterStreamline3D)
-                for viz in self._tractogram_visualizations
-            )
-            and not self._tractogram_help
-        ):
-            self._tractogram_help = create_cluster_help(
-                position=(self.size[0] - self.ui_size[0] - 200, 0)
-            )
-            self.window.screens[0].scene.add(self._tractogram_help)
-        elif (
-            not any(
-                isinstance(viz, ClusterStreamline3D)
-                for viz in self._tractogram_visualizations
-            )
-            and self._tractogram_help
-        ):
-            self.window.screens[0].scene.remove(self._tractogram_help)
-            self._tractogram_help = False
+        count = len(self._image_visualizations)
+        camera_position = self.window.screens[0].camera.world.position
+        for viz in self._image_visualizations:
+            position = viz.state
+            render_order = 0
+            if viz is self.active_image:
+                side = np.where(camera_position < viz.state, -1, 1)
+                position = viz.state + side * count * 0.005
+                # Below the ROI outline being drawn, which uses 1.
+                render_order = 0.5 if count > 1 else 0
+            show_slices(viz.actor, position)
+            for plane in viz.actor.children:
+                plane.render_order = render_order
 
     def _poll_window_server(self):
         """Keep a standalone window up to date and receive files from launches.
@@ -749,13 +726,12 @@ class Skyline:
         self.request_refresh()
 
     def _perform_refresh(self):
-        """Update the cluster helper, UI bookkeeping, and scene actors.
+        """Update the UI bookkeeping and scene actors.
 
         Does not render; callers that need the change visible must follow
         up with ``_render_window``.
         """
         if self._visualizer_type != "stealth":
-            self._update_tractogram_helper()
             self._refresh_ui()
         self._refresh_actors()
 
@@ -873,6 +849,22 @@ class Skyline:
         bounds = slice_slider_bounds(shape, affine=reference.affine)
         return reference.name, values, bounds, visibility
 
+    def reset_view(self):
+        """Look at the scene as when it was opened.
+
+        This undoes rotating, zooming and panning. The slices stay where they
+        are, and the layers keep their settings.
+        """
+        self.enqueue_scene_op(self._reset_camera)
+
+    def _reset_camera(self):
+        """Restore the orientation of the 3D view and frame the scene."""
+        screen = self.window.screens[0]
+        # Pausing also stops a movement that is still slowing down.
+        with screen.controller.pause():
+            screen.camera.set_state(self._initial_camera)
+            update_camera(screen.camera, size=screen.size, target=screen.scene)
+
     def _set_global_slice_position(self, axis, value):
         """Move synchronized slices in the reference's slider coordinates.
 
@@ -915,6 +907,26 @@ class Skyline:
             if visibility != viz._slice_visibility:
                 viz.set_slice_visibility(visibility)
         self.request_refresh()
+
+    def _face_slice(self, axis):
+        """Turn the camera to look straight at the slice of an axis.
+
+        The side never flips on repeated calls, which would silently mirror left
+        and right.
+
+        Parameters
+        ----------
+        axis : int
+            X/Y/Z axis index.
+        """
+        direction, view_up = _SLICE_VIEWS[axis]
+        self.enqueue_scene_op(
+            set_camera_from_axis,
+            self.window.screens[0],
+            direction,
+            view_up=view_up,
+            flip_on_repeat=False,
+        )
 
     def _get_reference_slice_state(self):
         """Return a snapshot of the current slice pose for load-time alignment.
@@ -1008,6 +1020,9 @@ class Skyline:
                 is_cluster=loaded_files.get("is_cluster_override"),
                 async_clustering=loaded_files.get("async_clustering_override"),
             )
+            if reference_slice_state is None:
+                # Each layer starts at its own middle, which can differ.
+                reference_slice_state = self._get_reference_slice_state()
             self._apply_reference_slice_state_to_new_visualizations(
                 reference_slice_state,
                 n_img_before,
@@ -1023,9 +1038,6 @@ class Skyline:
                 ):
                     viz.set_slice_visibility(visibility)
 
-            if self._visualizer_type != "stealth":
-                self._update_tractogram_helper()
-
             self._refresh_actors()
             if (
                 self.window.screens[0].scene.main_scene.get_world_bounding_sphere()
@@ -1035,6 +1047,7 @@ class Skyline:
                     self.window.screens[0].camera,
                     target=self.window.screens[0].scene,
                 )
+            self.active_image and self._arrange_image_actors()
 
         if (
             self._loading_total > 0
@@ -1067,14 +1080,23 @@ class Skyline:
             New window size, in pixels, as ``(width, height)``.
         """
         self.size = size
-        self.ui_size = (400, self.size[1])
-        self.UI_window.size = (self.ui_size[0], size[1])
-        self.window._screen_config = [
-            (self.ui_size[0], 0, self.size[0] - self.ui_size[0], self.size[1])
-        ]
-        self.UI_window.size = (self.ui_size[0], size[1])
-        self._update_tractogram_helper(remove=True)
+        self.ui_size = (SIDEBAR_WIDTH, self.size[1])
+        self.UI_window.size = self.ui_size
+        left = self.UI_window.width
+        self.window._screen_config = [(left, 0, self.size[0] - left, self.size[1])]
         self._render_window()
+
+    def _fit_view_to_sidebar(self):
+        """Give the 3D view the space the sidebar frees or takes."""
+
+        def fit():
+            # FURY frames the scene again when the space changes.
+            camera = self.window.screens[0].camera
+            state = camera.get_state()
+            self.window._resize(self.size)
+            camera.set_state(state)
+
+        self.enqueue_scene_op(fit)
 
     def handle_key_events(self, event):
         """Forward a key event to clustered tractogram visualizations.
@@ -1130,7 +1152,12 @@ class Skyline:
         if self.roi_drawing and isinstance(viz, Image3D):
             viz.start_roi_drawing(self._show_roi_preview, self._add_drawn_roi)
         if self.UI_window is not None:
-            self.UI_window.add(viz_id, viz.renderer, viz_type=viz.viz_type)
+            self.UI_window.add(
+                viz_id,
+                viz.render_row,
+                settings_renderer=viz.render_settings,
+                viz_type=viz.viz_type,
+            )
 
     def set_roi_drawing(self, active):
         """Turn free-hand ROI drawing on the loaded images on or off.
@@ -1371,7 +1398,6 @@ class Skyline:
         if self._image_visualizations:
             self._image_visualizations[-1].active = True
             self.active_image = self._image_visualizations[-1]
-            self._arrange_image_actors()
 
         if len(self.visualizations) == 0 and self.UI_window is not None:
             self.UI_window.request_file_dialog = True
@@ -1801,8 +1827,7 @@ def skyline_from_files(
         25% opacity and default the background to white.
     bg_color : tuple of float, optional
         Background color of the scene as an RGB tuple in ``[0, 1]``. If
-        None, it is white when ``glass_brain`` is True, otherwise dark
-        gray.
+        None, it is white when ``glass_brain`` is True, otherwise black.
     tract_colors : str or tuple of float or None, optional
         Coloring scheme for the tractograms: ``"direction"`` for
         directionally colored streamlines, ``"random"`` for the next color
@@ -1959,8 +1984,7 @@ def skyline(
         25% opacity and default the background to white.
     bg_color : tuple of float, optional
         Background color of the scene as an RGB tuple in ``[0, 1]``. If
-        None, it is white when ``glass_brain`` is True, otherwise dark
-        gray.
+        None, it is white when ``glass_brain`` is True, otherwise black.
     tract_colors : str or tuple of float or None, optional
         Coloring scheme for the tractograms: ``"direction"`` for
         directionally colored streamlines, ``"random"`` for the next color

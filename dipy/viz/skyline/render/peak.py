@@ -5,16 +5,13 @@ import numpy as np
 from dipy.utils.optpkg import optional_package
 from dipy.viz.skyline.UI.elements import (
     create_numeric_input,
-    render_group,
     thin_slider,
     toggle_button,
 )
+from dipy.viz.skyline.UI.theme import DIRECTION_SWATCH
 from dipy.viz.skyline.render.renderer import (
     Visualization,
     format_affine_info,
-    slice_slider_bounds,
-    slice_slider_values_from_state,
-    slice_state_from_slider_values,
 )
 
 fury_trip_msg = (
@@ -29,10 +26,6 @@ fury, has_fury_v2, _ = optional_package(
 if has_fury_v2:
     from fury.actor import peaks_slicer, set_group_opacity
     from fury.transform import apply_transformation
-
-imgui_bundle, has_imgui, _ = optional_package("imgui_bundle", min_version="1.93.0")
-if has_imgui:
-    imgui = imgui_bundle.imgui
 
 
 def create_peak_visualization(
@@ -347,19 +340,21 @@ class Peak3D(Visualization):
         for chunk in self._slicer.children:
             chunk.material.visibility = visibility
 
-    def render_widgets(self):
-        """Draw the sync toggle, scale, opacity, and per-axis slice controls.
+    @property
+    def swatch(self):
+        """Direction colors, since peaks are colored by their orientation.
 
-        The slice controls are hidden while synchronized.
+        Returns
+        -------
+        tuple of tuple of float
+            RGB colors of the X, Y and Z directions.
         """
-        changed, new = toggle_button(self._synchronize, label="Synchronize Slices")
-        if changed:
-            self._synchronize = new
+        return DIRECTION_SWATCH
 
-        imgui.spacing()
-
+    def render_widgets(self):
+        """Draw the scale and opacity controls."""
         changed, new_scale = create_numeric_input(
-            "Scale", self._scale, value_type="float", format="%.1f", step=0.1, height=24
+            "Scale", self._scale, value_type="float", format="%.1f", step=0.1
         )
 
         if changed:
@@ -383,42 +378,18 @@ class Peak3D(Visualization):
             self.opacity = new
             self.apply_scene_op(self._set_opacity, self.opacity / 100.0)
 
-        imgui.spacing()
-        if self._synchronize:
-            return
-        axis_labels = ("X", "Y", "Z")
-        slider_bounds = slice_slider_bounds(self.peaks.shape[:3], affine=self.affine)
-        slider_state = slice_slider_values_from_state(self.state, affine=self.affine)
-        slicers = []
-        for axis, label in enumerate(axis_labels):
-            min_bound, max_bound = slider_bounds[axis]
-            slicers.append(
-                (
-                    thin_slider,
-                    (label, slider_state[axis], min_bound, max_bound),
-                    {
-                        "value_type": "float",
-                        "text_format": ".0f",
-                        "step": 1,
-                        "show_toggle": True,
-                        "toggle": self._slice_visibility[axis],
-                    },
-                )
-            )
-        render_data = render_group("Slice", slicers)
-        visibility = self._slice_visibility.copy()
-        for idx, (changed, new, toggle) in enumerate(render_data):
-            if changed:
-                slider_state[idx] = float(new)
-                self.state = slice_state_from_slider_values(
-                    slider_state, affine=self.affine
-                )
-                self.apply_scene_op(self._apply_cross_section_from_state)
-            visibility[idx] = toggle
-        if visibility != self._slice_visibility:
-            self.set_slice_visibility(visibility)
+    def render_more_widgets(self):
+        """Draw the sync toggle and per-axis slice controls.
 
-        imgui.spacing()
+        The slice controls are hidden while synchronized.
+        """
+        changed, new = toggle_button(self._synchronize, label="Synchronize slices")
+        if changed:
+            self._synchronize = new
+        if not self._synchronize:
+            self._render_slice_widgets(
+                self.peaks.shape[:3], self._apply_cross_section_from_state
+            )
 
 
 if not has_fury_v2:

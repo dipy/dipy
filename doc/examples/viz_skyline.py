@@ -25,7 +25,7 @@ Skyline is DIPY's interactive visualization system that allows you to:
 - **Render ODF glyphs from spherical harmonics (SH) coefficients (new
   compared to Horizon)**
 - Display ROIs and brain surfaces (cortical meshes)
-- Draw free-hand ROIs on image slices with the pencil button of the sidebar
+- Draw free-hand ROIs on image slices with the *Draw ROI* button of the sidebar
   (hold the left mouse button and release to close the outline)
 - **Keep slices synchronized across images, peaks and ODFs (new compared to
   Horizon)**
@@ -231,7 +231,7 @@ _skyline = skyline(
 # Synchronized Slices
 # ====================
 #
-# Every image, peaks and ODF layer has a **Synchronize Slices** toggle, which
+# Every image, peaks and ODF layer has a **Synchronize slices** toggle, which
 # is on by default. A synchronized layer hides its own slice sliders; the
 # global slice controls move every synchronized layer.
 #

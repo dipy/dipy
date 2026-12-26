@@ -25,7 +25,6 @@ else:
         Streamline3D,
         _set_line_appearance,
         apply_buan_colors,
-        create_cluster_help,
         create_streamline,
         create_streamline_visualization,
     )
@@ -267,14 +266,6 @@ def test_apply_buan_colors_caps_the_band_count(caplog):
     assert color_idx.max() <= 999
     assert colors.shape[1] == 3
     assert "Limiting assignment to 1000 bands" in caplog.text
-
-
-def test_create_cluster_help_lists_every_shortcut():
-    help_block = create_cluster_help(position=(10, 20), size=(220, 190))
-
-    for shortcut in ("'e' to expand", "'c' to collapse", "'a' to select all"):
-        assert shortcut in help_block.message
-    assert help_block is not None
 
 
 @pytest.mark.parametrize("bad_input", ["not a tuple", (), (1, 2, 3)])
