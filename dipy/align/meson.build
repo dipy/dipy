@@ -1,4 +1,5 @@
-cython_sources = ['bundlemin',
+cython_sources = ['_moments',
+'bundlemin',
 'crosscorr',
 'expectmax',
 'parzenhist',
@@ -23,11 +24,13 @@ foreach ext: cython_sources
   # endif
   ext_c_args = cython_c_args
   ext_deps = [omp]
-  if ext == 'sucor_kernels'
+  if ext in ['_moments', 'sucor_kernels']
     # a * b + c is not fused into one rounding, so the float32 results are
     # the same on every CPU and compiler. MSVC does not take the flag; its
     # default, /fp:precise, does not fuse them either since Visual Studio 2022.
     ext_c_args += cc.get_supported_arguments('-ffp-contract=off')
+  endif
+  if ext == 'sucor_kernels'
     ext_deps = []  # no OpenMP: the caller runs blocks of lines in threads
   endif
   py3.extension_module(ext,

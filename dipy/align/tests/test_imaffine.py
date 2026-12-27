@@ -880,3 +880,123 @@ def test_CCMetric_exceptions():
         factors_cc = np.zeros(shape + (5,))
         mask = np.ones((8,) + shape[1:], dtype=np.int32)
         assert_raises(ValueError, compute_affine, factors_cc, 1, mask=mask)
+
+
+def test_spatial_moments_deterministic():
+    from scipy.ndimage import center_of_mass
+
+    from dipy.align.imaffine import _center_of_mass
+
+    rng = np.random.default_rng(3311)
+    for dtype in (np.float32, np.float64):
+        image = rng.uniform(-0.1, 1, (65, 67, 69)).astype(dtype)
+        image.setflags(write=False)
+        reference = center_of_mass(image)
+        serial = _center_of_mass(image, 1)
+        assert_array_equal(serial, reference)
+        for threads in (2, 4):
+            np.testing.assert_array_equal(_center_of_mass(image, threads), serial)
+
+
+def test_spatial_moments_fallback():
+    from scipy.ndimage import center_of_mass
+
+    from dipy.align.imaffine import _center_of_mass
+
+    image = np.arange(60, dtype=float).reshape(3, 4, 5)
+    for array in (image[0], image[:, ::-1], image.astype(np.int16), -image):
+        np.testing.assert_allclose(_center_of_mass(array, 1), center_of_mass(array))
+    image.fill(0)
+    image[0, 0, 0] = -1
+    image[-1, -1, -1] = 1
+    with np.errstate(invalid="ignore", divide="ignore"):
+        np.testing.assert_array_equal(_center_of_mass(image, 1), center_of_mass(image))
+    image[-1, -1, -1] += 1e-10
+    np.testing.assert_array_equal(_center_of_mass(image, 1), center_of_mass(image))
+
+
+def test_pairwise_moment_boundaries():
+    from scipy.ndimage import center_of_mass
+
+    from dipy.align._moments import center_3d
+
+    rng = np.random.default_rng(3311)
+    # Cover short tails, leaf and parallel partition boundaries, and
+    # reductions that cross both a row and a plane within a single leaf.
+    for size in (7, 8, 9, 127, 128, 129, 32767, 32768, 32769):
+        image = rng.uniform(-0.1, 1, (1, 1, size)).astype(np.float32)
+        assert_array_equal(center_3d(image, 1), center_of_mass(image))
+    image = rng.uniform(-0.1, 1, (131, 137, 139)).astype(np.float32)
+    assert_array_equal(center_3d(image, 4), center_of_mass(image))
+
+
+def test_moment_buffer_changes():
+    from contextvars import copy_context
+
+    from scipy.ndimage import center_of_mass
+
+    from dipy.align._moments import center_3d
+
+    rng = np.random.default_rng(3311)
+    # Cross a batch boundary at width 16 and include a partial final block.
+    image = rng.uniform(-0.1, 1, (73, 83, 97)).astype(np.float32)
+
+    def check():
+        for width in (16, 1008, 8192, 65536, 16):
+            np.setbufsize(width)
+            for dtype in (np.float32, np.float64):
+                data = image.astype(dtype, copy=False)
+                ref = center_of_mass(data)
+                for threads in (1, 4):
+                    assert_array_equal(center_3d(data, threads), ref)
+            assert np.getbufsize() == width
+
+    before = np.getbufsize()
+    copy_context().run(check)
+    assert np.getbufsize() == before
+
+
+def test_unknown_moment_reduction(monkeypatch):
+    from scipy.ndimage import center_of_mass
+
+    from dipy.align import _moments
+    from dipy.align.imaffine import _center_of_mass
+
+    image = np.arange(120, dtype=np.float32).reshape(4, 5, 6)
+    monkeypatch.setattr(_moments, "_REDUCTION", None)
+    assert _moments.center_3d(image, 1) is None
+    assert_array_equal(_center_of_mass(image, 1), center_of_mass(image))
+
+
+def test_moment_overflow_and_strided_input():
+    from scipy.ndimage import center_of_mass
+
+    from dipy.align._moments import center_3d
+    from dipy.align.imaffine import _center_of_mass
+
+    image = np.full((3, 4, 5), np.finfo(np.float32).max, dtype=np.float32)
+    assert center_3d(image, 1) is None
+    with np.errstate(over="raise"):
+        assert_raises(FloatingPointError, _center_of_mass, image, 1)
+
+    rng = np.random.default_rng(3311)
+    view = rng.normal(size=(47, 49, 51)).astype(np.float32)[::-1, :, ::2]
+    assert_array_equal(_center_of_mass(view, 1), center_of_mass(np.array(view)))
+
+
+def test_moment_world_translation():
+    from scipy.ndimage import center_of_mass
+
+    rng = np.random.default_rng(3311)
+    static = rng.random((65, 67, 69), dtype=np.float32)
+    moving = rng.random((67, 69, 71), dtype=np.float32)
+    grid = np.diag([1.5, 2.0, 1.0, 1.0])
+    grid[:3, 3] = [3.0, -1.0, 0.5]
+    expected = np.eye(4)
+    expected[:3, 3] = (grid @ np.r_[center_of_mass(moving), 1])[:3] - np.array(
+        center_of_mass(static)
+    )
+    actual = imaffine.transform_centers_of_mass(
+        static, None, moving, grid, num_threads=2
+    )
+    assert_array_equal(actual.affine, expected)
