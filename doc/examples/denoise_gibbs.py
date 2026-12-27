@@ -44,12 +44,10 @@ t1 = load_nifti_data(t1_denoised_fname)
 axial_slice = 88
 t1_slice = t1[..., axial_slice]
 
-fig = plt.figure(figsize=(15, 4))
-fig.subplots_adjust(wspace=0.2)
+fig = plt.figure(figsize=(8, 6), layout="constrained")
 
 t1_slice = np.rot90(t1_slice)
 
-plt.subplot(1, 2, 1)
 plt.imshow(t1_slice, cmap="gray", vmin=100, vmax=400)
 plt.colorbar()
 fig.savefig("structural.png")
@@ -79,14 +77,21 @@ t1_gibbs = abs(np.fft.ifft2(c_crop) / 4)
 t1_unring = gibbs_removal(t1_gibbs, inplace=False)
 
 ###############################################################################
-# Let’s plot the results:
+# Let’s plot the results, zooming in on the brain:
 
-fig1, ax = plt.subplots(1, 3, figsize=(12, 6), subplot_kw={"xticks": [], "yticks": []})
+fig1, ax = plt.subplots(
+    1,
+    3,
+    figsize=(12, 5),
+    layout="constrained",
+    subplot_kw={"xticks": [], "yticks": []},
+)
 
 ax.flat[0].imshow(t1_gibbs, cmap="gray", vmin=100, vmax=400)
 ax.flat[0].annotate(
     "Rings",
-    fontsize=10,
+    fontsize=12,
+    bbox={"facecolor": "black", "pad": 1},
     xy=(81, 70),
     color="red",
     xycoords="data",
@@ -96,7 +101,8 @@ ax.flat[0].annotate(
 )
 ax.flat[0].annotate(
     "Rings",
-    fontsize=10,
+    fontsize=12,
+    bbox={"facecolor": "black", "pad": 1},
     xy=(75, 50),
     color="red",
     xycoords="data",
@@ -108,7 +114,8 @@ ax.flat[0].annotate(
 ax.flat[1].imshow(t1_unring, cmap="gray", vmin=100, vmax=400)
 ax.flat[1].annotate(
     "WM/GM",
-    fontsize=10,
+    fontsize=12,
+    bbox={"facecolor": "black", "pad": 1},
     xy=(75, 50),
     color="green",
     xycoords="data",
@@ -120,7 +127,8 @@ ax.flat[1].annotate(
 ax.flat[2].imshow(t1_unring - t1_gibbs, cmap="gray", vmin=0, vmax=10)
 ax.flat[2].annotate(
     "Rings",
-    fontsize=10,
+    fontsize=12,
+    bbox={"facecolor": "black", "pad": 1},
     xy=(81, 70),
     color="red",
     xycoords="data",
@@ -130,7 +138,8 @@ ax.flat[2].annotate(
 )
 ax.flat[2].annotate(
     "Rings",
-    fontsize=10,
+    fontsize=12,
+    bbox={"facecolor": "black", "pad": 1},
     xy=(75, 50),
     color="red",
     xycoords="data",
@@ -138,6 +147,9 @@ ax.flat[2].annotate(
     textcoords="offset points",
     arrowprops={"arrowstyle": "->", "color": "red"},
 )
+for axis in ax.flat:
+    axis.set(xlim=(26, 102), ylim=(108, 19))
+
 plt.show()
 fig1.savefig("Gibbs_suppression_structural.png")
 
@@ -195,7 +207,13 @@ data_corrected = gibbs_removal(data_slices, slice_axis=2, num_processes=-1)
 #
 # Below we plot the results for an image acquired with b-value=0:
 
-fig2, ax = plt.subplots(1, 3, figsize=(12, 6), subplot_kw={"xticks": [], "yticks": []})
+fig2, ax = plt.subplots(
+    1,
+    3,
+    figsize=(12, 4.5),
+    layout="constrained",
+    subplot_kw={"xticks": [], "yticks": []},
+)
 
 ax.flat[0].imshow(
     data_slices[:, :, 0, 0].T, cmap="gray", origin="lower", vmin=0, vmax=10000
@@ -257,13 +275,20 @@ MSKgib = dki_fit.msk
 ###############################################################################
 # Let's plot the results
 
-fig3, ax = plt.subplots(1, 3, figsize=(12, 12), subplot_kw={"xticks": [], "yticks": []})
+fig3, ax = plt.subplots(
+    1,
+    3,
+    figsize=(12, 4.5),
+    layout="constrained",
+    subplot_kw={"xticks": [], "yticks": []},
+)
 
 ax.flat[0].imshow(MSKini[:, :, 0].T, cmap="gray", origin="lower", vmin=0, vmax=1.5)
 ax.flat[0].set_title("MSK (uncorrected)")
 ax.flat[0].annotate(
     "Rings",
     fontsize=12,
+    bbox={"facecolor": "black", "pad": 1},
     xy=(59, 63),
     color="red",
     xycoords="data",
@@ -282,10 +307,11 @@ ax.flat[2].imshow(
     vmin=-0.2,
     vmax=0.2,
 )
-ax.flat[2].set_title("MSK (uncorrected - corrected")
+ax.flat[2].set_title("MSK (corrected - uncorrected)")
 ax.flat[2].annotate(
     "Rings",
     fontsize=12,
+    bbox={"facecolor": "black", "pad": 1},
     xy=(59, 63),
     color="red",
     xycoords="data",
