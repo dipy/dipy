@@ -9,6 +9,8 @@ import pytest
 import trx.trx_file_memmap as tmm
 
 from dipy.data import get_fnames
+import dipy.io
+from dipy.io.stateful_surface import StatefulSurface
 from dipy.io.streamline import load_tractogram
 from dipy.io.surface import load_surface
 from dipy.io.utils import (
@@ -257,6 +259,25 @@ def test_reference_header_info_identical():
     assert_array_equal(dimensions_1, dimensions_3)
     assert_allclose(voxel_sizes_1, voxel_sizes_3)
     assert voxel_order_1 == voxel_order_3
+
+
+def test_reference_surface_without_tractogram_import(monkeypatch):
+    monkeypatch.delattr(dipy.io, "stateful_tractogram", raising=False)
+    img = nib.Nifti1Image(np.zeros((5, 5, 5), dtype=np.uint8), np.eye(4))
+    sfs = StatefulSurface(np.eye(3), np.array([[0, 1, 2]]), img, space=Space.RASMM)
+
+    affine, dimensions, voxel_sizes, voxel_order = get_reference_info(sfs)
+    assert_allclose(affine, np.eye(4))
+    assert_array_equal(dimensions, (5, 5, 5))
+    assert_allclose(voxel_sizes, (1.0, 1.0, 1.0))
+    assert voxel_order == "RAS"
+
+
+def test_reference_unsupported_without_stateful_imports(monkeypatch):
+    monkeypatch.delattr(dipy.io, "stateful_tractogram", raising=False)
+    monkeypatch.delattr(dipy.io, "stateful_surface", raising=False)
+    with pytest.raises(TypeError):
+        get_reference_info(object())
 
 
 def test_all_zeros_affine():
