@@ -750,6 +750,12 @@ class DiffeomorphicMap:
             Affine matrix mapping world coordinates to the output coordinate system.
             If None, output is returned in world coordinates.
 
+        Notes
+        -----
+        Points are mapped from the static (domain) space to the moving
+        (codomain) space, the opposite of how :meth:`transform` moves images.
+        To move points along with an image, use :meth:`transform_points_inverse`.
+
         """
         return self._transform_coordinates(
             points, coord2world, world2coord, inverse=self.is_inverse
@@ -777,6 +783,12 @@ class DiffeomorphicMap:
         world2coord : array, shape (dim+1, dim+1), optional
             Affine matrix mapping world coordinates to the output coordinate system.
             If None, output is returned in world coordinates.
+
+        Notes
+        -----
+        Points are mapped from the moving (codomain) space to the static
+        (domain) space, i.e., they move along with images warped by
+        :meth:`transform`.
 
         """
         return self._transform_coordinates(
