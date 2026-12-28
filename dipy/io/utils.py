@@ -11,7 +11,6 @@ from nibabel.streamlines import detect_format
 import numpy as np
 from trx import trx_file_memmap
 
-import dipy
 from dipy.utils.deprecator import warning_for_keywords
 from dipy.utils.logging import logger
 from dipy.utils.optpkg import optional_package
@@ -371,7 +370,8 @@ def get_reference_info(reference):
     Parameters
     ----------
     reference : Nifti or Trk filename, Nifti1Image or TrkFile, Nifti1Header or
-        trk.header (dict), TrxFile or trx.header (dict)
+        trk.header (dict), TrxFile or trx.header (dict), StatefulTractogram, or
+        StatefulSurface
         Reference that provides the spatial attribute.
 
     Returns
@@ -419,10 +419,13 @@ def get_reference_info(reference):
     elif isinstance(reference, dict) and "NB_VERTICES" in reference:
         header = reference
         is_trx = True
-    elif isinstance(reference, dipy.io.stateful_tractogram.StatefulTractogram):
-        is_sft = True
-    elif isinstance(reference, dipy.io.stateful_surface.StatefulSurface):
-        is_sft = True
+    else:
+        # Imported here because both modules import from this one.
+        from dipy.io.stateful_surface import StatefulSurface
+        from dipy.io.stateful_tractogram import StatefulTractogram
+
+        if isinstance(reference, (StatefulTractogram, StatefulSurface)):
+            is_sft = True
 
     if is_nifti:
         affine = header.get_best_affine()
