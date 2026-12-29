@@ -6,7 +6,7 @@ from warnings import warn
 
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
-from scipy.linalg import solve
+from scipy.linalg import LinAlgError, lstsq, solve
 from tqdm import tqdm
 
 from dipy.stats.sketching import count_sketch
@@ -161,7 +161,6 @@ def _fit_denoising_models(train, model, alpha):
         One entry per held-out volume, in vol_idx order.
 
     """
-    ridge_alpha = 1e-10 if model.lower() == "ols" else alpha
 
     n_vols, n_patch, n_voxels = train.shape
     if n_vols == 0:
@@ -169,11 +168,38 @@ def _fit_denoising_models(train, model, alpha):
 
     train_flat = train.reshape(n_vols * n_patch, n_voxels)
 
-    row_means = train_flat.mean(axis=1)
+    row_means = train_flat.mean(axis=1, dtype=np.float64)
     train_centered = train_flat - row_means[:, None]
     G_cent = train_centered @ train_centered.T
-    reg = ridge_alpha * np.eye((n_vols - 1) * n_patch, dtype=G_cent.dtype)
+    return _solve_from_gram(G_cent, row_means, n_patch, model, alpha)
 
+
+def _solve_from_gram(G_cent, row_means, n_patch, model, alpha):
+    """Solve every leave-one-out fit from a centered Gram matrix.
+
+    Parameters
+    ----------
+    G_cent : ndarray
+        Gram matrix of the mean-centered patches of all volumes.
+    row_means : ndarray
+        The means that were removed from the patches.
+    n_patch : int
+        Number of voxels in a patch.
+    model : {'ols', 'ridge'}
+        Closed-form linear models only. ``'ols'`` is mapped to
+        ``Ridge(alpha=1e-10)`` to match ``_fit_denoising_model``.
+    alpha : float
+        Regularization parameter for ridge regression.
+
+    Returns
+    -------
+    fits : list of (coef, intercept)
+        One entry per held-out volume, in vol_idx order.
+    """
+
+    ridge_alpha = 1e-10 if model.lower() == "ols" else alpha
+    n_vols = G_cent.shape[0] // n_patch
+    reg = ridge_alpha * np.eye((n_vols - 1) * n_patch, dtype=G_cent.dtype)
     fits = []
     center_offset = n_patch // 2
     for vol_idx in range(n_vols):
@@ -187,11 +213,101 @@ def _fit_denoising_models(train, model, alpha):
         G_xx = G_cent[np.ix_(keep, keep)]
         b = G_cent[keep, target_row]
 
-        coef = solve(G_xx + reg, b, assume_a="pos")
+        try:
+            coef = solve(G_xx + reg, b, assume_a="pos")
+        except LinAlgError:
+            coef = lstsq(G_xx + reg, b)[0]
+
         intercept = row_means[target_row] - row_means[keep] @ coef
         fits.append((coef, float(intercept)))
 
     return fits
+
+
+def _iter_patches(padded, vol_idx, patch_radius, desc):
+    """Iterate over the 3D patches of 4D data in chunks of limited size.
+
+    Parameters
+    ----------
+    padded : ndarray
+        The 4D data, padded with `patch_radius` voxels on each side.
+    vol_idx : ndarray
+        The indices of the volumes to take the patches from.
+    patch_radius : tuple
+        The radius of the local patch to be taken around each voxel (in voxels).
+    desc : str
+        Description for the progress bar.
+
+    Yields
+    ------
+    chunk : tuple
+        Position of the chunk along the first two axes of the unpadded data.
+    patches : ndarray
+        The patches around the voxels of the chunk, one voxel per row.
+    """
+    patch_size = tuple(2 * radius + 1 for radius in patch_radius)
+    n_x, n_y, n_z = (
+        size - 2 * radius for size, radius in zip(padded.shape, patch_radius)
+    )
+    n_features = vol_idx.size * int(np.prod(patch_size))
+    step = max(int(1e8 // (n_z * n_features * 8)), 1)
+
+    for x in tqdm(range(n_x), desc=desc, leave=False):
+        slab = padded[x : x + patch_size[0]][..., vol_idx]
+        windows = sliding_window_view(slab, patch_size, axis=(0, 1, 2))[0]
+        for y in range(0, n_y, step):
+            chunk = slice(y, min(y + step, n_y))
+            patches = np.array(windows[chunk], dtype=np.float64, order="C")
+            yield (x, chunk), patches.reshape(-1, n_features)
+
+
+def _denoise_from_patches(padded, denoised_arr, vol_idx, patch_radius, model, alpha):
+    """Denoise a set of volumes from their 3D patches.
+
+    The patches are read in chunks and are never all in memory: a first pass
+    accumulates their Gram matrix and a second pass predicts the volumes.
+
+    Parameters
+    ----------
+    padded : ndarray
+        The 4D noisy data, padded with `patch_radius` voxels on each side.
+    denoised_arr : ndarray
+        The 4D array where the denoised volumes are written.
+    vol_idx : ndarray
+        The indices of the volumes to denoise.
+    patch_radius : tuple
+        The radius of the local patch to be taken around each voxel (in voxels).
+    model : {'ols', 'ridge'}
+        Closed-form linear models only.
+    alpha : float
+        Regularization parameter for ridge regression.
+    """
+
+    n_vols = vol_idx.size
+    n_patch = int(np.prod([2 * radius + 1 for radius in patch_radius]))
+    n_features = n_vols * n_patch
+    n_voxels = int(np.prod(denoised_arr.shape[:3]))
+
+    gram = np.zeros((n_features, n_features))
+    means = np.zeros(n_features)
+    for _, patches in _iter_patches(padded, vol_idx, patch_radius, "Fitting"):
+        gram += patches.T @ patches
+        means += patches.sum(axis=0)
+    means /= n_voxels
+    gram -= n_voxels * np.outer(means, means)
+
+    coefs = np.zeros((n_features, n_vols))
+    intercepts = np.zeros(n_vols)
+    fits = _solve_from_gram(gram, means, n_patch, model, alpha)
+    for i, (coef, intercept) in enumerate(fits):
+        coefs[np.arange(n_features) // n_patch != i, i] = coef
+        intercepts[i] = intercept
+
+    for chunk, patches in _iter_patches(padded, vol_idx, patch_radius, "Denoising"):
+        denoised = denoised_arr[chunk]
+        denoised[..., vol_idx] = (patches @ coefs + intercepts).reshape(
+            denoised.shape[:2] + (n_vols,)
+        )
 
 
 def vol_denoise(
@@ -386,7 +502,8 @@ def patch2self(
         Threshold for considering volumes as b0.
     out_dtype : str or dtype, optional
         The dtype for the output array. Default: output has the same dtype as
-        the input.
+        the input. Integer outputs are rounded to the nearest integer and
+        clipped to the range of the dtype.
     alpha : float, optional
         Regularization parameter only for ridge regression model.
     verbose : bool, optional
@@ -420,10 +537,22 @@ def patch2self(
 
     """
 
-    out_dtype, tmp_dir, patch_radius = _validate_inputs(
-        data, out_dtype, patch_radius, version, tmp_dir
+    bvals, out_dtype, tmp_dir, patch_radius = _validate_inputs(
+        data, bvals, out_dtype, patch_radius, version, tmp_dir
     )
 
+    if np.sum(bvals > b0_threshold) == 1:
+        raise ValueError(
+            "Patch2Self cannot denoise a single diffusion-weighted volume. "
+            "At least two volumes with bvals > b0_threshold are needed."
+        )
+
+    if version == 3 and any(patch_radius):
+        if not isinstance(model, str) or model.lower() not in ("ols", "ridge"):
+            raise ValueError(
+                "Patch2Self version 3 only supports the 'ols' and 'ridge' models "
+                "when patch_radius is not 0."
+            )
     if version == 1:
         return _patch2self_version1(
             data,
@@ -439,28 +568,48 @@ def patch2self(
             shift_intensity,
             gram=gram,
         )
-    return _patch2self_version3(
-        data,
-        bvals,
-        model,
-        b0_threshold,
-        out_dtype,
-        alpha,
-        verbose,
-        b0_denoising,
-        clip_negative_vals,
-        shift_intensity,
-        tmp_dir,
-    )
+    with tempfile.TemporaryDirectory(
+        dir=tmp_dir, prefix="patch2self_", ignore_cleanup_errors=True
+    ) as work_dir:
+        if any(patch_radius):
+            return _patch2self_version3_patches(
+                data,
+                bvals,
+                patch_radius,
+                model,
+                b0_threshold,
+                out_dtype,
+                alpha,
+                verbose,
+                b0_denoising,
+                clip_negative_vals,
+                shift_intensity,
+                work_dir,
+            )
+        return _patch2self_version3(
+            data,
+            bvals,
+            model,
+            b0_threshold,
+            out_dtype,
+            alpha,
+            verbose,
+            b0_denoising,
+            clip_negative_vals,
+            shift_intensity,
+            work_dir,
+        )
 
 
-def _validate_inputs(data, out_dtype, patch_radius, version, tmp_dir):
+def _validate_inputs(data, bvals, out_dtype, patch_radius, version, tmp_dir):
     """Validate inputs for patch2self function.
 
     Parameters
     ----------
     data : ndarray
         The 4D noisy DWI data to be denoised.
+    bvals : array of shape (N,)
+        Array of the bvals from the DWI acquisition.
     out_dtype : str or dtype
         The dtype for the output array.
     patch_radius : int or array of shape (3,)
@@ -476,9 +625,9 @@ def _validate_inputs(data, out_dtype, patch_radius, version, tmp_dir):
     ------
     ValueError
         If temporary directory is not None for Patch2Self version 1.
-        If the patch_radius is not 0 for Patch2Self version 3.
         If the temporary directory does not exist.
         If the input data is not a 4D array.
+        If the bvals does not have exactly one finite value per volume.
 
     Warns
     -----
@@ -486,6 +635,8 @@ def _validate_inputs(data, out_dtype, patch_radius, version, tmp_dir):
 
     Returns
     -------
+    bvals : ndarray of shape (N,)
+        The b-values for each volume in the input data.
     out_dtype : str or dtype
         The dtype for the output array.
     tmp_dir : str
@@ -515,16 +666,21 @@ def _validate_inputs(data, out_dtype, patch_radius, version, tmp_dir):
         patch_radius = tuple(patch_radius)
     else:
         raise ValueError("patch_radius must be a scalar or a 3-element array.")
-    if patch_radius != (0, 0, 0) and version == 3:
-        raise ValueError(
-            "Patch radius is not supported for Patch2Self version 3. \
-                Please do not set patch_radius."
-        )
 
     if version == 3 and tmp_dir is not None and not Path(tmp_dir).exists():
         raise ValueError("The temporary directory does not exist.")
     if data.ndim != 4:
         raise ValueError("Patch2Self can only denoise on 4D arrays.", data.shape)
+
+    bvals = np.asarray(bvals)
+    if bvals.shape != (data.shape[3],):
+        raise ValueError(
+            f"bvals must have one value per volume: expected shape "
+            f"({data.shape[3]},), got {bvals.shape}."
+        )
+    if not np.all(np.isfinite(bvals)):
+        raise ValueError("bvals must not contain NaN or infinite values.")
+
     if data.shape[3] < 10:
         warn(
             "The input data has less than 10 3D volumes. \
@@ -532,7 +688,7 @@ def _validate_inputs(data, out_dtype, patch_radius, version, tmp_dir):
             stacklevel=2,
         )
 
-    return out_dtype, tmp_dir, patch_radius
+    return bvals, out_dtype, tmp_dir, patch_radius
 
 
 def _patch2self_version1(
@@ -620,8 +776,8 @@ def _patch2self_version1(
     b0_idx = np.argwhere(bvals <= b0_threshold)
     dwi_idx = np.argwhere(bvals > b0_threshold)
 
-    data_b0s = np.squeeze(np.take(data, b0_idx, axis=3))
-    data_dwi = np.squeeze(np.take(data, dwi_idx, axis=3))
+    data_b0s = np.take(data, b0_idx.ravel(), axis=3)
+    data_dwi = np.take(data, dwi_idx.ravel(), axis=3)
 
     # create empty arrays
     denoised_b0s = np.empty(data_b0s.shape, dtype=calc_dtype)
@@ -633,7 +789,7 @@ def _patch2self_version1(
         t1 = time.time()
 
     # if only 1 b0 volume, skip denoising it
-    if data_b0s.ndim == 3 or not b0_denoising:
+    if data_b0s.shape[-1] == 1 or not b0_denoising:
         if verbose:
             logger.info("b0 denoising skipped...")
         denoised_b0s = data_b0s
@@ -660,6 +816,8 @@ def _patch2self_version1(
                 denoised_b0s[..., vol_idx] = (cur_x.T @ coef + intercept).reshape(
                     data_b0s.shape[0], data_b0s.shape[1], data_b0s.shape[2]
                 )
+                if verbose is True:
+                    logger.info(f"Denoised b0 Volume: {vol_idx}")
         else:
             for vol_idx in range(0, data_b0s.shape[3]):
                 b0_model, _ = _fit_denoising_model(
@@ -669,9 +827,9 @@ def _patch2self_version1(
                 denoised_b0s[..., vol_idx] = b0_model.predict(cur_x.T).reshape(
                     data_b0s.shape[0], data_b0s.shape[1], data_b0s.shape[2]
                 )
+                if verbose is True:
+                    logger.info(f"Denoised b0 Volume: {vol_idx}")
 
-        if verbose is True:
-            logger.info(f"Denoised b0 Volume: {vol_idx}")
     # Separate denoising for DWI volumes
     train_dwi = _extract_3d_patches(
         np.pad(
@@ -711,14 +869,8 @@ def _patch2self_version1(
         t2 = time.time()
         logger.info(f"Total time taken for Patch2Self: {t2 - t1:.3f} seconds")
 
-    if data_b0s.ndim == 3:
-        denoised_arr[:, :, :, b0_idx[0][0]] = denoised_b0s
-    else:
-        for i, idx in enumerate(b0_idx):
-            denoised_arr[:, :, :, idx[0]] = np.squeeze(denoised_b0s[..., i])
-
-    for i, idx in enumerate(dwi_idx):
-        denoised_arr[:, :, :, idx[0]] = np.squeeze(denoised_dwi[..., i])
+    denoised_arr[..., b0_idx.ravel()] = denoised_b0s
+    denoised_arr[..., dwi_idx.ravel()] = denoised_dwi
 
     if 1 in original_shape and original_shape[-1] != 1:
         denoised_arr = np.take(denoised_arr, [0], axis=position)
@@ -726,7 +878,7 @@ def _patch2self_version1(
     denoised_arr = _apply_post_processing(
         data, denoised_arr, shift_intensity, clip_negative_vals
     )
-    return np.array(denoised_arr, dtype=out_dtype)
+    return _cast_output(denoised_arr, out_dtype)
 
 
 def _patch2self_version3(
@@ -801,7 +953,7 @@ def _patch2self_version3(
         mode="w+",
         shape=(data.shape[0], data.shape[1], data.shape[2], data.shape[3]),
     )
-    p = data.shape[-1] // 5
+    p = max(data.shape[-1] // 5, 1)
     idx_start = 0
     for z in range(0, data.shape[3], p):
         end_idx = z + p
@@ -865,10 +1017,111 @@ def _patch2self_version3(
     )
     del tmp
     os.unlink(data_dict["data"][0])
-    result = np.array(denoised_arr, dtype=out_dtype)
+    result = _cast_output(denoised_arr, out_dtype)
     del denoised_arr
     os.unlink(denoised_arr_name)
     return result
+
+
+def _patch2self_version3_patches(
+    data,
+    bvals,
+    patch_radius,
+    model,
+    b0_threshold,
+    out_dtype,
+    alpha,
+    verbose,
+    b0_denoising,
+    clip_negative_vals,
+    shift_intensity,
+    tmp_dir,
+):
+    """Patch2Self Denoiser with 3D patches, read in chunks from the disk.
+
+    The models are fitted on all the voxels, without sketching.
+
+    Parameters
+    ----------
+    data : ndarray
+        The 4D noisy DWI data to be denoised.
+    bvals : array of shape (N,)
+        Array of the bvals from the DWI acquisition.
+    patch_radius : tuple of shape (3,)
+        The radius of the local patch to be taken around each voxel (in
+        voxels).
+    model : {'ols', 'ridge'}
+        Closed-form linear models only.
+    b0_threshold : int
+        Threshold for considering volumes as b0.
+    out_dtype : str or dtype
+        The dtype for the output array.
+    alpha : float
+        Regularization parameter only for ridge regression model.
+    verbose : bool
+        Show progress of Patch2Self and time taken.
+    b0_denoising : bool
+        Skips denoising b0 volumes if set to False.
+    clip_negative_vals : bool
+        Sets negative values after denoising to 0 using `np.clip`.
+    shift_intensity : bool
+        Shifts the distribution of intensities per volume to give
+        non-negative values.
+    tmp_dir : str
+        The directory to save the temporary files.
+
+    Returns
+    -------
+    denoised array : ndarray
+        This is the denoised array of the same size as that of the input data.
+    """
+    calc_dtype = np.float64 if data.dtype == np.float64 else np.float32
+    patch_radius = tuple(
+        radius if size > 1 else 0 for size, radius in zip(data.shape, patch_radius)
+    )
+    b0_idx = np.flatnonzero(bvals <= b0_threshold)
+    dwi_idx = np.flatnonzero(bvals > b0_threshold)
+
+    n_voxels = int(np.prod(data.shape[:3]))
+    n_patch = int(np.prod([2 * radius + 1 for radius in patch_radius]))
+    if n_voxels < 10 * n_patch * max(b0_idx.size, dwi_idx.size):
+        warn(
+            "The input data has few voxels for this patch_radius, which can "
+            "make the denoising worse. Consider a smaller patch_radius.",
+            stacklevel=4,
+        )
+
+    padded_shape = [size + 2 * radius for size, radius in zip(data.shape, patch_radius)]
+    padded = np.memmap(
+        Path(tmp_dir) / "padded",
+        dtype=calc_dtype,
+        mode="w+",
+        shape=(*padded_shape, data.shape[3]),
+    )
+    inner = tuple(
+        slice(radius, radius + size) for size, radius in zip(data.shape, patch_radius)
+    )
+    padded[inner] = data
+    denoised_arr = np.memmap(
+        Path(tmp_dir) / "denoised", dtype=calc_dtype, mode="w+", shape=data.shape
+    )
+
+    t1 = time.time()
+    if b0_denoising and b0_idx.size > 1:
+        _denoise_from_patches(padded, denoised_arr, b0_idx, patch_radius, model, alpha)
+    else:
+        if verbose:
+            logger.info("b0 denoising skipped...")
+        denoised_arr[..., b0_idx] = data[..., b0_idx]
+    if dwi_idx.size > 0:
+        _denoise_from_patches(padded, denoised_arr, dwi_idx, patch_radius, model, alpha)
+    if verbose:
+        logger.info(f"Time taken for Patch2Self: {time.time() - t1:.3f} seconds.")
+
+    denoised_arr = _apply_post_processing(
+        data, denoised_arr, shift_intensity, clip_negative_vals
+    )
+    return _cast_output(denoised_arr, out_dtype)
 
 
 def _apply_post_processing(data, denoised_arr, shift_intensity, clip_negative_vals):
@@ -906,3 +1159,28 @@ def _apply_post_processing(data, denoised_arr, shift_intensity, clip_negative_va
         )
         denoised_arr.clip(min=0, out=denoised_arr)
     return denoised_arr
+
+
+def _cast_output(denoised_arr, out_dtype):
+    """Cast the denoised array to the output dtype.
+
+    Parameters
+    ----------
+    denoised_arr : ndarray
+        The denoised array. It is modified in place if `out_dtype` is an
+        integer dtype.
+    out_dtype : str or dtype
+        The dtype for the output array.
+
+    Returns
+    -------
+    ndarray
+        Copy of the denoised array with dtype `out_dtype`. Integer outputs are
+        rounded to the nearest integer and clipped to the range of the dtype.
+
+    """
+    if np.issubdtype(out_dtype, np.integer):
+        info = np.iinfo(out_dtype)
+        np.rint(denoised_arr, out=denoised_arr)
+        np.clip(denoised_arr, info.min, info.max, out=denoised_arr)
+    return np.array(denoised_arr, dtype=out_dtype)

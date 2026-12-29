@@ -126,7 +126,7 @@ class DenoiseFlow(Workflow):
         min_volumes=10,
         min_directions=30,
         min_snr=5.0,
-        patch_radius=2,
+        patch_radius=None,
         model="ols",
         ver=3,
         clip_negative_vals=False,
@@ -190,7 +190,7 @@ class DenoiseFlow(Workflow):
             only when ``min_volumes`` and ``min_directions`` are both
             satisfied.
         patch_radius : variable int, optional
-            Radius of the local patch for 'mppca' and 'nlmeans'.
+            Radius of the local patch for 'mppca', 'patch2self' and 'nlmeans'.
         model : string, optional
             Linear model for 'patch2self': 'ols', 'ridge' or 'lasso'.
         ver : int, optional
@@ -282,23 +282,26 @@ class DenoiseFlow(Workflow):
             else:
                 logger.info(f"Using '{chosen}' denoising")
 
+            radius = patch_radius
+            if radius is None:
+                radius = 0 if chosen == "patch2self" else 2
+
             if chosen == "patch2self":
                 if bvals is None:
                     logger.error("'patch2self' requires a b-values file.")
                     sys.exit(1)
-                extra_args = {"patch_radius": patch_radius} if ver == 1 else {}
                 denoised_data = patch2self(
                     data,
                     bvals,
+                    patch_radius=radius,
                     model=model,
                     b0_threshold=b0_threshold,
                     clip_negative_vals=clip_negative_vals,
                     version=ver,
-                    **extra_args,
                 )
             elif chosen == "mppca":
                 denoised_data = mppca(
-                    data, mask=mask, patch_radius=patch_radius, num_threads=num_threads
+                    data, mask=mask, patch_radius=radius, num_threads=num_threads
                 )
             else:
                 sigma_used = sigma
@@ -310,7 +313,7 @@ class DenoiseFlow(Workflow):
                     data,
                     sigma=sigma_used,
                     mask=mask,
-                    patch_radius=patch_radius,
+                    patch_radius=radius,
                     block_radius=block_radius,
                     rician=rician,
                     num_threads=num_threads,
@@ -409,10 +412,10 @@ class Patch2SelfFlow(Workflow):
                 logger.info(f"Denoising {fpath}")
                 data, affine, image = load_nifti(fpath, return_img=True)
                 bvals = np.loadtxt(bvalpath)
-                extra_args = {"patch_radius": patch_radius} if ver == 1 else {}
                 denoised_data = patch2self(
                     data,
                     bvals,
+                    patch_radius=patch_radius,
                     model=model,
                     b0_threshold=b0_threshold,
                     alpha=alpha,
@@ -421,7 +424,6 @@ class Patch2SelfFlow(Workflow):
                     clip_negative_vals=clip_negative_vals,
                     shift_intensity=shift_intensity,
                     version=ver,
-                    **extra_args,
                 )
                 save_nifti(odenoised, denoised_data, affine, hdr=image.header)
 

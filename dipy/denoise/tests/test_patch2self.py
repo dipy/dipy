@@ -243,12 +243,12 @@ def test_validate_patch_radius_and_version():
             "tmp_dir": None,
             "expect_fail": False,
         },
-        {"patch_radius": 1, "version": 3, "tmp_dir": None, "expect_fail": True},
+        {"patch_radius": 1, "version": 3, "tmp_dir": None, "expect_fail": False},
         {
             "patch_radius": (1, 1, 1),
             "version": 3,
             "tmp_dir": None,
-            "expect_fail": True,
+            "expect_fail": False,
         },
         {
             "patch_radius": (0, 0, 0),
@@ -589,3 +589,180 @@ def test_patch2self_v1_custom_estimator_matches_reference(copy_X):
         clip_negative_vals=False,
     )
     assert_allclose(out, expected, rtol=0, atol=1e-6)
+
+
+@needs_sklearn
+def test_patch2self_v1_gram_handles_identical_volumes():
+    from sklearn.linear_model import LinearRegression
+
+    rng = np.random.default_rng(2026)
+    data, bvals = _offset_volumes(rng)
+    data[..., 5] = data[..., 6]
+    expected = _leave_one_volume_out_reference(data, bvals, LinearRegression)
+
+    out = p2s.patch2self(
+        data.astype(np.float32),
+        bvals,
+        model="ols",
+        version=1,
+        out_dtype=np.float64,
+        shift_intensity=False,
+    )
+    assert_allclose(out, expected, rtol=0, atol=1e-2)
+
+
+@needs_sklearn
+@pytest.mark.parametrize("version", [1, 3])
+@pytest.mark.parametrize(
+    "bad_bvals",
+    [
+        np.zeros(11),
+        np.zeros(13),
+        np.zeros((12, 1)),
+        np.append(np.zeros(11), np.nan),
+    ],
+    ids=["too_short", "too_long", "2d", "nan"],
+)
+def test_patch2self_rejects_invalid_bvals(version, bad_bvals):
+    data = np.random.default_rng(2026).random((5, 5, 5, 12))
+
+    with pytest.raises(ValueError, match="bvals must"):
+        p2s.patch2self(data, bad_bvals, version=version)
+
+
+@needs_sklearn
+@pytest.mark.parametrize("version", [1, 3])
+def test_patch2self_accepts_bvals_list(version):
+    data = np.random.default_rng(2026).random((5, 5, 5, 12))
+    bvals = [0] * 2 + [1000] * 10
+
+    out = p2s.patch2self(data, bvals, version=version)
+    assert_equal(out.shape, data.shape)
+
+
+@needs_sklearn
+@pytest.mark.parametrize("model", ["ols", "invalid"])
+def test_patch2self_v3_removes_temp_files(tmp_path, model):
+    data = np.random.default_rng(2026).random((5, 5, 5, 12))
+    bvals = np.concatenate([np.zeros(2), np.full(10, 1000.0)])
+
+    if model == "invalid":
+        with pytest.raises(ValueError, match="Invalid model string"):
+            p2s.patch2self(data, bvals, model=model, version=3, tmp_dir=tmp_path)
+    else:
+        p2s.patch2self(data, bvals, model=model, version=3, tmp_dir=tmp_path)
+
+    assert_equal(list(tmp_path.iterdir()), [])
+
+
+@needs_sklearn
+@pytest.mark.parametrize("version", [1, 3])
+def test_patch2self_rounds_integer_output(version):
+    rng = np.random.default_rng(2026)
+    data = (100 + 20 * rng.standard_normal((6, 6, 6, 12))).astype(np.int16)
+    bvals = np.concatenate([np.zeros(2), np.full(10, 1000.0)])
+
+    np.random.seed(2026)
+    out_float = p2s.patch2self(data, bvals, version=version, out_dtype=np.float64)
+    np.random.seed(2026)
+    out_int = p2s.patch2self(data, bvals, version=version)
+
+    assert_equal(out_int.dtype, np.int16)
+    assert_equal(out_int, np.rint(out_float))
+
+
+def test_cast_output_rounds_and_clips_integers():
+    arr = np.array([-3.2, 0.4, 0.6, 254.6, 300.0])
+
+    assert_equal(p2s._cast_output(arr.copy(), np.uint8), [0, 0, 1, 255, 255])
+    assert_equal(p2s._cast_output(arr.copy(), "int16"), [-3, 0, 1, 255, 300])
+    assert_equal(p2s._cast_output(arr.copy(), np.float64), arr)
+
+
+@needs_sklearn
+@pytest.mark.parametrize("gram", [True, False])
+def test_patch2self_v1_verbose_without_b0s(gram):
+    data = np.random.default_rng(2026).random((5, 5, 5, 12))
+    bvals = np.full(12, 1000.0)
+
+    out = p2s.patch2self(data, bvals, version=1, gram=gram, verbose=True)
+    assert_equal(out.shape, data.shape)
+
+
+@needs_sklearn
+@pytest.mark.filterwarnings("ignore:The input data has less than 10")
+@pytest.mark.parametrize("version", [1, 3])
+@pytest.mark.parametrize(
+    "shape", [(5, 5, 5, 4), (2, 2, 2, 12), (16, 1, 1, 12), (1, 1, 16, 12)]
+)
+def test_patch2self_small_and_flat_shapes(version, shape):
+    data = np.random.default_rng(2026).random(shape)
+    bvals = np.concatenate([[0.0], np.full(shape[-1] - 1, 1000.0)])
+
+    out = p2s.patch2self(data, bvals, version=version)
+    assert_equal(out.shape, data.shape)
+    assert np.all(np.isfinite(out))
+
+
+@needs_sklearn
+@pytest.mark.parametrize("version", [1, 3])
+def test_patch2self_rejects_single_dwi_volume(version):
+    data = np.random.default_rng(2026).random((5, 5, 5, 12))
+    bvals = np.concatenate([np.zeros(11), [1000.0]])
+
+    with pytest.raises(ValueError, match="single diffusion-weighted volume"):
+        p2s.patch2self(data, bvals, version=version)
+
+
+@needs_sklearn
+@pytest.mark.parametrize("model", ["ols", "ridge"])
+@pytest.mark.parametrize("patch_radius", [1, (1, 0, 1)])
+@pytest.mark.parametrize("b0_denoising", [True, False])
+@pytest.mark.parametrize("shift_intensity", [True, False])
+def test_patch2self_v3_patches_match_v1(
+    tmp_path, model, patch_radius, b0_denoising, shift_intensity
+):
+    rng = np.random.default_rng(2026)
+    signal = rng.uniform(50, 100, (17, 15, 13, 1)) * np.linspace(1, 0.4, 10)
+    data = signal + 5 * rng.standard_normal(signal.shape)
+    bvals = np.concatenate([np.zeros(3), np.full(7, 1000.0)])
+    kwargs = {
+        "patch_radius": patch_radius,
+        "model": model,
+        "b0_denoising": b0_denoising,
+        "shift_intensity": shift_intensity,
+    }
+
+    expected = p2s.patch2self(data, bvals, version=1, **kwargs)
+    out = p2s.patch2self(data, bvals, version=3, tmp_dir=tmp_path, **kwargs)
+    assert_allclose(out, expected, rtol=0, atol=1e-6)
+    assert_equal(list(tmp_path.iterdir()), [])
+
+
+@needs_sklearn
+def test_patch2self_v3_patches_single_slice():
+    data = np.random.default_rng(2026).random((20, 20, 1, 12))
+    bvals = np.full(12, 1000.0)
+
+    out = p2s.patch2self(data, bvals, version=3, patch_radius=1)
+    expected = p2s.patch2self(data, bvals, version=3, patch_radius=(1, 1, 0))
+    assert_equal(out, expected)
+
+
+@needs_sklearn
+def test_patch2self_v3_patches_reject_other_models():
+    data = np.random.default_rng(2026).random((5, 5, 5, 12))
+    bvals = np.full(12, 1000.0)
+
+    for model in ("lasso", sklearn.linear_model.LinearRegression()):
+        with pytest.raises(ValueError, match="only supports the 'ols' and 'ridge'"):
+            p2s.patch2self(data, bvals, version=3, model=model, patch_radius=1)
+
+
+@needs_sklearn
+def test_patch2self_v3_patches_warn_few_voxels():
+    data = np.random.default_rng(2026).random((5, 5, 5, 12))
+    bvals = np.full(12, 1000.0)
+
+    with pytest.warns(UserWarning, match="few voxels for this patch_radius"):
+        p2s.patch2self(data, bvals, version=3, patch_radius=1)
