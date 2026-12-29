@@ -1463,3 +1463,19 @@ def test_cholesky_jacobian():
         rtol=1e-6,
         atol=1e-7,
     )
+
+def test_wls_s0_volume():
+    g = np.random.default_rng(42).normal(size=(12, 3))
+    g /= np.linalg.norm(g, axis=1)[:, None]
+    x, y, z = np.vstack(([0, 0, 0], g)).T
+    design = -np.column_stack(
+        (x * x, 2 * x * y, y * y, 2 * x * z, 2 * y * z, z * z, np.ones(len(x)))
+    )
+    design[:, :6] *= 1000
+    expected = np.arange(100, 124.0).reshape(2, 3, 4, 1)
+    signal = np.exp(design[:, :6] @ [0.0015, 0, 0.0005, 0, 0, 0.0003])
+    for step in (5, 10000):
+        (_, s0), _ = wls_fit_tensor(
+            design, expected * signal, step=step, return_S0_hat=True
+        )
+        np.testing.assert_allclose(s0, expected, rtol=1e-10)

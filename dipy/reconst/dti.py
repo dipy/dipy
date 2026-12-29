@@ -1584,6 +1584,14 @@ def wls_fit_tensor(
         Associated eigenvectors from eigen decomposition of the tensor.
         Eigenvectors are columnar (e.g. eigvecs[:,j] is associated with
         eigvals[j])
+    S0_hat : scalar or ndarray, optional
+        When \`\`return_S0_hat=True\`\` and \`\`return_lower_triangular=False\`\`,
+        the first result is a pair of tensor parameters and estimated
+        baseline signal. For a single signal of shape \`\`(g,)\`\`, the estimate
+        is scalar. For \`\`(N, g)\`\` data it has shape \`\`(N,)\`\` when fitted in
+        one call and \`\`(N, 1)\`\` when split across chunks. For data with two
+        or more spatial axes the shape is \`\`data.shape[:-1] + (1,)\`\`
+        in both cases.
     leverages : array (g)
         Leverages of the fitting problem (if return_leverages is True)
 
@@ -1655,7 +1663,9 @@ def wls_fit_tensor(
     if return_S0_hat:
         return (
             eig_from_lo_tri(fit_result, min_diffusivity=tol / -design_matrix.min()),
-            np.exp(-fit_result[:, -1]),
+            np.exp(-fit_result[..., -1:])
+            if fit_result.ndim > 2
+            else np.exp(-fit_result[..., -1]),
         ), leverages
     else:
         return eig_from_lo_tri(
