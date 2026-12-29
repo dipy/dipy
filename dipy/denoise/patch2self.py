@@ -2,6 +2,7 @@ import os
 from pathlib import Path
 import tempfile
 import time
+import traceback
 from warnings import warn
 
 import numpy as np
@@ -571,11 +572,25 @@ def patch2self(
     with tempfile.TemporaryDirectory(
         dir=tmp_dir, prefix="patch2self_", ignore_cleanup_errors=True
     ) as work_dir:
-        if any(patch_radius):
-            return _patch2self_version3_patches(
+        try:
+            if any(patch_radius):
+                return _patch2self_version3_patches(
+                    data,
+                    bvals,
+                    patch_radius,
+                    model,
+                    b0_threshold,
+                    out_dtype,
+                    alpha,
+                    verbose,
+                    b0_denoising,
+                    clip_negative_vals,
+                    shift_intensity,
+                    work_dir,
+                )
+            return _patch2self_version3(
                 data,
                 bvals,
-                patch_radius,
                 model,
                 b0_threshold,
                 out_dtype,
@@ -586,19 +601,9 @@ def patch2self(
                 shift_intensity,
                 work_dir,
             )
-        return _patch2self_version3(
-            data,
-            bvals,
-            model,
-            b0_threshold,
-            out_dtype,
-            alpha,
-            verbose,
-            b0_denoising,
-            clip_negative_vals,
-            shift_intensity,
-            work_dir,
-        )
+        except BaseException as error:
+            traceback.clear_frames(error.__traceback__)
+            raise
 
 
 def _validate_inputs(data, bvals, out_dtype, patch_radius, version, tmp_dir):

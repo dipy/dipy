@@ -214,6 +214,7 @@ def test_phantom(rng=None):
 
 
 @needs_sklearn
+@pytest.mark.filterwarnings("ignore:.*few voxels for this patch_radius:UserWarning")
 def test_validate_patch_radius_and_version():
     data = np.random.rand(5, 5, 5, 10)
     bvals = np.zeros(10)
@@ -740,6 +741,7 @@ def test_patch2self_v3_patches_match_v1(
 
 
 @needs_sklearn
+@pytest.mark.filterwarnings("ignore:.*few voxels for this patch_radius:UserWarning")
 def test_patch2self_v3_patches_single_slice():
     data = np.random.default_rng(2026).random((20, 20, 1, 12))
     bvals = np.full(12, 1000.0)

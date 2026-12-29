@@ -427,6 +427,7 @@ def test_mppca_flow_mask_count_mismatch(tmp_path, rng=None):
 
 
 @needs_sklearn
+@pytest.mark.filterwarnings("ignore:.*few voxels for this patch_radius:UserWarning")
 @pytest.mark.parametrize("ver", [1, 3])
 def test_patch2self_flows_use_patch_radius(tmp_path, ver):
     data_path, fbvals, _ = get_fnames()
