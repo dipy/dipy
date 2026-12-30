@@ -539,7 +539,6 @@ class IvimModelVP(ReconstModel):
         bounds : tuple of arrays with 3 elements, optional
             Lower and upper bounds of f, D_star and D, in this order. Unlike in
             `IvimModelTRR`, S0 is not one of the bounded parameters.
-            default : ([0., 0., 0.], [.2, 1., 1.])
 
         maxiter: int, optional
             Maximum number of iterations for the Differential Evolution in
