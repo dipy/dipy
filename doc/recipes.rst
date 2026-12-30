@@ -54,6 +54,28 @@ answer it yourself and contribute to the documentation!
         save_nifti(otensor, data, affine, image.header)
 
 
+.. dropdown:: How do I use FSL b-vectors in DIPY?
+   :animate: fade-in-slide-down
+
+   Available with DIPY 1.13.0+
+
+   DIPY expects the b-vectors in the voxel frame. FSL flips their first axis if the
+   determinant of the image affine is positive, see the `FSL FAQ
+   <https://fsl.fmrib.ox.ac.uk/fsl/docs/diffusion/faq.html>`_.
+   Tools such as MRtrix3 also export b-vectors in this convention. Reorient them
+   before creating the gradient table:
+
+   .. code-block:: Python
+
+        from dipy.core.gradients import gradient_table, reorient_fsl_bvecs
+        from dipy.io.gradients import read_bvals_bvecs
+        from dipy.io.image import load_nifti
+
+        data, affine = load_nifti('my_dwi.nii.gz')
+        bvals, bvecs = read_bvals_bvecs('my_dwi.bval', 'my_dwi.bvec')
+        gtab = gradient_table(bvals, bvecs=reorient_fsl_bvecs(bvecs, affine))
+
+
 .. dropdown:: How do I save/read the output fields from the Symmetric Diffeomorphic Registration?
    :animate: fade-in-slide-down
 

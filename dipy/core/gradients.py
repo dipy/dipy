@@ -1306,6 +1306,38 @@ def reorient_on_axis(bvecs, current_ornt, new_ornt, *, axis=0):
     return output
 
 
+def reorient_fsl_bvecs(bvecs, affine):
+    """Reorient b-vectors from the FSL convention to the voxel frame.
+
+    FSL flips the first axis of the b-vectors if the determinant of the image
+    affine is positive (neurological storage order), whereas DIPY expects them
+    in the voxel frame. Applying the function twice returns the input, so it
+    also converts b-vectors from the voxel frame to the FSL convention.
+
+    Parameters
+    ----------
+    bvecs : ndarray (N, 3)
+        B-vectors in the FSL convention.
+    affine : ndarray (4, 4)
+        Voxel-to-world affine of the diffusion image.
+
+    Returns
+    -------
+    bvecs : ndarray (N, 3)
+        B-vectors in the voxel frame.
+    """
+    bvecs = np.array(bvecs)
+    affine = np.asarray(affine)
+    if bvecs.ndim != 2 or bvecs.shape[1] != 3:
+        raise ValueError("bvecs must be a (N, 3) array")
+    if affine.shape != (4, 4):
+        raise ValueError("affine must be a (4, 4) array")
+
+    if np.linalg.det(affine[:3, :3]) > 0:
+        bvecs[:, 0] *= -1
+    return bvecs
+
+
 def get_orientation_from_affine(affine):
     """Get the orientation of the affine transformation matrix.
 

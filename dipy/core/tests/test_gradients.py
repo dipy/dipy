@@ -4,7 +4,7 @@ import numpy as np
 import numpy.testing as npt
 import pytest
 
-from dipy.core.geometry import vec2vec_rotmat, vector_norm
+from dipy.core.geometry import euler_matrix, vec2vec_rotmat, vector_norm
 from dipy.core.gradients import (
     WATER_GYROMAGNETIC_RATIO,
     GradientTable,
@@ -27,6 +27,7 @@ from dipy.core.gradients import (
     orientation_to_string,
     params_to_btens,
     reorient_bvecs,
+    reorient_fsl_bvecs,
     reorient_vectors,
     round_bvals,
     unique_bvals_magnitude,
@@ -891,6 +892,32 @@ def test_reorient_vectors():
         result = bvec[:, [1, 0, 2]] * [-1, 1, 1]
         npt.assert_array_equal(reorient_vectors(bvec, "asr", "iar", axis=1), result)
     bvec = np.arange(12).reshape((3, 4))
+
+
+@set_random_number_generator()
+def test_reorient_fsl_bvecs(rng):
+    rot = euler_matrix(*rng.uniform(-np.pi, np.pi, 3))
+    las = rot @ np.diag([-1.5, 1.5, 3.0, 1.0])
+    ras = las @ np.diag([-1.0, 1.0, 1.0, 1.0])
+    fsl_bvecs = np.vstack([np.full(3, np.nan), generate_bvecs(10, iters=10, rng=rng)])
+    original = fsl_bvecs.copy()
+
+    # The same scan stored in LAS or RAS order has the same FSL b-vectors, so
+    # they must point in the same world directions once reoriented.
+    world = [
+        reorient_fsl_bvecs(fsl_bvecs, aff) @ (aff[:3, :3] / [1.5, 1.5, 3.0]).T
+        for aff in (las, ras)
+    ]
+    npt.assert_allclose(world[0], world[1], atol=1e-12)
+    npt.assert_array_equal(reorient_fsl_bvecs(fsl_bvecs, las), original)
+    npt.assert_array_equal(fsl_bvecs, original)
+    npt.assert_array_equal(
+        reorient_fsl_bvecs(fsl_bvecs.tolist(), ras.tolist()),
+        reorient_fsl_bvecs(fsl_bvecs, ras),
+    )
+
+    npt.assert_raises(ValueError, reorient_fsl_bvecs, fsl_bvecs.T, ras)
+    npt.assert_raises(ValueError, reorient_fsl_bvecs, fsl_bvecs, ras[:3, :3])
 
 
 def test_affine_input_change():
