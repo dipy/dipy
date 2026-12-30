@@ -1,3 +1,5 @@
+import warnings
+
 import numpy as np
 import numpy.linalg as npl
 from scipy.ndimage import gaussian_filter
@@ -368,6 +370,12 @@ class IsotropicScaleSpace(ScaleSpace):
             if True, all smoothed images will be zero at all voxels that are
             zero in the input image. The default is False.
 
+        Notes
+        -----
+        Level 0 is always the input image at full resolution. It is smoothed
+        with the last sigma (``sigmas[-1]``), and the last factor is not used
+        for downsampling. A warning is issued when ``factors[-1]`` is not 1.
+
         """
         self.dim = len(image.shape)
         self.num_levels = len(factors)
@@ -377,10 +385,22 @@ class IsotropicScaleSpace(ScaleSpace):
         if mask0:
             mask = np.asarray(image > 0, dtype=np.int32)
 
+        # Level 0 is always full resolution. Smooth it with the last sigma
+        # so that the last sigma is applied, not silently dropped.
+        if factors[self.num_levels - 1] != 1:
+            warnings.warn(
+                "The last factor is not 1: level 0 is always full resolution "
+                "and the last factor is not used for downsampling.",
+                UserWarning,
+                stacklevel=2,
+            )
+        base_sigma = sigmas[self.num_levels - 1]
+        base = image.astype(np.float64)
+        if base_sigma > 0:
+            base = gaussian_filter(base, base_sigma)
+
         # Normalize input image to [0,1]
-        img = (image.astype(np.float64) - np.min(image)) / (
-            np.max(image) - np.min(image)
-        )
+        img = (base - np.min(base)) / (np.max(base) - np.min(base))
         if mask0:
             img *= mask
 

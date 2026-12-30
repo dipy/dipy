@@ -1,3 +1,5 @@
+import warnings
+
 import numpy as np
 from numpy.testing import assert_array_almost_equal, assert_array_equal, assert_raises
 import scipy as sp
@@ -87,3 +89,42 @@ def test_scale_space_exceptions(rng=None):
         img = ss.get_image(level)
         z = (img == 0).astype(np.int32)
         assert_array_equal(zeros, z)
+
+
+def test_isotropic_scale_space_last_sigma_applied():
+    # Level 0 is full resolution and must be smoothed with the last sigma,
+    # not left as the raw image.
+    rng = np.random.default_rng(0)
+    image = rng.random((32, 32, 32))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        ss = IsotropicScaleSpace(image, [4, 2], [3, 1])
+
+    expected = sp.ndimage.gaussian_filter(image, 1.0)
+    expected = (expected - expected.min()) / (expected.max() - expected.min())
+    assert_array_almost_equal(ss.get_image(0), expected, decimal=5)
+    assert_array_almost_equal(ss.get_sigmas(0), np.ones(3))
+
+
+def test_isotropic_scale_space_zero_last_sigma_unchanged():
+    # With a last sigma of 0, level 0 stays the normalised raw image.
+    rng = np.random.default_rng(1)
+    image = rng.random((32, 32, 32))
+    ss = IsotropicScaleSpace(image, [4, 2, 1], [3, 1, 0])
+
+    expected = (image - image.min()) / (image.max() - image.min())
+    assert_array_almost_equal(ss.get_image(0), expected, decimal=5)
+
+
+def test_isotropic_scale_space_warns_on_last_factor_not_one():
+    image = np.random.default_rng(2).random((16, 16, 16))
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        IsotropicScaleSpace(image, [4, 2], [3, 1])
+    messages = [str(w.message) for w in record]
+    assert any("last factor is not 1" in m for m in messages)
+
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        IsotropicScaleSpace(image, [4, 2, 1], [3, 1, 0])
+    assert not any("last factor is not 1" in str(w.message) for w in record)
