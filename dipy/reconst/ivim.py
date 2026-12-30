@@ -536,6 +536,10 @@ class IvimModelVP(ReconstModel):
 
         where $S_0$, $f$, $D\*$ and $D$ are the IVIM parameters.
 
+        bounds : tuple of arrays with 3 elements, optional
+            Lower and upper bounds of f, D_star and D, in this order. Unlike in
+            `IvimModelTRR`, S0 is not one of the bounded parameters.
+
         maxiter: int, optional
             Maximum number of iterations for the Differential Evolution in
             SciPy.
@@ -555,6 +559,11 @@ class IvimModelVP(ReconstModel):
         self.yhat_diffusion = np.zeros(self.bvals.shape[0])
         self.exp_phi1 = np.zeros((self.bvals.shape[0], 2))
         self.bounds = bounds or (BOUNDS[0][1:], BOUNDS[1][1:])
+        if any(len(bound) != 3 for bound in self.bounds):
+            raise ValueError(
+                "The VarPro fit takes lower and upper bounds of 3 values each: "
+                "f, D_star and D. S0 is not bounded."
+            )
 
     @multi_voxel_fit
     def fit(self, data, *, bounds_de=None, **kwargs):
@@ -573,12 +582,18 @@ class IvimModelVP(ReconstModel):
         of the algorithm. (see :footcite:p:`Fadnavis2019` and
         :footcite:p:`Farooq2016` for a comparison and a thorough discussion).
 
+        Voxels without a positive signal, such as the background of a masked
+        image, and voxels with non-finite values are not fitted. All their
+        parameters are 0, as for the voxels outside `mask`.
+
         References
         ----------
         .. footbibliography::
 
         """
         data_max = data.max()
+        if data_max <= 0 or not np.all(np.isfinite(data)):
+            return IvimFit(self, np.zeros(4))
         data = data / data_max
         b = self.bvals
 
@@ -603,8 +618,10 @@ class IvimModelVP(ReconstModel):
         f = self.cvx_fit(data, phi)
         x_f = self.x_and_f_to_x_f(x, f)
 
-        # Setting up the bounds for least_squares
+        # Setting up the bounds for least_squares, which raises an error when
+        # the initial values are outside of them
         bounds = self.bounds
+        x_f = np.clip(x_f, bounds[0], bounds[1])
 
         # Optimizer #3: Nonlinear-Least Squares
         res = least_squares(
@@ -724,7 +741,6 @@ class IvimModelVP(ReconstModel):
             cvxpy.sum(f) == 1,
             f[0] >= 0.011,
             f[1] >= 0.011,
-            f[0] <= self.bounds[1][0],
             f[1] <= 0.89,
         ]
 

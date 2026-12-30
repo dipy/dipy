@@ -687,3 +687,56 @@ def test_fit_bounds_de(monkeypatch):
     custom_bounds = np.array([(0.003, 0.02), (10**-5, 0.002)])
     ivim_model_VP.fit(data_single, bounds_de=custom_bounds)
     assert_array_equal(captured["bounds"], custom_bounds)
+
+
+@needs_cvxpy
+@pytest.mark.parametrize(
+    "empty_voxel",
+    [
+        np.zeros(21),
+        np.append(np.zeros(20), -1.0),
+        np.append(np.ones(20), np.nan),
+        np.append(np.ones(20), np.inf),
+    ],
+    ids=["zeros", "no positive value", "nan", "inf"],
+)
+def test_varpro_voxel_without_signal(empty_voxel):
+    """Test that such a voxel gets zeros and the others are still fitted."""
+    data = np.array([data_single, empty_voxel, data_single])
+
+    ivim_fit = ivim_model_VP.fit(data)
+
+    assert_array_equal(ivim_fit.model_params[1], np.zeros(4))
+    assert_array_equal(ivim_fit.predict(gtab)[1], np.zeros(21))
+    for voxel in (0, 2):
+        assert_array_almost_equal(ivim_fit.perfusion_fraction[voxel], f_VP, decimal=2)
+        assert_array_almost_equal(ivim_fit.D_star[voxel], D_star_VP, decimal=4)
+        assert_array_almost_equal(ivim_fit.D[voxel], D_VP, decimal=4)
+
+
+@needs_cvxpy
+@pytest.mark.parametrize(
+    "bounds",
+    [
+        ([0, 0, 0], [0.1, 1, 1]),
+        ([0.15, 0, 0], [0.2, 1, 1]),
+        ([0, 0.011, 0], [0.2, 1, 1]),
+        ([0, 0, 0], [0.2, 1, 0.0008]),
+    ],
+    ids=["f below", "f above", "D_star above", "D below"],
+)
+def test_varpro_bounds_exclude_initial_values(bounds):
+    """Test that the fit starts inside the bounds that the user chose."""
+    model = IvimModel(gtab, fit_method="VarPro", bounds=bounds)
+
+    params = model.fit(data_single).model_params[1:]
+
+    assert np.all(params >= bounds[0])
+    assert np.all(params <= bounds[1])
+
+
+def test_varpro_bounds_shape():
+    """Test that bounds that include S0, as in the TRR fit, are refused."""
+    bounds = ([0, 0, 0, 0], [np.inf, 0.2, 1, 1])
+    with pytest.raises(ValueError, match="f, D_star and D"):
+        IvimModel(gtab, fit_method="VarPro", bounds=bounds)
