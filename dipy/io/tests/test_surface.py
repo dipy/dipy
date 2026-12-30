@@ -23,6 +23,8 @@ TYPES = ["pial", "smoothwm", "orig"]
 SPACES = [Space.RASMM, Space.LPSMM, Space.VOXMM, Space.VOX]
 ORIGINS = [Origin.NIFTI, Origin.TRACKVIS]
 
+pytestmark = pytest.mark.network
+
 
 def setup_module():
     global FILEPATH_DIX, POINTS_DATA, STREAMLINES_DATA

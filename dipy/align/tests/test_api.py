@@ -30,6 +30,8 @@ from dipy.io.streamline import save_tractogram
 from dipy.testing.decorators import set_random_number_generator
 from dipy.tracking.utils import transform_tracking_output
 
+pytestmark = pytest.mark.network
+
 
 def setup_module():
     global \

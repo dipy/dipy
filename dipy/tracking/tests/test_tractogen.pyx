@@ -3,6 +3,7 @@ import warnings
 import nibabel as nib
 import numpy as np
 import numpy.testing as npt
+import pytest
 from scipy.ndimage import binary_erosion
 from scipy.stats import pearsonr
 
@@ -89,6 +90,7 @@ def get_disco_performances(streamlines):
     return r
 
 
+@pytest.mark.network
 def test_tractogram_reproducibility():
     # Test tractogram reproducibility
     params0 = generate_tracking_parameters("prob",
@@ -128,6 +130,7 @@ def test_tractogram_reproducibility():
     npt.assert_(not r1 == r2, msg="Tractograms are identical (different seeds).")
 
 
+@pytest.mark.network
 def test_tracking_max_angle():
     """This tests that the angle between streamline points is always smaller
     then the input `max_angle` parameter.
@@ -164,6 +167,7 @@ def test_tracking_max_angle():
             npt.assert_(np.arccos(min_cos_sim) <= np.deg2rad(max_angle))
 
 
+@pytest.mark.network
 def test_tracking_step_size():
     """This tests that the distance between streamline
     points is equal to the input `step_size` parameter.
@@ -189,6 +193,7 @@ def test_tracking_step_size():
         npt.assert_almost_equal(np.max(dists), step_size)
 
 
+@pytest.mark.network
 def test_return_all():
     """This tests that the number of streamlines equals the number of seeds
     when return_all=True.
@@ -248,6 +253,7 @@ def test_return_all():
     npt.assert_array_less(len(streamlines), len(seeds))
 
 
+@pytest.mark.network
 def test_max_min_length():
     """This tests that the returned streamlines respect the length criterion.
     """
@@ -293,6 +299,7 @@ def test_max_min_length():
     npt.assert_(np.sum(errors) == 0)
 
 
+@pytest.mark.network
 def test_chunk_size():
     """This tests that the chunk size for generate tractogram plays well.
     """
@@ -356,6 +363,7 @@ def test_seed_batches():
     npt.assert_equal(list(seed_batches(np.zeros(4, dtype=int), 10)), [])
 
 
+@pytest.mark.network
 def test_batched_sline_buffer():
     """Streamlines are tracked in batches when their buffer would be large."""
     fnames = get_fnames(name="disco1", include_optional=True)

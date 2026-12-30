@@ -310,6 +310,7 @@ def test_classify_tissue_flow_synthseg(tmp_path, rng=None):
     npt.assert_equal(tissue_data.max() < 60, True)
 
 
+@pytest.mark.network
 @set_random_number_generator()
 def test_brain_mask_flow(tmp_path_factory, rng=None):
     data_path, bval_path, _ = get_fnames(name="small_25")
@@ -397,6 +398,7 @@ def test_brain_mask_flow(tmp_path_factory, rng=None):
         npt.assert_equal(mask_data.max() <= 1, True)
 
 
+@pytest.mark.network
 def test_brain_mask_flow_mindgrab(tmp_path):
     t1_img, ref_img = read_mni_template(version="c", contrast=["T1", "mask"])
     t1, affine = np.asarray(t1_img.dataobj, dtype=np.float32), t1_img.affine

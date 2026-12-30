@@ -25,6 +25,7 @@ def _test_data():
     return data["input"], data["output"]
 
 
+@pytest.mark.network
 def test_default_weights():
     input_arr, target_arr = _test_data()
     deepn4_model = DeepN4(device="cpu")
@@ -33,6 +34,7 @@ def test_default_weights():
     assert_percent_almost_equal(results_arr, target_arr, decimal=2, percent=0.95)
 
 
+@pytest.mark.network
 @pytest.mark.skipif(not have_tf, reason="Requires TensorFlow")
 def test_default_weights_tf():
     input_arr, target_arr = _test_data()
@@ -42,6 +44,7 @@ def test_default_weights_tf():
     assert_percent_almost_equal(results_arr, target_arr, decimal=2, percent=0.95)
 
 
+@pytest.mark.network
 def test_wrong_inputs():
     npt.assert_raises(ValueError, DeepN4, device="webgpu")
     with pytest.warns(DeprecationWarning, match="use_cuda"):
@@ -54,6 +57,7 @@ def test_wrong_inputs():
     )
 
 
+@pytest.mark.network
 @set_random_number_generator()
 def test_pad(rng=None):
     deepn4_model = DeepN4(device="cpu")

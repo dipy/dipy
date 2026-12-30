@@ -19,6 +19,8 @@ ORIGINS = [Origin.NIFTI, Origin.TRACKVIS]
 
 FILEPATH_DIX = None
 
+pytestmark = pytest.mark.network
+
 
 def setup_module():
     global FILEPATH_DIX

@@ -64,6 +64,7 @@ is_big_endian = "big" in sys.byteorder.lower()
 OBLIQUE_LAS = euler_matrix(0.3, -0.2, 0.1) @ np.diag([-2.0, 2.0, 2.0, 1.0])
 
 
+@pytest.mark.network
 def test_io_info(tmp_path, caplog):
     fimg, fbvals, fbvecs = get_fnames(name="small_101D")
     io_info_flow = IoInfoFlow()
@@ -215,6 +216,7 @@ def test_io_info_numeric_has_no_color_encoding(tmp_path, caplog, shape):
     assert dimensions == str(shape)
 
 
+@pytest.mark.network
 def test_io_fetch(tmp_path):
     fetch_flow = FetchFlow()
     fetch_flow.run(["bundle_fa_hcp"])
@@ -444,6 +446,7 @@ def _written_output(flow):
     return fname
 
 
+@pytest.mark.network
 def test_concatenate_flow(tmp_path):
     inputs = _gold_standard_tractograms()
     concatenate_flow = ConcatenateTractogramFlow()
@@ -456,6 +459,7 @@ def test_concatenate_flow(tmp_path):
     )
 
 
+@pytest.mark.network
 def test_concatenate_flow_single_input(tmp_path):
     inputs = _gold_standard_tractograms()[:1]
     concatenate_flow = ConcatenateTractogramFlow()
@@ -465,6 +469,7 @@ def test_concatenate_flow_single_input(tmp_path):
     npt.assert_equal(len(load_tractogram(fname, "same")), _STREAMLINES_EACH)
 
 
+@pytest.mark.network
 @pytest.mark.parametrize("n_inputs", [1, 2])
 def test_concatenate_flow_writes_one_file_per_run(tmp_path, n_inputs):
     out_dir = tmp_path / f"n{n_inputs}"
@@ -482,6 +487,7 @@ def test_concatenate_flow_writes_one_file_per_run(tmp_path, n_inputs):
 needs_polyxios = pytest.mark.skipif(not have_polyxios, reason="Requires polyxios")
 
 
+@pytest.mark.network
 @pytest.mark.parametrize(
     "extension",
     [
@@ -505,6 +511,7 @@ def test_concatenate_flow_every_valid_extension(tmp_path, extension):
     npt.assert_equal(sorted(path.name for path in out_dir.iterdir()), [fname.name])
 
 
+@pytest.mark.network
 @pytest.mark.parametrize("extension", ["TRX", "TrX", "trX"])
 def test_concatenate_flow_extension_is_case_insensitive(tmp_path, extension):
     out_dir = tmp_path / extension
@@ -517,6 +524,7 @@ def test_concatenate_flow_extension_is_case_insensitive(tmp_path, extension):
     )
 
 
+@pytest.mark.network
 @pytest.mark.parametrize("extension", ["nii.gz", ".trx", "", "   ", "txt", "trk.gz"])
 def test_concatenate_flow_rejects_invalid_extensions(tmp_path, extension):
     out_dir = tmp_path / "invalid"
@@ -531,6 +539,7 @@ def test_concatenate_flow_rejects_invalid_extensions(tmp_path, extension):
     assert_true(not out_dir.exists())
 
 
+@pytest.mark.network
 def test_concatenate_flow_default_out_dir(tmp_path):
     inputs = _gold_standard_tractograms()
     with contextlib.chdir(tmp_path):
@@ -546,6 +555,7 @@ def test_concatenate_flow_default_out_dir(tmp_path):
         )
 
 
+@pytest.mark.network
 def test_concatenate_flow_mix_names(tmp_path):
     concatenate_flow = ConcatenateTractogramFlow(mix_names=True)
     concatenate_flow.run(_gold_standard_tractograms(), out_dir=tmp_path)
@@ -555,6 +565,7 @@ def test_concatenate_flow_mix_names(tmp_path):
     assert_true(len(fname.name) > len("concatenated_tractogram.trx"))
 
 
+@pytest.mark.network
 def test_concatenate_flow_custom_out_tractogram(tmp_path):
     concatenate_flow = ConcatenateTractogramFlow()
     concatenate_flow.run(
@@ -563,6 +574,7 @@ def test_concatenate_flow_custom_out_tractogram(tmp_path):
     npt.assert_equal(_written_output(concatenate_flow).name, "merged.trx")
 
 
+@pytest.mark.network
 def test_concatenate_flow_extension(tmp_path):
     inputs = _gold_standard_tractograms()
 
@@ -582,6 +594,7 @@ def test_concatenate_flow_extension(tmp_path):
     )
 
 
+@pytest.mark.network
 def test_concatenate_flow_out_extension_deprecated(tmp_path):
     concatenate_flow = ConcatenateTractogramFlow()
     assert_warns(
@@ -596,6 +609,7 @@ def test_concatenate_flow_out_extension_deprecated(tmp_path):
     )
 
 
+@pytest.mark.network
 def test_concatenate_flow_rejects_both_parameter_names(tmp_path):
     concatenate_flow = ConcatenateTractogramFlow()
     npt.assert_raises(
@@ -608,6 +622,7 @@ def test_concatenate_flow_rejects_both_parameter_names(tmp_path):
     )
 
 
+@pytest.mark.network
 def test_concatenate_flow_overwrite(tmp_path):
     inputs = _gold_standard_tractograms()
 
@@ -625,6 +640,7 @@ def test_concatenate_flow_overwrite(tmp_path):
     )
 
 
+@pytest.mark.network
 @pytest.mark.parametrize("extension", ["trk", "trx"])
 def test_concatenate_flow_overwrite_respects_the_extension(tmp_path, extension):
     other = "trx" if extension == "trk" else "trk"
@@ -643,6 +659,7 @@ def test_concatenate_flow_overwrite_respects_the_extension(tmp_path, extension):
     npt.assert_equal(bystander.read_bytes(), b"leave me alone")
 
 
+@pytest.mark.network
 def test_concatenate_flow_reference_after_trk(tmp_path):
     data_path, _, _ = get_fnames(name="gold_standard_io")
     concatenate_flow = ConcatenateTractogramFlow()
@@ -711,6 +728,7 @@ def test_convert_sh_flow(tmp_path):
     npt.assert_raises(ValueError, ConvertSHFlow().run, filepath_in, legacy=False)
 
 
+@pytest.mark.network
 def test_convert_tractogram_flow(tmp_path):
     data_path, _, _ = get_fnames(name="gold_standard_io")
     input_files = [

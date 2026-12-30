@@ -105,6 +105,7 @@ def track(method, **kwargs):
     npt.assert_array_less(len(streamlines), len(seeds))
 
 
+@pytest.mark.network
 def test_deterministic_tracking():
     with warnings.catch_warnings():
         warnings.filterwarnings(
@@ -116,6 +117,7 @@ def test_deterministic_tracking():
         track(tracker.deterministic_tracking, use_sf=True, use_dirs=True)
 
 
+@pytest.mark.network
 def test_probabilistic_tracking():
     with warnings.catch_warnings():
         warnings.filterwarnings(
@@ -127,6 +129,7 @@ def test_probabilistic_tracking():
         track(tracker.probabilistic_tracking, use_sf=True, use_dirs=True, backend="cpu")
 
 
+@pytest.mark.network
 @pytest.mark.parametrize("backend", list(ACCEL_BACKENDS))
 def test_accel_probabilistic_tracking(backend):
     if not accel_backend_available(backend):
@@ -414,6 +417,7 @@ def test_resolve_is_symmetric():
     )
 
 
+@pytest.mark.network
 def test_ptt_tracking():
     with warnings.catch_warnings():
         warnings.filterwarnings(

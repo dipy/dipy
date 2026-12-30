@@ -26,6 +26,8 @@ EXTENSIONS = ["trk", "tck", "trx", "fib", "vtk", "dpy"]
 SPACES = [Space.RASMM, Space.VOXMM, Space.VOX]
 FILEPATH_DIX, POINTS_DATA, STREAMLINES_DATA = None, None, None
 
+pytestmark = pytest.mark.network
+
 
 def setup_module():
     global FILEPATH_DIX, POINTS_DATA, STREAMLINES_DATA

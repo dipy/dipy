@@ -35,6 +35,13 @@ def pytest_addoption(parser):
     )
 
 
+def pytest_configure(config):
+    config.addinivalue_line(
+        "markers",
+        "network: test that downloads data unless it is already in DIPY_HOME",
+    )
+
+
 def _have_werrors(config):
     """Return True if warnings should be treated as errors."""
     if config.getoption("--warnings-as-errors", False):
@@ -97,6 +104,7 @@ class PyxItem(pytest.Item):
         super().__init__(**kwargs)
         self.mod = mod
         self.test_func = test_func
+        self.own_markers.extend(getattr(test_func, "pytestmark", []))
 
     def runtest(self):
         """Called to execute the test item."""

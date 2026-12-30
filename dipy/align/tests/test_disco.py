@@ -185,6 +185,7 @@ def test_synb0_syn_b0_index_type_error():
         )
 
 
+@pytest.mark.network
 def test_synb0_syn_4d_input(tmp_path):
     """Run full pipeline on a real 4D DWI and T1 of the same subject."""
     # Random volumes do not register to the MNI template, so the synthesized

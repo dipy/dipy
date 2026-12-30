@@ -4,6 +4,7 @@ import warnings
 
 import numpy as np
 import numpy.testing as npt
+import pytest
 
 from dipy.core.sphere import unit_octahedron
 from dipy.data import default_sphere, get_fnames
@@ -21,6 +22,7 @@ from dipy.tracking.stopping_criterion import BinaryStoppingCriterion
 from dipy.tracking.streamline import Streamlines
 
 
+@pytest.mark.network
 def test_ptt_tracking():
     # Test PTT direction getter generate 100 streamlines with more than 1 pts.
     fod_fname, seed_coordinates_fname, _ = get_fnames(name="ptt_minimal_dataset")

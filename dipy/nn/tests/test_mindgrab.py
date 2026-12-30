@@ -139,6 +139,7 @@ def test_meshnet_forward_cpu_wrong_inputs(rng=None):
     )
 
 
+@pytest.mark.network
 def test_read_mindgrab_weights(tmp_path):
     kernels, classifier, bias = mindgrab.read_mindgrab_weights(
         get_fnames(name="mindgrab_weights")
@@ -156,6 +157,7 @@ def test_read_mindgrab_weights(tmp_path):
     npt.assert_raises(ValueError, mindgrab.read_mindgrab_weights, wrong_weights)
 
 
+@pytest.mark.network
 def test_wrong_inputs():
     npt.assert_raises(ValueError, mindgrab.MindGrab, device="tpu")
     model = mindgrab.MindGrab(device="cpu")
@@ -164,6 +166,7 @@ def test_wrong_inputs():
     npt.assert_raises(ValueError, model.predict, np.zeros((5, 5, 5, 5)), np.eye(4))
 
 
+@pytest.mark.network
 def test_device_priority():
     has_webgpu = webgpu_device() is not None
     has_cuda = have_torch and torch.cuda.is_available()
@@ -193,6 +196,7 @@ def test_meshnet():
     npt.assert_equal(tuple(out.shape), (1, 2, 8, 9, 10))
 
 
+@pytest.mark.network
 @pytest.mark.skipif(not have_torch, reason="Requires Torch")
 @set_random_number_generator()
 def test_torch_matches_cpu(rng=None):
@@ -252,6 +256,7 @@ def test_meshnet_forward_webgpu(rng=None):
     )
 
 
+@pytest.mark.network
 @set_random_number_generator()
 def test_mindgrab_webgpu(rng=None):
     model = mindgrab.MindGrab(device="webgpu")

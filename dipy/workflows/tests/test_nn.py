@@ -8,6 +8,7 @@ from dipy.nn.evac import EVACPlus
 from dipy.workflows.nn import BiasFieldCorrectionFlow, EVACPlusFlow, Synb0SynFlow
 
 
+@pytest.mark.network
 def test_evac_plus_flow(tmp_path):
     file_path = get_fnames(name="evac_test_data")
 
@@ -35,6 +36,7 @@ def test_evac_plus_flow(tmp_path):
     npt.assert_array_equal(result_masked_data, masked)
 
 
+@pytest.mark.network
 def test_correct_biasfield_flow(tmp_path):
     # Test with T1 data
     t1_path = get_fnames(name="stanford_t1")
@@ -70,6 +72,7 @@ def test_correct_biasfield_flow(tmp_path):
     npt.assert_raises(SystemExit, bias_flow.run, **args)
 
 
+@pytest.mark.network
 def test_correct_biasfield_flow_use_cuda_deprecated(tmp_path):
     t1_path = get_fnames(name="stanford_t1")
     bias_flow = BiasFieldCorrectionFlow()
@@ -128,6 +131,7 @@ def test_correct_biasfield_flow_with_bias_output(tmp_path):
     assert (tmp_path / bias_field_name).exists()
 
 
+@pytest.mark.network
 def test_synb0_syn_flow(tmp_path):
     fraw, _, _ = get_fnames(name="stanford_hardi")
     dwi, dwi_affine = load_nifti(fraw)

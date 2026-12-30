@@ -22,6 +22,8 @@ BACKENDS = [
     if available
 ]
 
+pytestmark = pytest.mark.network
+
 
 @pytest.mark.skipif(not have_nn, reason="Requires TensorFlow or Torch")
 def test_default_weights(monkeypatch):

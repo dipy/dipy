@@ -2,6 +2,7 @@ import warnings
 
 import numpy as np
 import numpy.testing as npt
+import pytest
 
 from dipy.core.sphere import unit_octahedron
 from dipy.data import default_sphere
@@ -83,6 +84,7 @@ def test_tracker_deterministic():
         npt.assert_equal(status, TrackerStatus.FAIL)
 
 
+@pytest.mark.network
 def test_deterministic_performances():
     # Test deterministic tracker on the DiSCo dataset
     params = generate_tracking_parameters("det",
@@ -155,6 +157,7 @@ def test_tracker_probabilistic():
         npt.assert_equal(status, TrackerStatus.FAIL)
 
 
+@pytest.mark.network
 def test_probabilistic_performances():
     # Test probabilistic tracker on the DiSCo dataset
     params = generate_tracking_parameters("prob",
@@ -228,6 +231,7 @@ def test_tracker_ptt():
         npt.assert_equal(status, TrackerStatus.FAIL)
 
 
+@pytest.mark.network
 def test_ptt_performances():
     # Test ptt tracker on the DiSCo dataset
 

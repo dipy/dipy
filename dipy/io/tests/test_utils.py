@@ -35,6 +35,8 @@ _, have_tables, _ = optional_package("tables")
 
 FILEPATH_DIX = None
 
+pytestmark = pytest.mark.network
+
 
 def setup_module():
     global FILEPATH_DIX

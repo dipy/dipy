@@ -28,6 +28,7 @@ def evac_model():
     return EVACPlus(device="cpu")
 
 
+@pytest.mark.network
 def test_default_weights(evac_model):
     input_arr, output_arr = _test_data()
     npt.assert_equal(evac_model.device, "cpu")
@@ -35,6 +36,7 @@ def test_default_weights(evac_model):
     npt.assert_almost_equal(results_arr, output_arr[0], decimal=2)
 
 
+@pytest.mark.network
 def test_default_weights_batch(evac_model):
     input_arr, output_arr = _test_data()
     fake_affine = np.array([np.eye(4)] * len(input_arr))
@@ -44,6 +46,7 @@ def test_default_weights_batch(evac_model):
     npt.assert_almost_equal(results_arr, output_arr, decimal=2)
 
 
+@pytest.mark.network
 @pytest.mark.skipif(not have_tf, reason="Requires TensorFlow")
 def test_default_weights_tf():
     input_arr, output_arr = _test_data()
@@ -62,6 +65,7 @@ def test_prepare_img():
     npt.assert_array_equal(inputs[0][:, 0], np.moveaxis(image, -1, 0).astype("f4"))
 
 
+@pytest.mark.network
 def test_wrong_inputs():
     npt.assert_raises(ValueError, EVACPlus, device="webgpu")
     with pytest.warns(DeprecationWarning, match="use_cuda"):

@@ -10,6 +10,7 @@ from dipy.utils.tractogram import concatenate_tractogram
 is_big_endian = "big" in sys.byteorder.lower()
 
 
+@pytest.mark.network
 @pytest.mark.skipif(is_big_endian, reason="Little Endian architecture required")
 def test_concatenate():
     filepath_dix, _, _ = get_fnames(name="gold_standard_io")

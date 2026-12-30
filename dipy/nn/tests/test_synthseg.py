@@ -16,6 +16,8 @@ torch, have_torch, _ = optional_package("torch", min_version="2.2.0")
 original_backend = os.environ.get("DIPY_NN_BACKEND")
 synthseg = None
 
+pytestmark = pytest.mark.network
+
 
 def setup_module(module):
     """Set up environment variable for all tests in this module."""

@@ -261,6 +261,11 @@ Then, in the terminal from ``<dipy root>``::
 
     pytest -svv dipy
 
+Some tests download data the first time they run. To leave them out, for example
+when working offline, run::
+
+    pytest -svv -m "not network" dipy
+
 You can also run the examples in ``<dipy root>/doc``.
 
 Documentation

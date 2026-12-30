@@ -18,6 +18,8 @@ with warnings.catch_warnings():
     warnings.filterwarnings("ignore", message=msg, category=DeprecationWarning)
     from dipy.nn.tf import synb0 as tf_synb0
 
+pytestmark = pytest.mark.network
+
 
 def load_test_data():
     file_names = get_fnames(name="synb0_test_data")
