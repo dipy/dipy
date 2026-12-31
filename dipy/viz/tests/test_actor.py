@@ -145,6 +145,7 @@ def test_odf_slicer_all_zero_coefficients_build_empty_group():
         ("L", (1, 0, 0), (0, 0, 1)),
         ("A", (0, -1, 0), (0, 0, 1)),
         ("S", (0, 0, -1), (0, 1, 0)),
+        ("I", (0, 0, 1), (0, 1, 0)),
     ],
 )
 def test_click_gizmo_snaps_camera_to_label_side(label, forward, up):

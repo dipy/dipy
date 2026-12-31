@@ -215,7 +215,7 @@ def gizmo(
     show_manager,
     *,
     screen=0,
-    labels=("L", "R", "P", "A", "S", "I"),
+    labels=("L", "R", "P", "A", "I", "S"),
     size=30,
     thickness=2,
     position=(60, 60),
@@ -229,7 +229,7 @@ def gizmo(
     screen : int
         Index of the screen of ``show_manager`` that hosts the gizmo.
     labels : sequence of str
-        Axis labels for the world directions -X, +X, -Y, +Y, +Z, -Z. The
+        Axis labels for the world directions -X, +X, -Y, +Y, -Z, +Z. The
         defaults are anatomical labels for RAS space.
     size : float
         Gizmo size in pixels.
