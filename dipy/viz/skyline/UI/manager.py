@@ -35,6 +35,13 @@ from dipy.viz.skyline.io import SH_BASES, _validate_sh_basis
 if has_imgui:
     imgui = imgui_bundle.imgui
     icons_fontawesome_6 = imgui_bundle.icons_fontawesome_6
+    # Panels drawn over the 3D view.
+    _OVERLAY_FLAGS = (
+        imgui.WindowFlags_.no_decoration
+        | imgui.WindowFlags_.no_move
+        | imgui.WindowFlags_.no_saved_settings
+        | imgui.WindowFlags_.no_focus_on_appearing
+    )
 
 
 _GROUP_ORDER = ["image", "tractography", "peak", "sh_glyph", "roi", "surface"]
@@ -92,6 +99,44 @@ def _error_dialog_text(messages):
     if len(messages) > len(lines):
         lines.append(f"... and {len(messages) - len(lines)} more, see the log")
     return "\n".join(lines)
+
+
+def _is_shortcut_pressed(key):
+    """Tell whether a key is pressed for the sidebar itself.
+
+    Parameters
+    ----------
+    key : imgui.Key
+        Key of the shortcut.
+
+    Returns
+    -------
+    bool
+        False while the key belongs to a text field or an open popup.
+    """
+    return (
+        imgui.is_key_pressed(key, False)
+        and not imgui.get_io().want_text_input
+        and not imgui.is_popup_open("", imgui.PopupFlags_.any_popup)
+    )
+
+
+def _begin_zone(name, *, height=0.0):
+    """Begin one of the stacked zones of the sidebar.
+
+    Parameters
+    ----------
+    name : str
+        ImGui identifier.
+    height : float, optional
+        Height in pixels; 0 fits the content.
+    """
+    child_flags = imgui.ChildFlags_.always_use_window_padding
+    if height <= 0:
+        child_flags |= imgui.ChildFlags_.auto_resize_y
+    imgui.push_style_var(imgui.StyleVar_.window_padding, (_PADDING, 12.0))
+    imgui.begin_child(name, (0, height), child_flags)
+    imgui.pop_style_var()
 
 
 class UIManager:
@@ -296,7 +341,7 @@ class UIWindow:
         self.request_file_dialog = False
 
     def add(self, name, row_renderer, *, settings_renderer=None, viz_type=None):
-        """Register a layer and select it.
+        """Register a layer, select it and make sure that it is shown.
 
         Parameters
         ----------
@@ -314,8 +359,25 @@ class UIWindow:
         self._sections[name] = (row_renderer, settings_renderer, viz_type)
         if viz_type in _GROUP_LABELS:
             self._group_open[viz_type] = True
+            if not self._group_visible.get(viz_type, True):
+                self._show_only(name, viz_type)
         self.selected_section = name
         self._scroll_to_selection = True
+
+    def _show_only(self, name, viz_type):
+        """Show a hidden group again, with a single layer visible.
+
+        Parameters
+        ----------
+        name : str
+            Layer to show.
+        viz_type : str
+            Type of the layers of the group.
+        """
+        self._group_visible[viz_type] = True
+        for other_name, (row_renderer, _, other_type) in self._sections.items():
+            if other_type == viz_type and other_name != name:
+                row_renderer.__self__._visible = False
 
     def remove(self, name):
         """Drop a layer and select the next one of the list if it was selected.
@@ -392,11 +454,7 @@ class UIWindow:
 
     def render(self):
         """Draw the sidebar, the panels over the 3D view and the dialogs."""
-        if (
-            imgui.is_key_pressed(imgui.Key.tab, False)
-            and not imgui.get_io().want_text_input
-            and not imgui.is_popup_open("", imgui.PopupFlags_.any_popup)
-        ):
+        if _is_shortcut_pressed(imgui.Key.tab):
             self.toggle()
         if self.is_open:
             self._render_sidebar()
@@ -423,6 +481,17 @@ class UIWindow:
             if state == "okay":
                 self._error_messages = []
 
+    def _view_center_x(self):
+        """Return the horizontal center of the 3D view.
+
+        Returns
+        -------
+        float
+            Position in screen pixels, beside the sidebar.
+        """
+        left = self.pos[0] + self.width
+        return left + (imgui.get_io().display_size.x - left) * 0.5
+
     def _render_show_button(self):
         """Draw the button that brings the hidden sidebar back."""
         imgui.set_next_window_pos((self.pos[0] + 12.0, self.pos[1] + 12.0))
@@ -430,11 +499,7 @@ class UIWindow:
         imgui.begin(
             "Show panel",
             None,
-            imgui.WindowFlags_.no_decoration
-            | imgui.WindowFlags_.no_move
-            | imgui.WindowFlags_.no_saved_settings
-            | imgui.WindowFlags_.no_focus_on_appearing
-            | imgui.WindowFlags_.always_auto_resize,
+            _OVERLAY_FLAGS | imgui.WindowFlags_.always_auto_resize,
         )
         imgui.pop_style_var()
         if tool_button(
@@ -478,26 +543,9 @@ class UIWindow:
         )
         imgui.end()
 
-    def _begin_zone(self, name, *, height=0.0):
-        """Begin one of the stacked zones of the sidebar.
-
-        Parameters
-        ----------
-        name : str
-            ImGui identifier.
-        height : float, optional
-            Height in pixels; 0 fits the content.
-        """
-        child_flags = imgui.ChildFlags_.always_use_window_padding
-        if height <= 0:
-            child_flags |= imgui.ChildFlags_.auto_resize_y
-        imgui.push_style_var(imgui.StyleVar_.window_padding, (_PADDING, 12.0))
-        imgui.begin_child(name, (0, height), child_flags)
-        imgui.pop_style_var()
-
     def _render_header(self):
         """Draw the logo, the Open button and the tools."""
-        self._begin_zone("header")
+        _begin_zone("header")
         draw_list = imgui.get_window_draw_list()
         start = imgui.get_cursor_screen_pos()
         width = imgui.get_content_region_avail().x
@@ -697,23 +745,14 @@ class UIWindow:
 
     def _render_welcome(self):
         """Explain over the empty 3D view how to load data."""
-        display = imgui.get_io().display_size
-        left = self.pos[0] + self.width
         imgui.set_next_window_pos(
-            (left + (display.x - left) * 0.5, display.y * 0.46),
+            (self._view_center_x(), imgui.get_io().display_size.y * 0.46),
             imgui.Cond_.always,
             (0.5, 0.5),
         )
         imgui.set_next_window_size((420, 0))
         imgui.push_style_var(imgui.StyleVar_.window_padding, (28.0, 24.0))
-        imgui.begin(
-            "Welcome",
-            None,
-            imgui.WindowFlags_.no_decoration
-            | imgui.WindowFlags_.no_move
-            | imgui.WindowFlags_.no_saved_settings
-            | imgui.WindowFlags_.no_focus_on_appearing,
-        )
+        imgui.begin("Welcome", None, _OVERLAY_FLAGS)
         imgui.pop_style_var()
         imgui.push_font(None, 21.0)
         imgui.text("Open your data")
@@ -737,27 +776,21 @@ class UIWindow:
 
     def _render_drawing_hint(self):
         """Tell how to draw while the camera is paused, and how to stop."""
-        display = imgui.get_io().display_size
-        left = self.pos[0] + self.width
         imgui.set_next_window_pos(
-            (left + (display.x - left) * 0.5, 16.0), imgui.Cond_.always, (0.5, 0.0)
+            (self._view_center_x(), 16.0), imgui.Cond_.always, (0.5, 0.0)
         )
         imgui.push_style_var(imgui.StyleVar_.window_padding, (14.0, 8.0))
         imgui.begin(
             "Drawing ROI",
             None,
-            imgui.WindowFlags_.no_decoration
-            | imgui.WindowFlags_.no_move
-            | imgui.WindowFlags_.no_saved_settings
-            | imgui.WindowFlags_.no_focus_on_appearing
-            | imgui.WindowFlags_.always_auto_resize,
+            _OVERLAY_FLAGS | imgui.WindowFlags_.always_auto_resize,
         )
         imgui.pop_style_var()
         imgui.align_text_to_frame_padding()
         imgui.text("Hold the left mouse button and outline a region on a slice.")
         imgui.same_line(0, 16)
         done = button("Done", shortcut="Esc", width=88.0)
-        if done or imgui.is_key_pressed(imgui.Key.escape):
+        if done or _is_shortcut_pressed(imgui.Key.escape):
             self.toggle_roi_drawing()
         imgui.end()
 
@@ -774,7 +807,7 @@ class UIWindow:
             return
         reference_name, values, bounds, visibility = controls
         has_reference = reference_name is not None
-        self._begin_zone("slices")
+        _begin_zone("slices")
         if not has_reference:
             imgui.push_style_color(imgui.Col_.text, THEME["text_muted"])
             imgui.text_wrapped(
@@ -840,13 +873,10 @@ class UIWindow:
                 if self._render_layer(
                     name, row_renderer, group_visible=is_visible, indent=is_group
                 ):
-                    # Showing one layer of a hidden group shows only that layer.
-                    is_visible = self._group_visible[viz_type] = True
-                    for other_name, other_renderer in items:
-                        if other_name != name:
-                            other_renderer.__self__._visible = False
+                    self._show_only(name, viz_type)
+                    is_visible = True
         imgui.pop_style_var()
-        self._layers_height = imgui.get_cursor_pos_y() + imgui.get_scroll_y() + 8.0
+        self._layers_height = imgui.get_cursor_pos_y() + 8.0
         imgui.end_child()
 
     def _render_layer(self, name, row_renderer, **kwargs):
@@ -894,7 +924,8 @@ class UIWindow:
             (start.x + self.size[0] - _PADDING, start.y),
             imgui.get_color_u32(THEME["border"]),
         )
-        self._begin_zone("settings", height=imgui.get_content_region_avail().y)
+        # One zone per layer, so that each keeps its own scroll position.
+        _begin_zone(f"settings##{name}", height=imgui.get_content_region_avail().y)
         imgui.push_id(name)
         is_removed = settings_renderer()
         imgui.pop_id()

@@ -12,10 +12,15 @@ from dipy.viz.lib import has_fury
 if not has_fury:
     pytest.skip("Requires FURY", allow_module_level=True)
 else:
+    from fury.colormap import distinguishable_colormap
     from fury.lib import PointerEvent
 
     from dipy.viz.skyline.io import load_files
-    from dipy.viz.skyline.render.image import Image3D, create_image_visualization
+    from dipy.viz.skyline.render.image import (
+        Image3D,
+        colormap_swatch,
+        create_image_visualization,
+    )
     from dipy.viz.skyline.render.renderer import (
         slice_slider_bounds,
         slice_slider_values_from_state,
@@ -417,6 +422,17 @@ def test_image3d_distinct_colormap_is_nearest():
     for material in _materials(image):
         assert material.map is not None
         assert material.interpolation == "nearest"
+
+
+def test_colormap_swatch_samples_the_whole_colormap():
+    distinct = distinguishable_colormap(nb_colors=256)
+
+    assert colormap_swatch("Gray")[0] == (0, 0, 0)
+    assert colormap_swatch("Gray")[-1] == (1, 1, 1)
+    assert colormap_swatch("Divergent") == ((0, 0, 1), (1, 0, 0))
+    npt.assert_allclose(colormap_swatch("Distinct")[0], distinct[0])
+    npt.assert_allclose(colormap_swatch("Distinct")[-1], distinct[255])
+    assert len(colormap_swatch("Viridis")) == 9
 
 
 def test_image3d_switching_colormaps_updates_every_slice():

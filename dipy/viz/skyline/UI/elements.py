@@ -749,24 +749,18 @@ def open_confirmation_dialog(
 
     imgui.text(message)
     imgui.dummy((0, 4))
-    padding = imgui.get_style().frame_padding.x * 2.0
-    button_width = max(88.0, imgui.calc_text_size(okay_text).x + padding)
-    buttons_width = button_width
+    okay_width = max(88.0, imgui.calc_text_size(okay_text).x + 20.0)
+    buttons_width = okay_width
     if cancel_text is not None:
-        cancel_width = max(88.0, imgui.calc_text_size(cancel_text).x + padding)
+        cancel_width = max(88.0, imgui.calc_text_size(cancel_text).x + 20.0)
         buttons_width += cancel_width + 8.0
     imgui.set_cursor_pos_x((imgui.get_window_width() - buttons_width) * 0.5)
-    imgui.push_style_color(imgui.Col_.button, THEME["accent"])
-    imgui.push_style_color(imgui.Col_.button_hovered, THEME["accent"])
-    imgui.push_style_color(imgui.Col_.button_active, THEME["accent"])
-    imgui.push_style_color(imgui.Col_.text, THEME["on_accent"])
-    if imgui.button(okay_text, (button_width, 0)):
+    if button(okay_text, width=okay_width, primary=True):
         state = "okay"
         imgui.close_current_popup()
-    imgui.pop_style_color(4)
     if cancel_text is not None:
         imgui.same_line(0, 8)
-        if imgui.button(cancel_text, (cancel_width, 0)):
+        if button(cancel_text, width=cancel_width):
             state = "cancel"
             imgui.close_current_popup()
     imgui.end_popup()
@@ -1016,7 +1010,7 @@ def toggle_button(value, *, label=""):
     ----------
     value : bool
         Current state of the toggle.
-    label : str
+    label : str, optional
         Text at the left end of the row; the switch is then at its right end.
 
     Returns
@@ -1789,7 +1783,10 @@ def thin_slider(
     typed, typed_value = _value_field(
         current, value_width, text_format=text_format, value_unit=value_unit
     )
-    if typed:
+    # Leaving the field reports the rounded value it shows, even if nothing was
+    # typed. ImGui works in single precision.
+    shown_value = np.float32(f"{current:{text_format}}")
+    if typed and np.float32(typed_value) != shown_value:
         current = convert_value(typed_value)
     imgui.pop_id()
     return current != original, current

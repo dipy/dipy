@@ -15,6 +15,7 @@ if not has_fury:
 else:
     from dipy.viz.skyline.UI import elements
     from dipy.viz.skyline.UI.elements import (
+        LAYER_NAMES,
         colors_equal,
         normalize_picker_color,
     )
@@ -25,7 +26,6 @@ if has_imgui:
 
     from dipy.viz.skyline.UI.elements import (
         LAYER_ICON_SIZE,
-        LAYER_NAMES,
         button,
         color_picker,
         create_numeric_input,
@@ -535,6 +535,23 @@ def test_dropdown_opens_its_list_on_click(ui):
 
 
 @requires_imgui
+def test_dropdown_selects_the_clicked_option(ui):
+    options = ["Gray", "Jet", "Viridis"]
+    selected = []
+
+    def render():
+        changed, value = dropdown("Colormap", options, "Gray", width=200)
+        if changed:
+            selected.append(value)
+
+    ui.click(render, at=(200, 64))
+    ui.draw(render)
+    ui.press_release(render, at=(200, 126))
+
+    assert selected == ["Jet"]
+
+
+@requires_imgui
 def test_thin_slider_is_unchanged_without_input(ui):
     assert ui.draw(lambda: thin_slider("Opacity", 50.0, 0.0, 100.0, width=200)) == (
         False,
@@ -624,6 +641,29 @@ def test_thin_slider_accepts_a_typed_value_within_its_bounds(ui, typed, expected
         ui.draw(render)
 
     assert state["value"] == expected
+
+
+@requires_imgui
+@pytest.mark.parametrize("leave", ["enter", "click elsewhere"])
+def test_thin_slider_keeps_its_precision_when_nothing_is_typed(ui, leave):
+    state = {"value": 0.35321}
+
+    def render():
+        changed, value = thin_slider(
+            "", state["value"], 0.1, 0.5, width=200, text_format=".2f"
+        )
+        if changed:
+            state["value"] = value
+
+    ui.press_release(render, at=SLIDER_VALUE)
+    if leave == "enter":
+        ui.io.add_key_event(imgui.Key.enter, True)
+    else:
+        ui.press_release(render, at=(300, 400))
+    for _ in range(3):
+        ui.draw(render)
+
+    assert state["value"] == 0.35321
 
 
 @requires_imgui

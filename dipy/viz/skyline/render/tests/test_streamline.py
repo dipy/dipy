@@ -19,6 +19,7 @@ else:
     from fury.lib import OrthographicCamera
 
     from dipy.viz import colormap
+    from dipy.viz.skyline.UI.theme import DIRECTION_SWATCH
     from dipy.viz.skyline.render.streamline import (
         ClusterStreamline3D,
         Streamline3D,
@@ -420,6 +421,21 @@ def test_streamline3d_slider_updates_reuse_the_buan_indices(tmp_path):
     npt.assert_allclose(viz.color, np.full(viz.color.shape, 0.25), atol=1e-6)
 
 
+def test_streamline3d_swatch_follows_its_colors(tmp_path):
+    pvals_path = tmp_path / "pvals.npy"
+    np.save(str(pvals_path), np.linspace(0.0, 1.0, 30))
+    sft = _sft(_polylines(5, n_points=10))
+    viz = Streamline3D("bundle", sft, color="direction")
+    assert viz.swatch == DIRECTION_SWATCH
+
+    viz.handle_color_change([str(pvals_path)])
+    assert len(viz.swatch) == 6
+    for color in viz.swatch:
+        assert np.isclose(viz.color[:, :3], color).all(axis=1).any()
+
+    assert Streamline3D("bundle", sft, color=(0, 0, 1)).swatch == ((0, 0, 1),)
+
+
 @pytest.fixture
 def cluster_viz():
     return ClusterStreamline3D(
@@ -454,6 +470,12 @@ def test_cluster_streamline_reports_cluster_statistics(cluster_viz):
     assert f"Number of clusters: {len(cluster_viz._clusters)}" in info
     assert "Max Cluster Size:" in info
     assert "Min Cluster Length:" in info
+
+
+def test_cluster_streamline_swatch_shows_the_cluster_colors(cluster_viz):
+    colors = [state["color"][:3] for state in cluster_viz._cluster_state.values()]
+
+    npt.assert_allclose(cluster_viz.swatch, colors[:6])
 
 
 def test_cluster_streamline_select_and_deselect_every_cluster(cluster_viz):

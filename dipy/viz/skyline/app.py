@@ -359,7 +359,12 @@ class Skyline:
                 bg_color = (1, 1, 1) if glass_brain else (0, 0, 0)
             self._bg_color = bg_color
             self.window.screens[0].scene.background = self._bg_color
-            self._initial_camera = self.window.screens[0].camera.get_state()
+            # Without the size of the view, which follows the window.
+            self._initial_camera = {
+                key: value
+                for key, value in self.window.screens[0].camera.get_state().items()
+                if key not in ("width", "height")
+            }
 
             if tract_colors is None:
                 tract_colors = "direction"
@@ -512,24 +517,33 @@ class Skyline:
 
         A visualization removed from the UI (for example via its close
         button) no longer has a matching section id, so it is unregistered
-        from the viewer as well.
+        from the viewer as well. If the UI then selects an image, that image
+        becomes the active one.
         """
+        is_removed = False
         for viz in self.visualizations:
             viz_id = f"{viz.path}:{viz.name}"
             if viz_id not in self.UI_window.sections:
                 self._remove_visualization(viz)
+                is_removed = True
+        if is_removed:
+            for image in self._image_visualizations:
+                if f"{image.path}:{image.name}" == self.UI_window.selected_section:
+                    self.active_image = image
 
     def _arrange_image_actors(self):
         """Show the active image above the other images, from any side.
 
         The slices of all images share their planes, so those of the active image
-        move slightly toward the camera. Translucent images ignore depth; the
-        active one is drawn after the others instead.
+        move slightly toward the camera. Translucent images ignore depth, so among
+        several of them the active one is drawn last. Otherwise it keeps its usual
+        order, as it would also cover translucent surfaces in front of it.
         """
         for viz in self._image_visualizations:
             if viz.active:
                 self.active_image = viz
         count = len(self._image_visualizations)
+        translucent = [viz for viz in self._image_visualizations if viz.opacity < 100]
         camera_position = self.window.screens[0].camera.world.position
         for viz in self._image_visualizations:
             position = viz.state
@@ -537,8 +551,9 @@ class Skyline:
             if viz is self.active_image:
                 side = np.where(camera_position < viz.state, -1, 1)
                 position = viz.state + side * count * 0.005
-                # Below the ROI outline being drawn, which uses 1.
-                render_order = 0.5 if count > 1 else 0
+                if viz in translucent and len(translucent) > 1:
+                    # Below the ROI outline being drawn, which uses 1.
+                    render_order = 0.5
             show_slices(viz.actor, position)
             for plane in viz.actor.children:
                 plane.render_order = render_order
@@ -910,14 +925,23 @@ class Skyline:
         axis : int
             X/Y/Z axis index.
         """
+        self.enqueue_scene_op(self._turn_camera_to_slice, axis)
+
+    def _turn_camera_to_slice(self, axis):
+        """Point the camera of the 3D view at the slice of an axis.
+
+        Parameters
+        ----------
+        axis : int
+            X/Y/Z axis index.
+        """
         direction, view_up = _SLICE_VIEWS[axis]
-        self.enqueue_scene_op(
-            set_camera_from_axis,
-            self.window.screens[0],
-            direction,
-            view_up=view_up,
-            flip_on_repeat=False,
-        )
+        screen = self.window.screens[0]
+        # Pausing also stops a movement that is still slowing down.
+        with screen.controller.pause():
+            set_camera_from_axis(
+                screen, direction, view_up=view_up, flip_on_repeat=False
+            )
 
     def _get_reference_slice_state(self):
         """Return a snapshot of the current slice pose for load-time alignment.

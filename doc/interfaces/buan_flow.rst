@@ -195,7 +195,7 @@ Plots will look like the following example:
 
 We can also visualize where along the bundle the groups differ by giving Skyline the p-values file saved by
 the dipy_buan_lmm workflow. Skyline colors each segment of the bundle by its p-value. The *Hue*, *Saturation*
-and *Value* sliders in the tractogram controls adjust the colors.
+and *Value* sliders, under *More* in the tractogram settings, adjust the colors.
 
 Run the following commandline for visualizing group differences on the model bundle::
 

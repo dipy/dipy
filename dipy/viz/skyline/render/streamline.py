@@ -561,7 +561,11 @@ class Streamline3D(Visualization):
                 self.render()
 
         text = None
-        if isinstance(self.color, str):
+        swatch = self.swatch
+        if self._color_picker_open and self._draft_color is not self.color:
+            # The color being picked, which applies when the picker closes.
+            swatch = None
+        elif isinstance(self.color, str):
             text = "By direction"
         elif np.ndim(self.color) > 1:
             text = "By p-value"
@@ -569,7 +573,7 @@ class Streamline3D(Visualization):
             label="Color",
             text=text,
             selected_color=normalize_picker_color(self._draft_color),
-            swatch=self.swatch,
+            swatch=swatch,
             tooltip="Pick one color for all streamlines",
             popup_id=self._color_picker_popup_id,
         )
@@ -1236,8 +1240,8 @@ class ClusterStreamline3D(Visualization):
     def render_row(self, is_selected, *, group_visible=True, indent=False):
         """Draw this layer in the layer list, and apply a changed threshold.
 
-        The settings are only drawn while the layer is selected, but clustering
-        waits for the threshold to settle.
+        The settings are only drawn while the layer is selected and its row only
+        while its group is open, so both apply the threshold once it settles.
 
         Parameters
         ----------
@@ -1274,6 +1278,7 @@ class ClusterStreamline3D(Visualization):
 
     def render_widgets(self):
         """Draw the cluster actions, threshold, and clustering toggle."""
+        self._apply_pending_threshold()
         self._render_cluster_actions()
         imgui.dummy((0, 6))
 

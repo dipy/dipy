@@ -42,20 +42,23 @@ button and a row of icons; hover an icon to see its name:
 * **Hide panel**, or the ``Tab`` key, gives the whole window to the scene. The
   arrows in the corner, or ``Tab`` again, bring the panel back.
 
-Below them, **Slices** moves the sagittal (X), coronal (Y) and axial (Z) slices
-of every layer whose *Synchronize slices* toggle is on. Drag a slider, scroll
-over it to move one slice at a time, or click its value to type a position. The
-eye of each axis shows or hides that axis for all layers at once, and
-clicking the name of a slice turns the camera to face it, with left on the left.
-Hover the name to see which layer defines the slice coordinates.
+Below them, the **Sagittal** (X), **Coronal** (Y) and **Axial** (Z) sliders move
+the slices of every layer whose *Synchronize slices* toggle, under *More* in its
+settings, is on. Drag a slider, scroll over it to move one slice at a time, or
+click its value to type a position. The eye of each axis shows or hides that axis
+for all layers at once. Clicking the name of a slice turns the camera to face it:
+sagittal slices from the left of the subject, coronal slices from behind and axial
+slices from above, so the left of the subject is on the left of the screen in
+coronal and axial views. Hover the name to see which layer defines the slice
+coordinates.
 
 Below, the layer list shows what is loaded. The icon next to each name tells the
 kind of layer, as in the *Open* menu, in the colors that layer has in the scene;
 hover it to read the kind. The eye shows or hides the layer. Several layers
 of the same kind are grouped under a heading, such as *Images*, that collapses
 or hides them together. Click a layer to see its settings below the list; less
-used settings are under *More*. The bin next to the name removes the layer from
-the scene.
+used settings are under *More*. The bin at the top of the settings removes the
+layer from the scene.
 
 You can also start with an empty window, which lists the kinds of files you can
 open. ::
@@ -192,9 +195,9 @@ For 4D images, the *Direction* slider selects which volume is shown.
 Color images, such as the DEC map that ``dipy_fit_dti`` saves as
 ``rgb.nii.gz``, are shown in RGB automatically when the file uses the NIfTI
 RGB data type. For other 4D images whose last dimension is 3 (RGB) or 4
-(RGBA), an *RGB* toggle appears in the image controls. You can also choose
-from the command line: ``--rgb`` forces RGB mode and ``--no-rgb`` turns it
-off. ::
+(RGBA), an *RGB* toggle appears under *More* in the image settings. You can also
+choose from the command line: ``--rgb`` forces RGB mode and ``--no-rgb`` turns
+it off. ::
 
   dipy_skyline rgb.nii.gz --rgb
 
@@ -208,7 +211,7 @@ The ``mni_template`` dataset includes a brain mask for the 2009c template. ::
 
   dipy_skyline ~/.dipy/mni_template/mni_icbm152_t1_tal_nlin_asym_09c.nii --rois ~/.dipy/mni_template/mni_icbm152_t1_tal_nlin_asym_09c_mask.nii
 
-Each ROI has an *Opacity* slider and a color picker. ROIs must be ``.nii`` or
+Each ROI has *Opacity* and *Color* settings. ROIs must be ``.nii`` or
 ``.nii.gz`` files.
 
 
@@ -280,7 +283,8 @@ color, or three numbers between 0 and 1 for a single RGB color. ::
   dipy_skyline ~/.dipy/bundle_atlas_hcp842/Atlas_80_Bundles/bundles/AF_L.trk ~/.dipy/bundle_atlas_hcp842/Atlas_80_Bundles/bundles/CST_L.trk --tract_colors random
   dipy_skyline ~/.dipy/bundle_atlas_hcp842/Atlas_80_Bundles/bundles/AF_L.trk --tract_colors "1 0 0"
 
-*Color* in the tractogram settings changes the color afterwards.
+*Color* in the tractogram settings changes the color afterwards. Clustered
+tractograms do not have it, since each cluster gets its own color.
 
 **Lines or tubes.** Streamlines are drawn as lines by default, which stays
 fast even for large tractograms. ``--streamlines_as_tubes`` draws them as
@@ -298,8 +302,8 @@ along its length. ::
 
   dipy_skyline AF_L.trk --buan_pvals AF_L_fa_pvalues.npy
 
-The *Hue*, *Saturation* and *Value* sliders tune the colors. *Color by BUAN
-p-values*, under *More* in the tractogram settings, loads a p-values file into a
+Under *More* in the tractogram settings, the *Hue*, *Saturation* and *Value*
+sliders tune the colors, and *Color by BUAN p-values* loads a p-values file into a
 running window. See :ref:`buan_flow` for how these files are produced.
 
 
@@ -333,8 +337,9 @@ DIPY), ``tournier07`` (MRtrix 0.2) or ``tournier19`` (MRtrix3). ::
 
   dipy_skyline --odfs wm_fod.nii.gz --sh_basis tournier19
 
-Peaks and ODFs have *Scale*, *Opacity* and *Synchronize slices* controls, so you
-can step through them together with an image such as FA.
+Peaks and ODFs have *Scale* and *Opacity* controls and, under *More*, the
+*Synchronize slices* toggle, so you can step through them together with an image
+such as FA.
 
 
 -----------------------
@@ -367,8 +372,8 @@ surface, ::
 
   dipy_skyline lh.pial
 
-Each surface has an *Opacity* slider. ``--glass_brain`` draws surfaces as dark
-translucent shells on a white background, which is useful for showing
+Each surface has *Opacity* and *Color* settings. ``--glass_brain`` draws surfaces
+as dark translucent shells on a white background, which is useful for showing
 tractograms inside the brain. ::
 
   dipy_skyline lh.pial --glass_brain

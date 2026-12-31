@@ -5,7 +5,6 @@ supplied by a real offscreen ``Skyline`` viewer, so the sidebar draws the same
 widgets it draws in the application.
 """
 
-import importlib
 import logging
 import time
 
@@ -30,7 +29,7 @@ else:
     from fury.utils import create_sh_basis_matrix
     from imgui_bundle import imgui
 
-    from dipy.viz.skyline.UI import manager as manager_module
+    from dipy.viz.skyline.UI.elements import ROW_HEIGHT
     from dipy.viz.skyline.UI.manager import (
         _ERROR_TITLE,
         _GROUP_LABELS,
@@ -44,6 +43,22 @@ else:
 
 AFFINE = np.eye(4)
 SHAPE = (8, 9, 10)
+
+# Hit points measured from real frames of the 400 pixels wide sidebar of
+# ``_window``, without the slices unless told otherwise.
+RESET_VIEW = (80, 70)
+FIRST_GROUP_EYE = (370, 124)
+SLICE_ROW_STEP = 32
+# In the settings drawn by ``ui.draw``.
+COLOR_BUTTON = (140, 128)
+CLUSTER_BUTTONS = {
+    "Select all": (130, 100),
+    "Deselect all": (370, 100),
+    "Expand": (130, 132),
+    "Collapse": (370, 132),
+    "Hide others": (130, 164),
+    "Show all": (370, 164),
+}
 
 
 @pytest.fixture(scope="module")
@@ -151,6 +166,15 @@ def _populate(window, viewer):
 def _row(is_selected, **kwargs):
     """Row of a layer that is never clicked."""
     return is_selected, False
+
+
+def _click(ui, render, position):
+    """Press and release the left button in frames of a top-level window."""
+    for _ in range(3):
+        ui.frame(render, mouse=position)
+    ui.frame(render, mouse=position, press=True)
+    for _ in range(2):
+        ui.frame(render, mouse=position)
 
 
 def _finish_loading(viewer):
@@ -710,28 +734,31 @@ def test_clicking_an_image_row_selects_it_and_brings_it_to_the_front(
     assert window.selected_section == section_names[second]
 
 
-def test_only_groups_of_several_layers_get_a_heading(ui, monkeypatch):
-    headings = []
-    draw_header = manager_module.render_group_header
-
-    def spy(label, **kwargs):
-        headings.append(label)
-        return draw_header(label, **kwargs)
-
-    monkeypatch.setattr(manager_module, "render_group_header", spy)
+def test_only_groups_of_several_layers_get_a_heading(ui):
     window = _window()
-    rows = []
+    tops = {}
+    indents = {}
 
-    def row(is_selected, **kwargs):
-        rows.append(kwargs["indent"])
-        return is_selected, False
+    def add(name, viz_type):
+        def row(is_selected, **kwargs):
+            tops[name] = imgui.get_cursor_pos_y()
+            indents[name] = kwargs["indent"]
+            imgui.dummy((0, ROW_HEIGHT))
+            return is_selected, False
+
+        window.add(name, row, viz_type=viz_type)
 
     for name, viz_type in (("a", "image"), ("b", "image"), ("c", "roi")):
-        window.add(name, row, viz_type=viz_type)
+        add(name, viz_type)
     ui.frame(window.render)
+    row_step = tops["b"] - tops["a"]
+    top_below_heading = tops["a"]
 
-    assert headings == ["Images"]
-    assert rows == [True, True, False]
+    assert tops["c"] - tops["b"] == row_step
+    assert indents == {"a": True, "b": True, "c": False}
+    window.remove("b")
+    ui.frame(window.render)
+    assert top_below_heading - tops["a"] == row_step
     assert set(_GROUP_LABELS) == set(_GROUP_ORDER)
 
 
@@ -755,24 +782,14 @@ def test_the_last_layer_of_a_collapsed_group_stays_in_the_list(ui):
     assert drawn == [False]
 
 
-def test_reset_view_button_needs_a_layer(ui, monkeypatch):
-    enabled_states = []
-
-    def tool_button(name, _icon, _hint, *, active=False, enabled=True):
-        if name == "Reset view":
-            enabled_states.append(enabled)
-            return enabled
-        return False
-
-    monkeypatch.setattr(manager_module, "tool_button", tool_button)
+def test_reset_view_button_needs_a_layer(ui):
     resets = []
     window = _window(reset_view_callback=lambda: resets.append(True))
-    ui.frame(window.render)
+    _click(ui, window.render, RESET_VIEW)
     assert resets == []
 
     window.add("tracts", _row, viz_type="tractography")
-    ui.frame(window.render)
-    assert enabled_states == [False, True]
+    _click(ui, window.render, RESET_VIEW)
     assert resets == [True]
 
 
@@ -793,12 +810,7 @@ def test_tab_and_the_buttons_hide_and_show_the_sidebar(ui):
     assert not _is_drawn("Image Controls")
 
     # A hidden sidebar must always offer a way back to the mouse.
-    show = (32, 32)
-    for _ in range(3):
-        ui.frame(window.render, mouse=show)
-    ui.frame(window.render, mouse=show, press=True)
-    for _ in range(2):
-        ui.frame(window.render, mouse=show)
+    _click(ui, window.render, (32, 32))
 
     assert widths == [0, 400]
     assert _is_drawn("Image Controls")
@@ -821,6 +833,80 @@ def test_tab_leaves_the_sidebar_open_under_a_popup(ui):
     ui.frame(render)
 
     assert window.is_open
+
+
+@pytest.mark.parametrize("key", ["tab", "escape"])
+def test_shortcuts_leave_the_sidebar_alone_in_a_text_field(ui, key):
+    window = _window()
+    window.add("vol", _row, viz_type="image")
+    window.toggle_roi_drawing()
+
+    def render():
+        window.render()
+        imgui.begin("editor")
+        if not imgui.is_any_item_active():
+            imgui.set_keyboard_focus_here()
+        imgui.input_text("text", "typing")
+        imgui.end()
+
+    for _ in range(3):
+        ui.frame(render)
+    ui.io.add_key_event(getattr(imgui.Key, key), True)
+    ui.frame(render)
+
+    assert window.is_open
+    assert window.roi_drawing
+
+
+def test_each_layer_keeps_the_scroll_position_of_its_settings(ui):
+    window = _window()
+    scrolled = {}
+
+    def add(name):
+        def settings():
+            scrolled[name] = imgui.get_scroll_y()
+            imgui.dummy((0, 3000))
+
+        window.add(name, _row, settings_renderer=settings, viz_type="image")
+
+    add("a")
+    add("b")
+    for _ in range(3):
+        ui.frame(window.render, mouse=(200, 700))
+    ui.io.add_mouse_wheel_event(0.0, -3.0)
+    for _ in range(3):
+        ui.frame(window.render)
+    position = scrolled["b"]
+    assert position > 0
+
+    window.selected_section = "a"
+    for _ in range(2):
+        ui.frame(window.render)
+    assert scrolled["a"] == 0
+    window.selected_section = "b"
+    for _ in range(2):
+        ui.frame(window.render)
+    assert scrolled["b"] == position
+
+
+def test_scrolling_the_layer_list_does_not_change_its_height(ui):
+    window = _window()
+
+    def row(is_selected, **kwargs):
+        imgui.dummy((0, ROW_HEIGHT))
+        return is_selected, False
+
+    for index in range(40):
+        window.add(str(index), row, viz_type="roi")
+    window._scroll_to_selection = False
+    for _ in range(3):
+        ui.frame(window.render, mouse=(200, 200))
+    height = window._layers_height
+    ui.io.add_mouse_wheel_event(0.0, -5.0)
+    for _ in range(3):
+        ui.frame(window.render)
+
+    assert window._layers_height == height
 
 
 def test_clicking_another_layer_draws_the_previous_settings_once_more(ui):
@@ -847,59 +933,80 @@ def test_clicking_another_layer_draws_the_previous_settings_once_more(ui):
     assert drawn == ["b", "b", "a"]
 
 
-def test_the_eye_of_a_collapsed_group_hides_its_layers(
-    ui, overlapping_images_viewer, monkeypatch
-):
+def test_the_eye_of_a_collapsed_group_hides_its_layers(ui, overlapping_images_viewer):
     window = _populate(_window(), overlapping_images_viewer)
+    window._group_open["image"] = False
     actors = [viz.actor for viz in overlapping_images_viewer.visualizations]
+
     for visible in (False, True):
-        monkeypatch.setattr(
-            manager_module,
-            "render_group_header",
-            lambda *_, _visible=visible, **__: (False, _visible),
-        )
-        ui.frame(window.render)
+        _click(ui, window.render, FIRST_GROUP_EYE)
         assert [actor.visible for actor in actors] == [visible, visible]
 
 
-def test_a_changed_threshold_applies_while_another_layer_is_selected(
-    ui, cluster_viewer, monkeypatch
+def test_a_layer_loaded_into_a_hidden_group_is_the_only_one_shown(
+    ui, overlapping_images_viewer
 ):
+    first, second = overlapping_images_viewer._image_visualizations
+    window = _window()
+    window.add("first", first.render_row, viz_type="image")
+    window._group_visible["image"] = False
+    ui.frame(window.render)
+    assert not first.actor.visible
+
+    window.add("second", second.render_row, viz_type="image")
+    ui.frame(window.render)
+
+    assert second.actor.visible
+    assert not first.actor.visible
+
+
+def test_the_image_selected_after_a_removal_is_the_active_one(ui, tmp_path):
+    data = np.arange(np.prod(SHAPE), dtype=np.float32).reshape(SHAPE)
+    viewer = skyline(
+        visualizer_type="stealth",
+        images=[(data, AFFINE, name) for name in ("first", "second", "third")],
+        out_dir=str(tmp_path),
+    )
+    first, second, _ = viewer._image_visualizations
+    viewer.UI_window = window = _populate(_window(), viewer)
+    viewer.active_image = first
+    window.selected_section = f"{first.path}:{first.name}"
+
+    window.remove(window.selected_section)
+    viewer._refresh_ui()
+
+    assert window.selected_section == f"{second.path}:{second.name}"
+    assert viewer.active_image is second
+
+
+@pytest.mark.parametrize("selected", ["another layer", "in a collapsed group"])
+def test_a_changed_threshold_applies_once_it_settles(ui, cluster_viewer, selected):
     cluster = cluster_viewer._tractogram_visualizations[0]
     window = _populate(_window(), cluster_viewer)
-    reclustered = []
-    monkeypatch.setattr(
-        cluster, "_perform_clustering", lambda: reclustered.append(cluster.thr)
-    )
-    cluster._pending_thr = 2.0
+    if selected == "another layer":
+        viz = cluster_viewer._roi_visualizations[0]
+    else:
+        viz = cluster
+        window.add("other.trk", _row, viz_type="tractography")
+        window._group_open["tractography"] = False
+    window.selected_section = f"{viz.path}:{viz.name}"
+    cluster._pending_thr = 10.0
     cluster._thr_changed_at = time.monotonic()
 
-    roi = cluster_viewer._roi_visualizations[0]
-    window.selected_section = f"{roi.path}:{roi.name}"
     ui.frame(window.render)
-    assert reclustered == []
+    assert len(cluster._clusters) == 4
     cluster._thr_changed_at -= 1.0
     ui.frame(window.render)
-    ui.frame(window.render)
 
-    assert reclustered == [2.0]
+    assert cluster.thr == 10.0
+    assert len(cluster._clusters) < 4
 
 
-def test_cluster_buttons_act_on_the_selected_clusters(ui, cluster_viewer, monkeypatch):
-    module = importlib.import_module("dipy.viz.skyline.render.streamline")
-    draw_button = module.button
+def test_cluster_buttons_act_on_the_selected_clusters(ui, cluster_viewer):
     cluster = cluster_viewer._tractogram_visualizations[0]
-    centers = {}
-
-    def recording_button(label, **kwargs):
-        clicked = draw_button(label, **kwargs)
-        start, end = imgui.get_item_rect_min(), imgui.get_item_rect_max()
-        centers[label] = ((start.x + end.x) / 2, (start.y + end.y) / 2)
-        return clicked
 
     def press(label):
-        ui.draw(cluster.render_widgets)
-        ui.press_release(cluster.render_widgets, at=centers[label])
+        ui.press_release(cluster.render_widgets, at=CLUSTER_BUTTONS[label])
 
     def values(key):
         return [state[key] for state in cluster._cluster_state.values()]
@@ -907,7 +1014,6 @@ def test_cluster_buttons_act_on_the_selected_clusters(ui, cluster_viewer, monkey
     def shown():
         return [centroid.visible for centroid in cluster._cluster_state]
 
-    monkeypatch.setattr(module, "button", recording_button)
     assert len(cluster._cluster_state) == 4
 
     # Disabled while nothing is selected, as it would hide everything.
@@ -959,24 +1065,38 @@ def test_more_adds_settings_to_every_kind_of_layer(ui, viewer, cluster_viewer):
     }
 
 
-def test_closing_the_color_picker_unchanged_keeps_the_direction_colors(
-    ui, viewer, monkeypatch
-):
-    module = importlib.import_module("dipy.viz.skyline.render.streamline")
+def test_closing_the_color_picker_unchanged_keeps_the_direction_colors(ui, viewer):
     tracts = viewer._tractogram_visualizations[0]
-    for is_open in (True, False):
-        monkeypatch.setattr(
-            module,
-            "color_picker",
-            lambda *, selected_color, _open=is_open, **_: (
-                False,
-                selected_color,
-                _open,
-            ),
-        )
-        ui.draw(tracts.render_widgets)
+
+    ui.press_release(tracts.render_widgets, at=COLOR_BUTTON)
+    ui.draw(tracts.render_widgets)
+    assert tracts._color_picker_open
+    ui.press_release(tracts.render_widgets, at=(480, 880))
+    ui.draw(tracts.render_widgets)
+
+    assert not tracts._color_picker_open
+    assert tracts.color == "direction"
+
+
+@pytest.mark.parametrize("text, buan", [("#0000FF", False), ("By p-value", True)])
+def test_reset_colors_button_restores_the_original_colors(
+    ui, viewer, tmp_path, text, buan
+):
+    tracts = viewer._tractogram_visualizations[0]
+    if buan:
+        np.save(tmp_path / "pvalues.npy", np.linspace(0, 1, 20))
+        tracts.handle_color_change([str(tmp_path / "pvalues.npy")])
+    else:
+        tracts.color = tracts._draft_color = (0.0, 0.0, 1.0)
+    # The button follows the color button: a swatch, a gap, the text and margins.
+    text_width = ui.draw(lambda: imgui.calc_text_size(text).x)
+    left = 120 + 18 + 6 + text_width + 20 + 4
+
+    ui.press_release(tracts.render_widgets, at=(left + ROW_HEIGHT / 2, COLOR_BUTTON[1]))
 
     assert tracts.color == "direction"
+    assert tracts._buan_pvals_file is None
+    assert tracts._buan_pvals_data is None
 
 
 @pytest.mark.parametrize("kind", ["_image_visualizations", "_peak_visualizations"])
@@ -1163,10 +1283,12 @@ def slice_viewer(tmp_path):
     )
 
 
-@pytest.mark.parametrize("synchronized", [True, False])
+# A hint above the slices moves them down while no layer is synchronized.
+@pytest.mark.parametrize("synchronized, sagittal_y", [(True, 128), (False, 168)])
 def test_global_slices_remain_interactive_with_collapsed_groups(
-    ui, slice_viewer, synchronized, monkeypatch
+    ui, slice_viewer, synchronized, sagittal_y
 ):
+    sagittal_eye = (370, sagittal_y)
     viewer = slice_viewer
     first, second = viewer._image_visualizations
     peak = viewer._peak_visualizations[0]
@@ -1175,26 +1297,6 @@ def test_global_slices_remain_interactive_with_collapsed_groups(
         viz._synchronize = synchronized
     peak._synchronize = False
     before = [np.array(viz.state).copy() for viz in viewer.visualizations]
-    geometry = {}
-
-    draw_slices = manager_module.slice_controls
-
-    def spy(*args, **kwargs):
-        start = imgui.get_cursor_screen_pos()
-        width = imgui.get_content_region_avail().x
-        geometry["eye"] = (start.x + width - 14, start.y + 14)
-        # Rows are: name (76), track, value (one digit and 8), eye (28), with
-        # gaps of 4. The thumb stays 6 inside the track.
-        value_width = imgui.calc_text_size("0").x + 8
-        geometry["track"] = (
-            start.x + 80 + 6,
-            start.x + width - 32 - value_width - 4 - 6,
-        )
-        result = draw_slices(*args, **kwargs)
-        geometry["row_step"] = (imgui.get_cursor_screen_pos().y - start.y) / 3
-        return result
-
-    monkeypatch.setattr(manager_module, "slice_controls", spy)
     window = _populate(
         _window(
             slice_controls_callback=viewer._get_global_slice_controls,
@@ -1217,12 +1319,6 @@ def test_global_slices_remain_interactive_with_collapsed_groups(
         viewer._flush_pending_scene_ops()
         viewer._arrange_image_actors()
 
-    def click(position):
-        for _ in range(3):
-            ui.frame(render, mouse=position)
-        ui.frame(render, mouse=position, press=True)
-        ui.frame(render, mouse=position)
-
     def assert_visibility(expected):
         for image in (first, second):
             assert [child.visible for child in image.actor.children] == expected
@@ -1234,25 +1330,28 @@ def test_global_slices_remain_interactive_with_collapsed_groups(
     for _ in range(3):
         ui.frame(render)
     assert_visibility([True, True, True])
-    toggle_position = geometry["eye"]
-    click(toggle_position)
+    _click(ui, render, sagittal_eye)
     assert_visibility([False, True, True])
     first.set_slice_visibility([True, True, True])
     ui.frame(render)
     assert viewer._get_global_slice_controls()[3] == [True, True, True]
     assert [child.visible for child in second.actor.children] == [False, True, True]
     assert glyph._slicer._glyph_actor.material.vis_x == 0
-    click(toggle_position)
+    _click(ui, render, sagittal_eye)
     assert_visibility([False, True, True])
-    click(toggle_position)
+    _click(ui, render, sagittal_eye)
     assert_visibility([True, True, True])
 
-    track_left, track_right = geometry["track"]
+    # Rows are: name (76), track, value (one digit and 8), eye (28), with gaps of
+    # 4, between margins of 16. The thumb stays 6 inside the track.
+    value_width = ui.draw(lambda: imgui.calc_text_size("0").x) + 8
+    track_left = 16 + 80 + 6
+    track_right = 400 - 16 - 32 - value_width - 4 - 6
     slider_position = (
         track_left + (track_right - track_left) / SHAPE[1],
-        geometry["eye"][1] + geometry["row_step"],
+        sagittal_y + SLICE_ROW_STEP,
     )
-    click(slider_position)
+    _click(ui, render, slider_position)
     if synchronized:
         for viz in (first, second, glyph):
             assert viz.state[1] == 1

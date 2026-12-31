@@ -9,7 +9,6 @@ import gc
 import logging
 import os
 import time
-from types import SimpleNamespace
 import weakref
 
 import nibabel as nib
@@ -30,7 +29,7 @@ from dipy.viz.skyline.compute import process_async_callbacks
 
 if has_pygfx:
     from fury.actor import Line
-    from fury.window import render_screens, set_camera_from_axis
+    from fury.window import render_screens, set_camera_from_axis, update_camera
     from pygfx.objects import KeyboardEvent, PointerEvent
 
 if not has_fury:
@@ -39,6 +38,7 @@ else:
     from fury.lib import PointerEvent
 
     from dipy.viz import skyline, skyline_from_files
+    from dipy.viz.skyline.UI.manager import UIWindow
     from dipy.viz.skyline.UI.theme import SIDEBAR_WIDTH
     from dipy.viz.skyline.app import Skyline
     from dipy.viz.skyline.render.image import Image3D
@@ -1650,6 +1650,19 @@ def test_facing_a_slice_never_mirrors_the_view(image_skyline, axis, right, up):
         npt.assert_allclose(camera.world.up, up, atol=1e-5)
 
 
+def test_facing_a_slice_stops_a_moving_view(image_skyline):
+    screen = image_skyline.window.screens[0]
+    screen.controller.rotate((0.4, 0.4), screen.viewport.rect, animate=True)
+    render_screens(image_skyline.window.renderer, image_skyline.window.screens)
+
+    image_skyline._face_slice(1)
+    for _ in range(3):
+        time.sleep(0.02)
+        render_screens(image_skyline.window.renderer, image_skyline.window.screens)
+
+    npt.assert_allclose(screen.camera.world.forward, (0, 1, 0), atol=1e-5)
+
+
 def test_reset_view_restores_the_original_3d_view_only(make_skyline):
     viewer = make_skyline(
         images=[_image_input()], rois=[_roi_input()], tractograms=[_tractogram_input()]
@@ -1679,9 +1692,48 @@ def test_reset_view_restores_the_original_3d_view_only(make_skyline):
     npt.assert_array_equal(viewer.active_image.state, slices)
 
 
-def test_hiding_or_showing_the_sidebar_keeps_the_view(image_skyline):
-    image_skyline.UI_window = SimpleNamespace(size=None, width=SIDEBAR_WIDTH)
-    image_skyline.window.resize_callback(image_skyline.handle_resize)
+def test_reset_view_fits_a_window_resized_before_loading(make_skyline):
+    viewer = make_skyline()
+    screen = viewer.window.screens[0]
+    # What FURY does when an empty window is resized.
+    update_camera(screen.camera, size=(500, 1000), target=screen.scene)
+    viewer._queue_loaded_visualizations(
+        {
+            "images": [_image_input()],
+            "peaks": [],
+            "shm_coeffs": [],
+            "rois": [],
+            "surfaces": [],
+            "tractograms": [],
+        }
+    )
+    viewer._drain_pending_visualizations()
+    opened = screen.camera.get_state()
+
+    viewer.reset_view()
+
+    for key in ("width", "height", "position"):
+        npt.assert_allclose(screen.camera.get_state()[key], opened[key], atol=1e-4)
+
+
+@pytest.fixture
+def sidebar(image_skyline):
+    """Real sidebar of an offscreen viewer, which has none by itself."""
+    imgui = pytest.importorskip("imgui_bundle").imgui
+    context = imgui.create_context()
+    try:
+        image_skyline.UI_window = UIWindow(
+            "Image Controls",
+            size=image_skyline.ui_size,
+            toggle_callback=image_skyline._fit_view_to_sidebar,
+        )
+        image_skyline.window.resize_callback(image_skyline.handle_resize)
+        yield image_skyline.UI_window
+    finally:
+        imgui.destroy_context(context)
+
+
+def test_hiding_or_showing_the_sidebar_keeps_the_view(image_skyline, sidebar):
     width = image_skyline.size[0]
     screen = image_skyline.window.screens[0]
     rect = screen.viewport.rect
@@ -1692,8 +1744,7 @@ def test_hiding_or_showing_the_sidebar_keeps_the_view(image_skyline):
     before = screen.camera.get_state()
 
     for sidebar_width in (0, SIDEBAR_WIDTH):
-        image_skyline.UI_window.width = sidebar_width
-        image_skyline._fit_view_to_sidebar()
+        sidebar.toggle()
 
         assert screen.viewport.rect[2] == width - sidebar_width
         npt.assert_equal(screen.camera.get_state(), before)
@@ -1797,8 +1848,9 @@ def test_the_active_image_is_on_top_from_every_side(
     white, black = viewer._image_visualizations
     white._set_clim((-2, -1))
     black._set_clim((2, 3))
-    white._set_opacity(white_opacity)
-    black._set_opacity(black_opacity)
+    for image, opacity in ((white, white_opacity), (black, black_opacity)):
+        image.opacity = opacity
+        image._set_opacity(opacity)
     screen = viewer.window.screens[0]
     set_camera_from_axis(screen, direction, view_up=view_up, flip_on_repeat=False)
 
@@ -1816,6 +1868,33 @@ def test_the_active_image_is_on_top_from_every_side(
 
     assert levels[0] > levels[1] + 30
     npt.assert_allclose(levels[2], levels[0], atol=1)
+
+
+def test_a_second_image_does_not_fade_a_translucent_surface(make_skyline):
+    vertices = np.array(
+        [[-9, -9, 30], [20, -9, 30], [-9, 20, 30], [20, 20, 30]], dtype=np.float32
+    )
+    faces = np.array([[0, 1, 2], [1, 3, 2]], dtype=np.uint32)
+    levels = []
+    for names in (("a",), ("a", "b")):
+        viewer = make_skyline(
+            images=[_image_input(name) for name in names],
+            surfaces=[(vertices, faces, "surf.gii")],
+        )
+        viewer._surface_visualizations[0]._set_opacity(50)
+        for image in viewer._image_visualizations:
+            image._set_clim((2, 3))
+        viewer.active_image.opacity = 60
+        viewer.active_image._set_opacity(60)
+        viewer._arrange_image_actors()
+        render_screens(viewer.window.renderer, viewer.window.screens)
+        pixels = np.asarray(viewer.window.renderer.snapshot())
+        height, width = pixels.shape[:2]
+        crop = pixels[height // 2 - 30 : height // 2 - 10]
+        levels.append(crop[:, width // 2 - 30 : width // 2 - 10, :3].mean())
+
+    assert levels[0] > 10
+    npt.assert_allclose(levels[1], levels[0], atol=1)
 
 
 def _wait_for_images(viewer, count):

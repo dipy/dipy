@@ -58,9 +58,10 @@ def colormap_swatch(name):
     elif name == "divergent":
         colors = [(0, 0, 1), (1, 0, 0)]
     elif name == "distinct":
-        colors = distinguishable_colormap(nb_colors=9)
+        colors = np.asarray(distinguishable_colormap(nb_colors=256))
     else:
         colors = np.asarray(getattr(gfx.cm, name).texture.data).squeeze()
+    if len(colors) > 9:
         colors = colors[np.linspace(0, len(colors) - 1, 9).astype(int)]
     return tuple(tuple(float(channel) for channel in color[:3]) for color in colors)
 
