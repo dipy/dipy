@@ -9,12 +9,11 @@ from dipy.reconst.shm import (
     real_sh_tournier,
     sf_to_sh,
 )
-from dipy.utils.optpkg import optional_package
+from dipy.viz.lib import fury, has_fury
 from dipy.viz.skyline.io import _validate_sh_basis
 from dipy.viz.skyline.render.renderer import affine_voxel_sizes
 from dipy.viz.skyline.render.sh_slicer import SHSlicer
 
-fury, has_fury, _ = optional_package("fury", min_version="2.2.0")
 if has_fury:
     from fury.actor import *
     from fury.lib import PointerEvent

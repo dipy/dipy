@@ -3,6 +3,7 @@ python_sources = [
   'test_actor.py',
   'test_gmem.py',
   'test_horizon.py',
+  'test_lib.py',
   'test_plotting.py',
   'test_regtools.py',
   'test_streamline.py',

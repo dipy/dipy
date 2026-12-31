@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 
 from dipy.utils.logging import logger
-from dipy.utils.optpkg import optional_package
+from dipy.viz.lib import has_imgui, imgui_bundle
 from dipy.viz.skyline.UI.theme import (
     DROPDOWN_THEME,
     SLIDER_THEME,
@@ -15,7 +15,6 @@ from dipy.viz.skyline.UI.theme import (
     WINDOW_THEME,
 )
 
-imgui_bundle, has_imgui, _ = optional_package("imgui_bundle", min_version="1.93.0")
 if has_imgui:
     imgui = imgui_bundle.imgui
     hello_imgui = imgui_bundle.hello_imgui

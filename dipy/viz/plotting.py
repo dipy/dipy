@@ -10,13 +10,10 @@ from dipy.core.gradients import GradientTable
 from dipy.core.sphere import Sphere
 from dipy.io.utils import split_filename_extension
 from dipy.utils.deprecator import warning_for_keywords
-from dipy.utils.optpkg import optional_package
+from dipy.viz.lib import has_fury, has_matplotlib, plt
 
-fury, has_fury_v2, _ = optional_package("fury", min_version="2.2.0")
-if has_fury_v2:
+if has_fury:
     from fury import actor, window
-
-plt, have_plt, _ = optional_package("matplotlib.pyplot")
 
 
 def create_shells(gtab, *, colors=None):
@@ -47,7 +44,7 @@ def create_shells(gtab, *, colors=None):
     ValueError
         If FURY is unavailable or non-b0 b-values are not finite and positive.
     """
-    if not has_fury_v2:
+    if not has_fury:
         raise ValueError("fury package needed for visualization.")
     if not isinstance(gtab, GradientTable):
         raise TypeError("gtab must be a GradientTable.")
@@ -108,7 +105,7 @@ def create_gradient_sphere(data, *, colors=None):
     """
     if isinstance(data, GradientTable):
         return create_shells(data, colors=colors)
-    if not has_fury_v2:
+    if not has_fury:
         raise ValueError("fury package needed for visualization.")
     if not isinstance(data, Sphere):
         raise TypeError("data must be a GradientTable or Sphere.")
@@ -239,7 +236,7 @@ def compare_maps(
     fit_kwargs = fit_kwargs or {}
     map_kwargs = map_kwargs or {}
 
-    if not have_plt:
+    if not has_matplotlib:
         raise ValueError("matplotlib package needed for visualization.")
 
     fontsize = "large"
@@ -346,7 +343,7 @@ def compare_qti_maps(
     slice : int, optional
         Axial brain slice to be visualized
     """
-    if not have_plt:
+    if not has_matplotlib:
         raise ValueError("matplotlib package needed for visualization")
 
     n = len(maps)

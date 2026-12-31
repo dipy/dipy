@@ -2,11 +2,10 @@ import numpy as np
 import numpy.testing as npt
 import pytest
 
-from dipy.utils.optpkg import optional_package
+from dipy.viz.lib import has_fury
 
-_, has_fury, _ = optional_package("fury", min_version="2.2.0")
 if not has_fury:
-    pytest.skip("Requires fury>=2.2.0", allow_module_level=True)
+    pytest.skip("Requires FURY", allow_module_level=True)
 else:
     from fury import window
 

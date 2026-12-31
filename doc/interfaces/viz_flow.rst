@@ -13,7 +13,7 @@ files, but it forwards them to Skyline and ignores the options that only
 Horizon had (see `Moving from dipy_horizon`_).
 
 To follow this tutorial, install DIPY with its visualization dependencies
-(FURY 2.1 or later and ``imgui_bundle``). ::
+(FURY 2.2.1 or later and ``imgui_bundle``). ::
 
   pip install "dipy[viz]" --upgrade
 

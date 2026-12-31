@@ -7,14 +7,10 @@ import numpy as np
 
 from dipy.utils.deprecator import deprecate_with_version, warning_for_keywords
 from dipy.utils.logging import logger
-from dipy.utils.optpkg import optional_package
 from dipy.viz.horizon.util import show_ellipsis
+from dipy.viz.lib import has_fury_legacy
 
-fury, has_fury, setup_module = optional_package(
-    "fury", min_version="0.10.0", max_version="1.0.0"
-)
-
-if has_fury:
+if has_fury_legacy:
     from fury import ui
     from fury.data import read_viz_icons
 

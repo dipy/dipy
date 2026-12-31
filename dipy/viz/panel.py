@@ -5,14 +5,10 @@ import numpy as np
 
 from dipy.utils.deprecator import deprecate_with_version, warning_for_keywords
 from dipy.utils.logging import logger
-from dipy.utils.optpkg import optional_package
 from dipy.viz.gmem import GlobalHorizon
+from dipy.viz.lib import has_fury_legacy
 
-fury, have_fury, setup_module = optional_package(
-    "fury", min_version="0.10.0", max_version="1.0.0"
-)
-
-if have_fury:
+if has_fury_legacy:
     from dipy.viz import actor, colormap, ui
 
 

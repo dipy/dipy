@@ -2,10 +2,7 @@ import numpy as np
 
 from dipy.utils.deprecator import warning_for_keywords
 from dipy.utils.logging import logger
-from dipy.utils.optpkg import optional_package
-
-matplotlib, has_mpl, setup_module = optional_package("matplotlib")
-plt, _, _ = optional_package("matplotlib.pyplot")
+from dipy.viz.lib import plt
 
 
 def _is_default_grid2world(grid2world):

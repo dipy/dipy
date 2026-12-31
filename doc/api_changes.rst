@@ -41,12 +41,19 @@ DIPY 1.13.0 changes
 
       from dipy.accel.parallel import paramap
 
-- ``dipy.viz`` requires FURY 2.2.0 or later (it accepted FURY 0.10 to 0.12 before).
+- ``dipy.viz`` requires FURY 2.2.1 or later (it accepted FURY 0.10 to 0.12 before).
   ``dipy.viz.actor`` re-exports FURY's ``actor`` module and ``dipy.viz.colormap``
   re-exports the public functions of ``fury.colormap``, so use FURY's ``scalar_bar``,
   ``create_colormap(hsv_range=)`` and ``contour_from_roi``. ``contour_from_roi`` draws
   the blocky voxel surface unless you pass ``iterations`` (for example
   ``iterations=20``) to smooth it.
+
+- ``dipy.viz.lib`` now holds the optional packages of ``dipy.viz``.
+  ``dipy.viz.fury_pckg_msg`` was removed, as were per-module availability flags
+  such as ``have_fury`` in ``dipy.viz.panel``. Import the flag from the new module
+  instead::
+
+      from dipy.viz.lib import has_fury
 
 - ``dipy.accel.multiproc.determine_num_processes`` now uses
   ``get_usable_cpu_affinity`` rather than ``multiprocessing.cpu_count`` when
