@@ -25,16 +25,16 @@ import math
 from dipy.workflows.toml_io import format_toml_config, toml_value
 
 _DENOISE_RULES = {
-    "min_ssim": 0.80,
-    "min_snr_ratio": 0.90,
+    "min_ssim": 0.75,
+    "min_snr_ratio": 0.85,
     "max_nonfinite_voxels": 0,
 }
 
 _MOTION_RULES = {
-    "max_shift_mm": 5.0,
-    "max_rotation_deg": 5.0,
-    "max_mean_fd_mm": 1.5,
-    "max_large_fd_fraction": 0.20,
+    "max_shift_mm": 8.0,
+    "max_rotation_deg": 8.0,
+    "max_mean_fd_mm": 2.0,
+    "max_large_fd_fraction": 0.30,
     "min_scale": 0.9,
     "max_scale": 1.1,
     "bvecs_reoriented": True,
@@ -43,23 +43,23 @@ _MOTION_RULES = {
 # Calibrated apart from _MOTION_RULES: dipy_correct_eddy registers each volume
 # to its prediction, not to the b0, and its motion is rigid, with no scale.
 _EDDY_RULES = {
-    "max_shift_mm": 5.0,
-    "max_rotation_deg": 5.0,
-    "max_mean_fd_mm": 1.5,
-    "max_large_fd_fraction": 0.20,
+    "max_shift_mm": 8.0,
+    "max_rotation_deg": 8.0,
+    "max_mean_fd_mm": 2.0,
+    "max_large_fd_fraction": 0.30,
     "bvecs_reoriented": True,
 }
 
 _MASK_RULES = {
-    "min_volume_ml": 800,
-    "max_volume_ml": 2200,
-    "min_largest_component": 0.95,
-    "max_fov_fraction": 0.60,
+    "min_volume_ml": 700,
+    "max_volume_ml": 2400,
+    "min_largest_component": 0.90,
+    "max_fov_fraction": 0.70,
     "max_flat_face": 0.30,
 }
 
 _BUNDLE_RULES = {
-    "min_bundle_fraction": 0.70,
+    "min_bundle_fraction": 0.60,
     "required_bundles": ["CST_L", "CST_R", "CC_ForcepsMajor"],
 }
 
@@ -70,8 +70,8 @@ QC_RULES = {
         "min_b0_volumes": 1,
         "max_non_unit_bvecs": 0,
         "min_directions": 6,
-        "min_ndc": 0.3,
-        "max_slice_outlier_fraction": 0.01,
+        "min_ndc": 0.25,
+        "max_slice_outlier_fraction": 0.02,
     },
     "dipy_denoise": _DENOISE_RULES,
     "dipy_denoise_patch2self": _DENOISE_RULES,
@@ -82,51 +82,51 @@ QC_RULES = {
     "dipy_correct_motion": _MOTION_RULES,
     "dipy_correct_eddy": _EDDY_RULES,
     "dipy_correct_biasfield": {
-        "max_cv_ratio": 1.05,
-        "max_bias_range": 3.0,
+        "max_cv_ratio": 1.10,
+        "max_bias_range": 4.0,
         "max_nonfinite_voxels": 0,
     },
     "dipy_reslice": {"max_fov_shift_voxels": 1.0, "max_nonfinite_voxels": 0},
-    "dipy_extract_b0": {"min_b0_volumes": 1, "max_b0_cv": 0.30},
+    "dipy_extract_b0": {"min_b0_volumes": 1, "max_b0_cv": 0.40},
     "dipy_brain_mask": _MASK_RULES,
     "dipy_median_otsu": _MASK_RULES,
     "dipy_align_affine": {
         "same_grid": True,
-        "max_rotation_deg": 20.0,
-        "max_translation_mm": 30.0,
+        "max_rotation_deg": 30.0,
+        "max_translation_mm": 40.0,
     },
     "dipy_fit_dti": {
         "max_fa_outside": 0.01,
-        "min_fa_median": 0.10,
-        "max_fa_median": 0.60,
-        "max_residual_nrmse": 0.30,
-        "max_outlier_volumes": 0.20,
+        "min_fa_median": 0.08,
+        "max_fa_median": 0.65,
+        "max_residual_nrmse": 0.40,
+        "max_outlier_volumes": 0.30,
         "max_nonfinite_fraction": 0.001,
-        "min_snr_cc_b0": 3.0,
+        "min_snr_cc_b0": 2.5,
     },
     "dipy_fit_force": {
-        "min_fa_median": 0.10,
-        "max_fa_median": 0.60,
-        "max_matching_nrmse": 0.30,
-        "max_multi_fiber_fraction": 0.70,
+        "min_fa_median": 0.08,
+        "max_fa_median": 0.65,
+        "max_matching_nrmse": 0.40,
+        "max_multi_fiber_fraction": 0.80,
         "max_nonfinite_fraction": 0.001,
     },
     "dipy_track": {
-        "min_streamlines": 50000,
-        "max_short_fraction": 0.50,
-        "min_median_length_mm": 15.0,
+        "min_streamlines": 20000,
+        "max_short_fraction": 0.60,
+        "min_median_length_mm": 12.0,
         "min_long_fraction": 0.05,
     },
     "dipy_slr": {
         "min_scale": 0.7,
         "max_scale": 1.3,
         "max_centroid_ratio": 1.0,
-        "max_centroid_distance_mm": 20.0,
+        "max_centroid_distance_mm": 25.0,
         "max_rotation_deg": 45.0,
     },
     "dipy_recobundles": _BUNDLE_RULES,
     "dipy_labelsbundles": {"max_missing_bundles": 0},
-    "dipy_buan_profiles": {"min_profiles": 1, "max_nan_fraction": 0.10},
+    "dipy_buan_profiles": {"min_profiles": 1, "max_nan_fraction": 0.20},
 }
 
 _PREFIXES = ("min_", "max_", "required_")

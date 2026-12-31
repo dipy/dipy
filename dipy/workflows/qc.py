@@ -1354,14 +1354,17 @@ def qc_bias_correction(*, outputs, inputs, io_config):
         volumes.append(field)
         labels.append("bias field")
         inside = np.abs(field[mask & np.isfinite(field)])
-        if inside.size and inside.min() > 0:
+        low, high = np.percentile(inside, [1, 99]) if inside.size else (0, 0)
+        if low > 0:
             metrics.append(
                 _metric(
-                    name="Bias field max / min (foreground)",
-                    value=float(inside.max() / inside.min()),
+                    name="Bias field range (foreground)",
+                    value=float(high / low),
                     help="How much the estimated bias changes the intensity "
-                    "across the head; 1 means no correction.",
-                    measures={"bias_range": float(inside.max() / inside.min())},
+                    "across the head: its 99th over its 1st percentile, so "
+                    "that a few voxels at the edge of the head do not set it; "
+                    "1 means no correction.",
+                    measures={"bias_range": float(high / low)},
                 )
             )
     figures = [
@@ -3552,8 +3555,9 @@ def qc_generic(*, outputs, inputs, io_config, max_outputs=6):
     Parameters
     ----------
     outputs : dict
-        Stage outputs, ``out_<param> -> path``; every existing NIfTI file
-        but ``out_dir`` is checked.
+        Stage outputs, ``out_<param> -> path``; every existing NIfTI image
+        of 3 or more dimensions but ``out_dir`` is checked, not a matrix
+        saved as NIfTI, such as the ``B`` of ``dipy_fit_csd``.
     inputs : dict
         Resolved stage parameters; unused.
     io_config : dict
@@ -3570,7 +3574,11 @@ def qc_generic(*, outputs, inputs, io_config, max_outputs=6):
     """
     metrics, figures = [], []
     niftis = [
-        (k, p) for k, p in outputs.items() if k != "out_dir" and _is_nifti(path=p)
+        (k, p)
+        for k, p in outputs.items()
+        if k != "out_dir"
+        and _is_nifti(path=p)
+        and len(nib.load(_first_path(value=p)).shape) >= 3
     ]
     for key, path in niftis[:max_outputs]:
         data, _ = _load_volume(path=path)

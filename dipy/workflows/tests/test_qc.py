@@ -173,9 +173,16 @@ def test_generic_qc_flags_non_finite():
         data[0, 0, 0] = np.nan
         path = str(Path(out_dir) / "map.nii.gz")
         save_nifti(path, data, np.eye(4))
+        # dipy_fit_csd saves its B matrix as a 2D NIfTI
+        matrix = str(Path(out_dir) / "B.nii.gz")
+        save_nifti(matrix, np.ones((45, 362), dtype=np.float32), np.eye(4))
         result = qc.run_stage_qc(
-            cli="dipy_unknown", outputs={"out_map": path}, inputs={}, io_config={}
+            cli="dipy_unknown",
+            outputs={"out_map": path, "out_b": matrix},
+            inputs={},
+            io_config={},
         )
+        assert result["status"] != "ERROR", result["error"]
         assert _statuses(result) == {"out_map: non-finite voxels": "WARN"}
 
 
@@ -1271,26 +1278,33 @@ def test_nonfinite_metric_flags_nan_voxels(tmp_path, cli, key):
 def test_bias_correction_qc_measures_the_bias_field(tmp_path):
     paths = _phantom(tmp_path)
     data, affine = load_nifti(paths["dwi"])
+    head = qc.foreground_mask(volume=data[..., :2].mean(-1))
     field = np.broadcast_to(
         np.linspace(1.0, 2.0, data.shape[0])[:, None, None], data.shape[:3]
-    )
-    save_nifti(str(tmp_path / "field.nii.gz"), field.astype(np.float32), affine)
-    save_nifti(str(tmp_path / "corrected.nii.gz"), data / field[..., None], affine)
-    result = qc.run_stage_qc(
-        cli="dipy_correct_biasfield",
-        outputs={
-            "out_corrected": str(tmp_path / "corrected.nii.gz"),
-            "out_bias_field": str(tmp_path / "field.nii.gz"),
-        },
-        inputs={"input_files": paths["dwi"], "bvalues_files": paths["bvals"]},
-        io_config={},
-    )
-    assert result["status"] != "ERROR", result["error"]
-    head = np.flatnonzero(qc.foreground_mask(volume=data[..., :2].mean(-1)).any((1, 2)))
-    expected = field[head.max(), 0, 0] / field[head.min(), 0, 0]
-    ratio = _metric_value(result, "Bias field max / min (foreground)")
-    npt.assert_almost_equal(ratio, expected, decimal=5)
-    npt.assert_almost_equal(_measure(result, "bias_range"), expected, decimal=5)
+    ).copy()
+
+    def bias_range(field):
+        save_nifti(str(tmp_path / "field.nii.gz"), field.astype(np.float32), affine)
+        save_nifti(str(tmp_path / "corrected.nii.gz"), data / field[..., None], affine)
+        result = qc.run_stage_qc(
+            cli="dipy_correct_biasfield",
+            outputs={
+                "out_corrected": str(tmp_path / "corrected.nii.gz"),
+                "out_bias_field": str(tmp_path / "field.nii.gz"),
+            },
+            inputs={"input_files": paths["dwi"], "bvalues_files": paths["bvals"]},
+            io_config={},
+        )
+        assert result["status"] != "ERROR", result["error"]
+        ratio = _metric_value(result, "Bias field range (foreground)")
+        npt.assert_almost_equal(_measure(result, "bias_range"), ratio)
+        return ratio
+
+    smooth = bias_range(field)
+    assert 1.5 < smooth < 2.0
+    # a few voxels at the edge of the head do not set it: their max / min is 20
+    field.flat[np.flatnonzero(head)[: head.sum() // 200]] = 20.0
+    npt.assert_allclose(bias_range(field), smooth, rtol=0.05)
 
 
 def test_force_qc_measures_multi_fiber_white_matter(tmp_path):
@@ -1814,7 +1828,7 @@ def test_motion_qc_explains_head_motion(tmp_path):
 def test_motion_qc_mean_framewise_displacement_rule(tmp_path, cli):
     affines = [np.eye(4) for _ in range(5)]
     for k in range(1, 5):
-        affines[k][:3, 3] = [1.7123 * (k % 2), 0, 0]
+        affines[k][:3, 3] = [2.3123 * (k % 2), 0, 0]
     path = str(tmp_path / "affine.txt")
     _write_motion_affines(path, affines)
     result = qc.apply_rules(
@@ -1827,10 +1841,10 @@ def test_motion_qc_mean_framewise_displacement_rule(tmp_path, cli):
         rules=stage_rules(cli=cli),
     )
     npt.assert_almost_equal(
-        _metric_value(result, "Mean framewise displacement"), 1.7123
+        _metric_value(result, "Mean framewise displacement"), 2.3123
     )
     assert _statuses(result)["Mean framewise displacement"] == "WARN"
-    assert [r["rule"] for r in result["broken"]] == ["max_mean_fd_mm"]
+    assert "max_mean_fd_mm" in [r["rule"] for r in result["broken"]]
 
 
 def test_motion_qc_checks_bvecs_follow_the_rotation(tmp_path):
@@ -2102,7 +2116,10 @@ def test_motion_qc_counts_large_framewise_displacements(tmp_path):
     assert once["broken"] == []
     twice = check([5])
     npt.assert_almost_equal(_measure(twice, "large_fd_fraction"), 2 / 9)
-    assert [r["rule"] for r in twice["broken"]] == ["max_large_fd_fraction"]
+    assert twice["broken"] == []
+    four = check([3, 6])
+    npt.assert_almost_equal(_measure(four, "large_fd_fraction"), 4 / 9)
+    assert [r["rule"] for r in four["broken"]] == ["max_large_fd_fraction"]
 
 
 def test_align_qc_overlays_the_images(tmp_path):

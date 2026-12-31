@@ -133,7 +133,7 @@ Override the defaults of a command for every stage running it with a
 ``[qc_rules.<cli>]`` table, or those of one stage with its own ``qc_rules``::
 
     [qc_rules.dipy_info]
-    min_ndc = 0.25
+    min_ndc = 0.2
 
     [[pipeline]]
     name = "denoise"

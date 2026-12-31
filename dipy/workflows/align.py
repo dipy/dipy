@@ -2320,6 +2320,13 @@ class EddyCorrectionFlow(Workflow):
                 num_processes=num_processes,
                 verbose=True,
             )
+            carried = info["motion_carried"]
+            if carried.size:
+                logger.warning(
+                    f"{carried.size} volume(s) correlate too little with their "
+                    "prediction to measure their motion; they take the motion of "
+                    f"the closest measured volume: {carried.tolist()}"
+                )
             save_nifti(ocorrected, corrected, img.affine)
             np.savetxt(obvecs, bvecs_rot, fmt="%.8f")
             np.savetxt(obvals, bvals[None], fmt="%g")

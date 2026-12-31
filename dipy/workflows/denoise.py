@@ -4,7 +4,12 @@ import sys
 
 import numpy as np
 
-from dipy.core.gradients import gradient_table, mask_non_weighted_bvals
+from dipy.core.gradients import (
+    get_bval_indices,
+    gradient_table,
+    mask_non_weighted_bvals,
+    unique_bvals_tolerance,
+)
 from dipy.denoise.gibbs import gibbs_removal
 from dipy.denoise.localpca import localpca, mppca
 from dipy.denoise.nlmeans import nlmeans
@@ -58,8 +63,54 @@ def estimate_dwi_snr(*, data, b0s_mask):
     return float(signal / sigma)
 
 
+def estimate_shell_snr(*, data, bvals, b0_threshold=50, tol=20):
+    """Estimate the SNR of each diffusion-weighted shell.
+
+    Parameters
+    ----------
+    data : ndarray
+        4D diffusion data.
+    bvals : ndarray or None
+        b-values, one per volume. ``None`` treats every volume as one
+        diffusion-weighted shell.
+    b0_threshold : float, optional
+        b-value at or below which a volume counts as a b0.
+    tol : float, optional
+        Largest b-value difference within a shell.
+
+    Returns
+    -------
+    dict
+        ``median b-value of the shell -> SNR`` from
+        :func:`estimate_dwi_snr`, the key ``None``
+        for the single shell of ``bvals=None``; empty without a
+        diffusion-weighted volume.
+    """
+    if bvals is None:
+        return {
+            None: estimate_dwi_snr(data=data, b0s_mask=np.zeros(data.shape[-1], bool))
+        }
+    bvals = np.asarray(bvals, dtype=float)
+    dwi = ~mask_non_weighted_bvals(bvals, b0_threshold)
+    if not dwi.any():
+        return {}
+    snr = {}
+    for shell in unique_bvals_tolerance(bvals[dwi], tol=tol):
+        volumes = np.intersect1d(
+            get_bval_indices(bvals, shell, tol=tol), np.flatnonzero(dwi)
+        )
+        snr[int(round(np.median(bvals[volumes])))] = estimate_dwi_snr(
+            data=data[..., volumes], b0s_mask=np.zeros(len(volumes), bool)
+        )
+    return snr
+
+
+def _shell_text(*, bval):
+    return "" if bval is None else f" at b={bval}"
+
+
 def select_denoising_method(
-    *, n_volumes, n_dwi, snr, min_volumes=10, min_directions=30, min_snr=5.0
+    *, n_volumes, n_dwi, shell_snr, min_volumes=10, min_directions=30, min_snr=5.0
 ):
     """Choose a denoising method from the data characteristics.
 
@@ -73,7 +124,8 @@ def select_denoising_method(
 
     The criteria are checked in order and the first one that matches decides:
     ``min_volumes`` (non-local means), then ``min_directions`` (MP-PCA), then
-    ``min_snr`` (MP-PCA). Patch2Self is returned when none of them matches.
+    ``min_snr`` in any shell (MP-PCA). Patch2Self is returned when none of
+    them matches.
 
     Parameters
     ----------
@@ -81,15 +133,15 @@ def select_denoising_method(
         Number of volumes in the data (1 for 3D data).
     n_dwi : int
         Number of diffusion-weighted (non-b0) volumes.
-    snr : float
-        Estimated SNR of the diffusion-weighted volumes. ``nan`` disables the
-        SNR criterion.
+    shell_snr : dict
+        ``b-value -> estimated SNR`` of each diffusion-weighted shell, from
+        :func:`estimate_shell_snr`. A ``nan`` SNR is not checked.
     min_volumes : int, optional
         Below this number of volumes, use non-local means.
     min_directions : int, optional
         Minimum number of diffusion-weighted volumes for Patch2Self.
     min_snr : float, optional
-        Minimum SNR for Patch2Self.
+        Minimum SNR of every shell for Patch2Self.
 
     Returns
     -------
@@ -102,11 +154,17 @@ def select_denoising_method(
         return "nlmeans", f"{n_volumes} volume(s) < {min_volumes}"
     if n_dwi < min_directions:
         return "mppca", f"{n_dwi} diffusion-weighted volumes < {min_directions}"
-    if not np.isnan(snr) and snr < min_snr:
-        return "mppca", f"estimated SNR {snr:.1f} < {min_snr}"
+    measured = {b: s for b, s in shell_snr.items() if not np.isnan(s)}
+    if measured:
+        bval, snr = min(measured.items(), key=lambda item: item[1])
+        if snr < min_snr:
+            text = f"estimated SNR {snr:.1f}{_shell_text(bval=bval)} < {min_snr}"
+            return "mppca", text
     reason = f"{n_dwi} diffusion-weighted volumes"
-    if not np.isnan(snr):
-        reason += f", estimated SNR {snr:.1f}"
+    if measured:
+        reason += ", estimated SNR " + ", ".join(
+            f"{s:.1f}{_shell_text(bval=b)}" for b, s in measured.items()
+        )
     return "patch2self", reason
 
 
@@ -139,7 +197,7 @@ def choose_denoising_method(
     min_directions : int, optional
         See :func:`select_denoising_method`.
     min_snr : float, optional
-        See :func:`select_denoising_method`.
+        See :func:`select_denoising_method`; checked in every shell.
 
     Returns
     -------
@@ -157,11 +215,15 @@ def choose_denoising_method(
     b0s_mask = np.zeros(n_volumes, dtype=bool)
     if bvals is not None:
         b0s_mask = mask_non_weighted_bvals(np.asarray(bvals), b0_threshold)
-    snr = estimate_dwi_snr(data=data, b0s_mask=b0s_mask) if data.ndim == 4 else np.nan
+    shell_snr = (
+        estimate_shell_snr(data=data, bvals=bvals, b0_threshold=b0_threshold)
+        if data.ndim == 4
+        else {}
+    )
     chosen, reason = select_denoising_method(
         n_volumes=n_volumes,
         n_dwi=int((~b0s_mask).sum()),
-        snr=snr,
+        shell_snr=shell_snr,
         min_volumes=min_volumes,
         min_directions=min_directions,
         min_snr=min_snr,
@@ -213,7 +275,7 @@ class DenoiseFlow(Workflow):
 
         1. fewer than ``min_volumes`` volumes: 'nlmeans';
         2. fewer than ``min_directions`` diffusion-weighted volumes: 'mppca';
-        3. estimated SNR below ``min_snr``: 'mppca';
+        3. estimated SNR below ``min_snr`` in any shell: 'mppca';
         4. otherwise 'patch2self', or 'mppca' when no ``bvalues_files`` is
            given.
 
@@ -246,8 +308,8 @@ class DenoiseFlow(Workflow):
             'patch2self'; otherwise 'mppca' is used. Checked after
             ``min_volumes`` and before ``min_snr``.
         min_snr : float, optional
-            'auto' only. Minimum estimated SNR of the diffusion-weighted
-            volumes for 'patch2self'; otherwise 'mppca' is used. Checked last,
+            'auto' only. Minimum estimated SNR of every diffusion-weighted
+            shell for 'patch2self'; otherwise 'mppca' is used. Checked last,
             only when ``min_volumes`` and ``min_directions`` are both
             satisfied.
         patch_radius : variable int, optional
