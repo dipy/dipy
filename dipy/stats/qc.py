@@ -45,6 +45,12 @@ def find_qspace_neighbors(gtab):
     dwi_mask = np.logical_not(gtab.b0s_mask)
     dwi_indices = np.flatnonzero(dwi_mask)
 
+    if len(dwi_indices) < 2:
+        raise ValueError(
+            "Unable to find q-space neighbors. At least two DWI "
+            "(b > 0) volumes are required."
+        )
+
     # Get a pseudo-qspace value for b>0s
     qvecs = np.sqrt(gtab.bvals)[:, np.newaxis] * gtab.bvecs
 

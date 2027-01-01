@@ -6,6 +6,7 @@ from dipy.core.gradients import gradient_table
 from dipy.stats.qc import (
     dwi_contrast,
     find_qspace_contrast,
+    find_qspace_neighbors,
     neighboring_dwi_correlation,
 )
 
@@ -345,3 +346,39 @@ def test_find_qspace_contrast_nearly_parallel():
         match="At least one non-parallel DWI direction is required",
     ):
         find_qspace_contrast(gtab)
+
+
+@pytest.mark.parametrize(
+    ("bvals", "bvecs"),
+    [
+        (
+            np.array([0, 1000]),
+            np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]),
+        ),
+        (
+            np.array([1000]),
+            np.array([[1.0, 0.0, 0.0]]),
+        ),
+        (
+            np.array([0, 0]),
+            np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]),
+        ),
+    ],
+)
+def test_find_qspace_neighbors_insufficient_dwi(bvals, bvecs):
+    """Test that fewer than two DWI volumes raises a ValueError."""
+    gtab = gradient_table(bvals, bvecs=bvecs, b0_threshold=50)
+
+    with pytest.raises(ValueError, match="At least two DWI"):
+        find_qspace_neighbors(gtab)
+
+
+def test_neighboring_dwi_correlation_single_dwi():
+    """Test that NDC raises a ValueError with only one DWI volume."""
+    bvals = np.array([0, 1000])
+    bvecs = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+    gtab = gradient_table(bvals, bvecs=bvecs, b0_threshold=50)
+    dwi_data = np.ones((2, 2, 2, 2))
+
+    with pytest.raises(ValueError, match="At least two DWI"):
+        neighboring_dwi_correlation(dwi_data, gtab)
