@@ -531,9 +531,9 @@ class MutualInformationMetric:
             specifies the proportion of voxels to be used. The default is
             None.
         num_threads : int or None, optional
-            Number of OpenMP threads to use for dense image gradient
-            computation. If None, use DIPY's default thread count. Ignored
-            when sparse sampling is used.
+            Number of OpenMP threads for dense image gradients and 3D joint
+            histogram gradients. None uses DIPY's default thread count.
+            Ignored when sparse sampling is used.
 
         Notes
         -----
@@ -815,6 +815,7 @@ class MutualInformationMetric:
                     mgrad,
                     smask=static_mask_values,
                     mmask=moving_mask_values,
+                    num_threads=self.num_threads,
                 )
             else:  # Sparse case
                 # Compute the gradient of moving at the sampling points
