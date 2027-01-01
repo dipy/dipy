@@ -47,6 +47,7 @@ import numpy.linalg as npl
 import scipy.ndimage as ndimage
 
 from dipy.align import crosscorr as cc, vector_fields as vf
+from dipy.align._moments import center_3d
 from dipy.align.imwarp import ScaleSpace, get_direction_and_spacings
 from dipy.align.parzenhist import (
     ParzenJointHistogram,
@@ -1417,7 +1418,11 @@ class AffineRegistration:
         elif isinstance(starting_affine, str):
             if starting_affine == "mass":
                 affine_map = transform_centers_of_mass(
-                    static_masked, static_grid2world, moving_masked, moving_grid2world
+                    static_masked,
+                    static_grid2world,
+                    moving_masked,
+                    moving_grid2world,
+                    num_threads=getattr(self.metric, "num_threads", None),
                 )
                 self.starting_affine = affine_map.affine
                 logger.info(f"starting_affine in imaffine: {self.starting_affine}")
@@ -1677,7 +1682,23 @@ class AffineRegistration:
         return affine_map
 
 
-def transform_centers_of_mass(static, static_grid2world, moving, moving_grid2world):
+def _center_of_mass(image, num_threads):
+    array = np.asarray(image)
+    if (
+        array.ndim == 3
+        and array.flags.c_contiguous
+        and array.flags.aligned
+        and array.dtype in (np.float32, np.float64)
+    ):
+        center = center_3d(array, num_threads)
+        if center is not None:
+            return center
+    return ndimage.center_of_mass(np.array(array))
+
+
+def transform_centers_of_mass(
+    static, static_grid2world, moving, moving_grid2world, *, num_threads=None
+):
     r"""Transformation to align the center of mass of the input images.
 
     Parameters
@@ -1690,6 +1711,9 @@ def transform_centers_of_mass(static, static_grid2world, moving, moving_grid2wor
         moving image
     moving_grid2world : array, shape (dim+1, dim+1)
         the voxel-to-space transformation of the moving image
+    num_threads : int or None, optional
+        Thread count for contiguous 3D floating-point images. By default,
+        use the OpenMP thread count.
 
     Returns
     -------
@@ -1704,9 +1728,9 @@ def transform_centers_of_mass(static, static_grid2world, moving, moving_grid2wor
         static_grid2world = np.eye(dim + 1)
     if moving_grid2world is None:
         moving_grid2world = np.eye(dim + 1)
-    c_static = ndimage.center_of_mass(np.array(static))
+    c_static = _center_of_mass(static, num_threads)
     c_static = static_grid2world.dot(c_static + (1,))
-    c_moving = ndimage.center_of_mass(np.array(moving))
+    c_moving = _center_of_mass(moving, num_threads)
     c_moving = moving_grid2world.dot(c_moving + (1,))
     transform = np.eye(dim + 1)
     transform[:dim, dim] = (c_moving - c_static)[:dim]
