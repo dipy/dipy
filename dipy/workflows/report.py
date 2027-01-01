@@ -9,7 +9,6 @@ every page opens with a double-click, without a web server.
 
 from datetime import datetime
 import html
-import importlib
 import json
 import math
 import os
@@ -18,12 +17,13 @@ import re
 import shlex
 import urllib.parse
 
-from dipy.desktop.constants import SKYLINE_FORMATS
+from dipy.desktop.constants import MAX_LINK_FILES, SKYLINE_FORMATS
 from dipy.desktop.links import skyline_argument, skyline_url
 from dipy.utils.bibliography import format_references
 from dipy.utils.logging import logger
-from dipy.workflows.cli import cli_extra_args, cli_flows
-from dipy.workflows.qc import STATUS_LEVELS
+from dipy.workflows.cli import cli_extra_args, cli_flows, cli_workflow_class
+from dipy.workflows.qc import worst_status
+from dipy.workflows.qc_rules import format_rule, format_rule_value
 from dipy.workflows.references import pinned_arguments, workflow_citation_keys
 
 HTML_TEMPLATE = """<!DOCTYPE html>
@@ -551,6 +551,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             color: #475569;
             border: 1px solid #cbd5e1;
         }}
+        .badge-blocked {{
+            background: #fef2f2;
+            color: #991b1b;
+            border: 1px dashed #f87171;
+        }}
         /* ── QC ──────────────────────────────────────────────── */
         .badge-pass {{
             background: #f0fdf4;
@@ -588,6 +593,40 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             display: block;
             margin: 0 auto;
         }}
+        .metric-help {{
+            color: #6b7280;
+            font-size: 12px;
+            margin-top: 2px;
+        }}
+
+        .info-list {{
+            color: #374151;
+            font-size: 13px;
+            line-height: 1.7;
+            padding-left: 20px;
+        }}
+
+        .qc-summary {{
+            background: #fff7ed;
+            border-left: 3px solid #E87722;
+            border-radius: 6px;
+            padding: 10px 14px;
+            margin: 12px 0;
+            color: #374151;
+        }}
+
+        .qc-stop {{
+            background: #fef2f2;
+            border-left: 3px solid #dc2626;
+            border-radius: 6px;
+            padding: 10px 14px;
+            margin: 12px 0;
+            color: #7f1d1d;
+        }}
+        .qc-stop ul {{
+            margin: 6px 0 0 18px;
+        }}
+
         .figure-note {{
             border-top: 1px solid #e5e7eb;
             color: #6b7280;
@@ -809,7 +848,49 @@ def _run_badge(*, record):
         return (
             f'<span class="stage-badge badge-optional" title="{reason}">Skipped</span>'
         )
+    if skipped == "blocked":
+        reason = html.escape(record.get("reason", ""), quote=True)
+        return (
+            f'<span class="stage-badge badge-blocked" title="{reason}">'
+            "Not Computed</span>"
+        )
     return ""
+
+
+def _rules_section(*, qc, cli):
+    """Hard QC rule box and table of a stage, both empty when it has no rule."""
+    results = qc.get("rules") or []
+    if not results:
+        return "", ""
+    rows = "".join(
+        f"<tr><td><code>{html.escape(r['rule'])}</code></td>"
+        '<td class="metric-value">'
+        f"{html.escape(format_rule_value(value=r['value']))}</td>"
+        '<td class="metric-value">'
+        f"{html.escape(format_rule_value(value=r['limit']))}</td>"
+        f"<td>{_badge(status={True: 'PASS', False: 'FAIL', None: 'INFO'}[r['ok']])}"
+        "</td></tr>"
+        for r in results
+    )
+    stop = ""
+    broken = qc.get("broken") or []
+    if broken:
+        items = "".join(
+            f"<li>{html.escape(format_rule(result=r))}</li>" for r in broken
+        )
+        stop = (
+            '<div class="qc-stop"><strong>This stage broke hard QC rule'
+            f"{'s' if len(broken) > 1 else ''}.</strong> The stages that depend "
+            "on it are not computed. Check the figures and metrics below; if the "
+            f"result is acceptable, relax the rule under <code>[qc_rules.{html.escape(cli)}]"
+            "</code> of the configuration, or rerun with "
+            f"<code>--continue_on_error</code>.<ul>{items}</ul></div>"
+        )
+    table = (
+        "<h3>Hard QC Rules</h3><table><thead><tr><th>Rule</th><th>Value</th>"
+        f"<th>Limit</th><th>Status</th></tr></thead><tbody>{rows}</tbody></table>"
+    )
+    return stop, table
 
 
 def _duration(*, record):
@@ -1017,11 +1098,12 @@ def skyline_files(*, root):
 
 
 def _output_items(*, outputs, page_dir):
-    """Output list of a stage, each file with a button that opens it.
+    """Output list of a stage, with one button opening them all in Skyline.
 
-    A file Skyline can display gets a button that launches it there, which
-    needs the report to be served; every other file is opened by the browser
-    through a plain link.
+    Every file Skyline can display, up to ``MAX_LINK_FILES``, is loaded by a
+    single button at the top of the list, in one Skyline window where the viewer switches between
+    them; launching it needs the report to be served. Every other file is
+    opened by the browser through a plain link.
 
     Parameters
     ----------
@@ -1035,34 +1117,41 @@ def _output_items(*, outputs, page_dir):
     str
         HTML fragment.
     """
-    items = ""
+    items, viewable = "", []
     for key, path in outputs.items():
         path = str(path)
-        if key == "out_dir" or not Path(path).exists():
-            button = ""
-        elif path.endswith(SKYLINE_FORMATS):
-            targets = [skyline_key(path=path, page_dir=page_dir)]
-            command = skyline_command(paths=[Path(path).absolute()])
-            url = skyline_url(paths=[path])
-            arguments = html.escape(
-                f"{json.dumps(targets)}, {json.dumps(command)}, {json.dumps(url)}",
-                quote=True,
-            )
-            button = (
-                f'<button class="qc-open" onclick="qcOpen({arguments})">'
-                f"Open in Skyline</button>"
-            )
-        else:
-            href = html.escape(_href(path=path, page_dir=page_dir), quote=True)
-            button = (
-                f'<a class="qc-open" href="{href}" target="_blank" '
-                'rel="noopener">Open</a>'
-            )
+        button = ""
+        if key != "out_dir" and Path(path).is_file():
+            if path.endswith(SKYLINE_FORMATS):
+                viewable.append(path)
+            else:
+                href = html.escape(_href(path=path, page_dir=page_dir), quote=True)
+                button = (
+                    f'<a class="qc-open" href="{href}" target="_blank" '
+                    'rel="noopener">Open</a>'
+                )
         items += (
             f'<div class="output-item"><strong>{html.escape(key)}</strong>'
             f"<code>{html.escape(path)}</code>{button}</div>"
         )
-    return items
+    if not viewable:
+        return items
+    total, viewable = len(viewable), viewable[:MAX_LINK_FILES]
+    targets = [skyline_key(path=path, page_dir=page_dir) for path in viewable]
+    command = skyline_command(paths=[Path(path).absolute() for path in viewable])
+    url = skyline_url(paths=viewable)
+    arguments = html.escape(
+        f"{json.dumps(targets)}, {json.dumps(command)}, {json.dumps(url)}",
+        quote=True,
+    )
+    if total > len(viewable):
+        label = f"Open the first {len(viewable)} of {total} files in Skyline"
+    elif total == 1:
+        label = "Open in Skyline"
+    else:
+        label = f"Open all {total} files in Skyline"
+    button = f'<button class="qc-open" onclick="qcOpen({arguments})">{label}</button>'
+    return button + items
 
 
 def render_stage_section(*, record, number, anchor, page_dir):
@@ -1087,7 +1176,13 @@ def render_stage_section(*, record, number, anchor, page_dir):
     """
     qc = record["qc"]
     rows = "".join(
-        f"<tr><td>{html.escape(m['name'])}</td>"
+        f"<tr><td>{html.escape(m['name'])}"
+        + (
+            f'<div class="metric-help">{html.escape(m["help"])}</div>'
+            if m.get("help")
+            else ""
+        )
+        + "</td>"
         f'<td class="metric-value">{_format_value(value=m["value"], unit=m["unit"])}</td>'
         f"<td>{html.escape(m['rule'])}</td><td>{_badge(status=m['status'])}</td></tr>"
         for m in qc["metrics"]
@@ -1115,6 +1210,13 @@ def render_stage_section(*, record, number, anchor, page_dir):
         if qc["error"]
         else ""
     )
+    summary_class = "qc-stop" if record.get("skipped") == "blocked" else "qc-summary"
+    summary = (
+        f'<p class="{summary_class}">{html.escape(qc["summary"])}</p>'
+        if qc.get("summary")
+        else ""
+    )
+    stop, rules = _rules_section(qc=qc, cli=str(record.get("cli", "")))
     outputs = _output_items(outputs=record.get("outputs", {}), page_dir=page_dir)
     if outputs:
         outputs = f'<h3>Output Files</h3><div class="output-list">{outputs}</div>'
@@ -1127,7 +1229,7 @@ def render_stage_section(*, record, number, anchor, page_dir):
         </div>
         <p><strong>CLI Command:</strong>
             <code>{html.escape(str(record.get("cli", "N/A")))}</code></p>
-        {error}{metrics}{figures}{outputs}
+        {error}{stop}{summary}{metrics}{rules}{figures}{outputs}
     </div>
     """
 
@@ -1386,7 +1488,8 @@ def generate_summary_section(*, config, execution_info, records):
         Pipeline configuration; reads the ``[General]`` metadata and
         ``io.out_dir``.
     execution_info : dict
-        Execution information; reads ``stages`` and ``total_time``.
+        Execution information; reads ``stages``, ``total_time`` and
+        ``warnings``.
     records : list of dict or None
         Stage records, ``None`` for stages without one.
 
@@ -1397,11 +1500,16 @@ def generate_summary_section(*, config, execution_info, records):
     """
     general = config.get("General", {})
     statuses = [r["qc"]["status"] for r in records if r is not None]
-    worst = max(statuses, key=STATUS_LEVELS.index, default="INFO")
+    worst = worst_status(statuses)
+    warnings = "".join(
+        f'<div class="qc-summary"><strong>Warning:</strong> {html.escape(w)}</div>'
+        for w in execution_info.get("warnings", [])
+    )
 
     return """
     <section id="summary">
         <h1>Summary</h1>
+        {warnings}
         <div class="stat-row">
             <div class="stat-card">
                 <div class="stat-label">Total Stages</div>
@@ -1451,6 +1559,7 @@ def generate_summary_section(*, config, execution_info, records):
         total_time=execution_info.get("total_time", 0),
         worst=_badge(status=worst),
         out_dir=html.escape(str(config.get("io", {}).get("out_dir", "."))),
+        warnings=warnings,
     )
 
 
@@ -1540,7 +1649,7 @@ def generate_pipeline_section(*, dag_visualization, execution_order):
     """
 
 
-def generate_methods_section(*, records, pipeline_name):
+def generate_methods_section(*, records, pipeline_name, renamed_outputs=()):
     """Generate methods section with workflow citations.
 
     Parameters
@@ -1549,6 +1658,9 @@ def generate_methods_section(*, records, pipeline_name):
         Stage records.
     pipeline_name : str
         Name of the pipeline.
+    renamed_outputs : sequence of str, optional
+        Outputs renamed so that stages do not overwrite each other, listed
+        under the references.
 
     Returns
     -------
@@ -1561,9 +1673,8 @@ def generate_methods_section(*, records, pipeline_name):
         cli_name = record.get("cli")
         if cli_name not in cli_flows:
             continue
-        module_name, class_name = cli_flows[cli_name]
         try:
-            flow = getattr(importlib.import_module(module_name), class_name)
+            flow = cli_workflow_class(cli=cli_name)
             first_line = (
                 flow.__doc__.strip().split("\n")[0] if flow.__doc__ else cli_name
             )
@@ -1583,6 +1694,15 @@ def generate_methods_section(*, records, pipeline_name):
         f'<div class="citation">{html.escape(citation)}</div>'
         for citation in format_references(keys)
     )
+    information = (
+        "<h2>Information</h2>"
+        "<p>Output files renamed so that stages do not overwrite each other:</p>"
+        '<ul class="info-list">'
+        + "".join(f"<li>{html.escape(note)}</li>" for note in renamed_outputs)
+        + "</ul>"
+        if renamed_outputs
+        else ""
+    )
     return f"""
     <section id="methods">
         <h1>Methods</h1>
@@ -1601,6 +1721,7 @@ DIPY, a library for the analysis of diffusion MRI data.
 Frontiers in Neuroinformatics, vol.8, no.8.
 https://doi.org/10.3389/fninf.2014.00008</div>
             {references}
+            {information}
         </div>
     </section>
     """
@@ -1681,7 +1802,9 @@ def generate_html_report(
         )
         + "</section>"
         + generate_methods_section(
-            records=[r for _, r in stages], pipeline_name=pipeline_name
+            records=[r for _, r in stages],
+            pipeline_name=pipeline_name,
+            renamed_outputs=execution_info.get("renamed_outputs", ()),
         )
     )
 

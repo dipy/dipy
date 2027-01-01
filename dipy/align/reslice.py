@@ -202,6 +202,33 @@ def isotropic_voxel_size(zooms, *, step=None):
     return min(candidates, key=lambda c: abs(np.log(c**3 / volume)))
 
 
+def resliced_grid(shape, zooms, *, new_zooms=None):
+    """Grid and voxel size of an image resliced by :func:`reslice`.
+
+    Parameters
+    ----------
+    shape : tuple of int
+        Shape of the image; its first three values are the spatial grid.
+    zooms : array-like, shape (3,)
+        Voxel size of the image.
+    new_zooms : float or array-like, shape (3,), optional
+        Voxel size after reslicing. If None, the isotropic voxel size of
+        :func:`isotropic_voxel_size`.
+
+    Returns
+    -------
+    new_shape : tuple of int
+        Spatial grid of the resliced image.
+    new_zooms : ndarray, shape (3,)
+        Voxel size of the resliced image.
+    """
+    if new_zooms is None:
+        new_zooms = isotropic_voxel_size(zooms)
+    new_zooms = np.broadcast_to(np.asarray(new_zooms, dtype="f8"), (3,))
+    new_shape = np.asarray(zooms, dtype="f8") / new_zooms * np.asarray(shape[:3])
+    return tuple(int(n) for n in np.round(new_shape)), new_zooms
+
+
 @warning_for_keywords()
 def reslice(
     data,
@@ -314,14 +341,11 @@ def reslice(
     # input to scipy's affine_transform is [0, 0, 0]
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", message=".*scipy.*18.*", category=UserWarning)
-        if new_zooms is None:
-            new_zooms = (isotropic_voxel_size(zooms),) * 3
-        new_zooms = np.array(new_zooms, dtype="f8")
+        grid, new_zooms = resliced_grid(data.shape, zooms, new_zooms=new_zooms)
         zooms = np.array(zooms, dtype="f8")
         scale = new_zooms / zooms
         if new_shape is None:
-            new_shape = zooms / new_zooms * np.array(data.shape[:3])
-            new_shape = tuple(np.round(new_shape).astype("i8"))
+            new_shape = grid
 
         if data.ndim not in (3, 4):
             raise ValueError(

@@ -349,6 +349,7 @@ class BundleAnalysisTractometryFlow(Workflow):
         bundle_folder=None,
         orig_bundle_folder=None,
         metric_folder=None,
+        metric_names=None,
         no_disks=100,
         out_dir="",
     ):
@@ -394,6 +395,11 @@ class BundleAnalysisTractometryFlow(Workflow):
             Override path for the metric files (replaces
             ``<subject_folder>/anatomical_measures``). Only used in
             single-subject mode.
+        metric_names : variable string, optional
+            Metrics to profile, named after their file without extension,
+            e.g. ``fa md s0`` for ``fa.nii.gz``, ``md.nii.gz`` and
+            ``s0.nii.gz``. Every 3D metric file of the metric folder is
+            profiled when not given. Only used in single-subject mode.
         no_disks : integer, optional
             Number of disks used for dividing bundle into disks.
         out_dir : string or Path, optional
@@ -420,6 +426,7 @@ class BundleAnalysisTractometryFlow(Workflow):
                 bundle_folder=bundle_folder,
                 orig_bundle_folder=orig_bundle_folder,
                 metric_folder=metric_folder,
+                metric_names=metric_names,
             )
         else:
             self._run_group(model_bundle_folder, subject_path, no_disks, out_dir)
@@ -484,6 +491,7 @@ class BundleAnalysisTractometryFlow(Workflow):
         bundle_folder=None,
         orig_bundle_folder=None,
         metric_folder=None,
+        metric_names=None,
     ):
         """Run single-subject tractometry saving ``.npy`` profile arrays.
 
@@ -506,6 +514,9 @@ class BundleAnalysisTractometryFlow(Workflow):
         metric_folder : string or Path, optional
             Path to the metric files. Defaults to
             ``<subject_path>/anatomical_measures``.
+        metric_names : str or list of str, optional
+            Metrics to profile, by file name without extension. All the
+            metric files of ``metric_folder`` when ``None``.
 
         """
         bundle_folder = (
@@ -545,8 +556,21 @@ class BundleAnalysisTractometryFlow(Workflow):
         if not org_list:
             logger.info("No original bundle files found in the specified folder")
             sys.exit(1)
+        metric_files = sorted(metric_folder.glob("*.nii.gz"))
+        if metric_names:
+            if isinstance(metric_names, str):
+                metric_names = [metric_names]
+            available = {f.name.removesuffix(".nii.gz"): f for f in metric_files}
+            missing = [name for name in metric_names if name not in available]
+            if missing:
+                logger.error(
+                    f"Metric(s) {', '.join(missing)} not found in {metric_folder}. "
+                    f"Available: {', '.join(sorted(available))}"
+                )
+                sys.exit(1)
+            metric_files = [available[name] for name in metric_names]
         metrics = []
-        for metric_file in sorted(metric_folder.glob("*.nii.gz")):
+        for metric_file in metric_files:
             metric, affine = load_nifti(metric_file)
             if metric.ndim > 3:
                 logger.info(

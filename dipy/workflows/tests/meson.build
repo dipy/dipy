@@ -10,6 +10,7 @@ python_sources = [
   'test_masking.py',
   'test_nn.py',
   'test_qc.py',
+  'test_qc_rules.py',
   'test_reconst_csa_csd.py',
   'test_reconst_dki.py',
   'test_reconst_dti.py',

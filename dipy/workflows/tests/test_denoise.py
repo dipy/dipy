@@ -18,7 +18,9 @@ from dipy.workflows.denoise import (
     MPPCAFlow,
     NLMeansFlow,
     Patch2SelfFlow,
+    choose_denoising_method,
     estimate_dwi_snr,
+    estimate_shell_snr,
     select_denoising_method,
 )
 
@@ -197,24 +199,80 @@ def test_gibbs_flow(tmp_path):
 
 
 def test_select_denoising_method():
-    method, _ = select_denoising_method(n_volumes=1, n_dwi=0, snr=np.nan)
+    method, _ = select_denoising_method(n_volumes=1, n_dwi=0, shell_snr={})
     npt.assert_equal(method, "nlmeans")
-    method, _ = select_denoising_method(n_volumes=5, n_dwi=4, snr=50.0)
+    method, _ = select_denoising_method(n_volumes=5, n_dwi=4, shell_snr={None: 50.0})
     npt.assert_equal(method, "nlmeans")
-    method, _ = select_denoising_method(n_volumes=21, n_dwi=20, snr=50.0)
+    method, _ = select_denoising_method(n_volumes=21, n_dwi=20, shell_snr={None: 50.0})
     npt.assert_equal(method, "mppca")
-    method, _ = select_denoising_method(n_volumes=65, n_dwi=64, snr=3.0)
+    method, _ = select_denoising_method(n_volumes=65, n_dwi=64, shell_snr={None: 3.0})
     npt.assert_equal(method, "mppca")
-    method, _ = select_denoising_method(n_volumes=65, n_dwi=64, snr=np.nan)
-    npt.assert_equal(method, "patch2self")
-    method, _ = select_denoising_method(n_volumes=65, n_dwi=64, snr=20.0)
-    npt.assert_equal(method, "patch2self")
     method, _ = select_denoising_method(
-        n_volumes=21, n_dwi=20, snr=20.0, min_directions=10
+        n_volumes=65, n_dwi=64, shell_snr={None: np.nan}
     )
     npt.assert_equal(method, "patch2self")
-    method, _ = select_denoising_method(n_volumes=65, n_dwi=64, snr=3.0, min_snr=2.0)
+    method, _ = select_denoising_method(n_volumes=65, n_dwi=64, shell_snr={None: 20.0})
     npt.assert_equal(method, "patch2self")
+    method, _ = select_denoising_method(
+        n_volumes=21, n_dwi=20, shell_snr={None: 20.0}, min_directions=10
+    )
+    npt.assert_equal(method, "patch2self")
+    method, _ = select_denoising_method(
+        n_volumes=65, n_dwi=64, shell_snr={None: 3.0}, min_snr=2.0
+    )
+    npt.assert_equal(method, "patch2self")
+    method, reason = select_denoising_method(
+        n_volumes=129, n_dwi=128, shell_snr={1000: 20.0, 3000: 4.0}
+    )
+    npt.assert_equal(method, "mppca")
+    npt.assert_equal(reason, "estimated SNR 4.0 at b=3000 < 5.0")
+    method, reason = select_denoising_method(
+        n_volumes=129, n_dwi=128, shell_snr={1000: 20.0, 3000: 6.0}
+    )
+    npt.assert_equal(method, "patch2self")
+    npt.assert_equal(
+        reason,
+        "128 diffusion-weighted volumes, estimated SNR 20.0 at b=1000, 6.0 at b=3000",
+    )
+
+
+@set_random_number_generator()
+def test_choose_denoising_method(rng=None):
+    data = rng.normal(100, 1, size=(10, 10, 10, 40)).astype(np.float32)
+    bvals = np.r_[0, np.full(39, 1000.0)]
+    npt.assert_equal(choose_denoising_method(data=data, bvals=bvals)[0], "patch2self")
+    method, reason = choose_denoising_method(data=data, bvals=None)
+    npt.assert_equal(method, "mppca")
+    npt.assert_equal(reason, "no b-values file for 'patch2self'")
+    npt.assert_equal(
+        choose_denoising_method(data=data, bvals=bvals, min_directions=50)[0],
+        "mppca",
+    )
+    npt.assert_equal(
+        choose_denoising_method(data=data[..., 0], bvals=None)[0], "nlmeans"
+    )
+    method, reason = choose_denoising_method(
+        data=data, bvals=np.r_[np.zeros(15), np.full(25, 1000.0)]
+    )
+    npt.assert_equal(method, "mppca")
+    npt.assert_equal(reason, "25 diffusion-weighted volumes < 30")
+    noisy = np.zeros((20, 20, 10, 40), dtype=np.float32)
+    noisy[5:15, 5:15, 2:8, :20] = 100
+    noisy[5:15, 5:15, 2:8, 20:] = 5
+    noisy = gaussian_filter(noisy, sigma=(2, 2, 2, 0))
+    noisy += 2 * rng.standard_normal(noisy.shape).astype(np.float32)
+    two_shells = np.r_[0, np.full(19, 1000.0), np.full(20, 3000.0)]
+    snr = estimate_shell_snr(data=noisy, bvals=two_shells)
+    npt.assert_equal(sorted(snr), [1000, 3000])
+    assert_greater(snr[1000], 5 * snr[3000])
+    method, reason = choose_denoising_method(
+        data=noisy, bvals=two_shells, min_directions=10, min_snr=snr[3000] + 0.1
+    )
+    npt.assert_equal(method, "mppca")
+    assert_true(reason.endswith(f"at b=3000 < {snr[3000] + 0.1}"))
+    method, reason = choose_denoising_method(data=data, bvals=bvals, method="NLMeans")
+    npt.assert_equal(method, "nlmeans")
+    npt.assert_equal(reason, "requested in the configuration")
 
 
 @set_random_number_generator()
@@ -228,6 +286,14 @@ def test_estimate_dwi_snr(rng=None):
     assert_greater(snr, 10)
     assert_less(snr, 50)
     assert_true(np.isnan(estimate_dwi_snr(data=data, b0s_mask=np.ones(6, bool))))
+    bvals = np.array([0, 1000, 1000, 1010, 2000, 2000])
+    snr = estimate_shell_snr(data=data, bvals=bvals)
+    npt.assert_equal(sorted(snr), [1000, 2000])
+    npt.assert_allclose(
+        snr[1000], estimate_dwi_snr(data=data[..., 1:4], b0s_mask=np.zeros(3, bool))
+    )
+    npt.assert_equal(list(estimate_shell_snr(data=data, bvals=None)), [None])
+    npt.assert_equal(estimate_shell_snr(data=data, bvals=np.zeros(6)), {})
 
 
 @set_random_number_generator()

@@ -1,6 +1,7 @@
 from pathlib import Path
 import sys
 
+import nibabel as nib
 import numpy as np
 
 from dipy.align.disco import synb0_syn
@@ -328,6 +329,8 @@ class Synb0SynFlow(Workflow):
         out_field="field.nii.gz",
         pe_direction=None,
         bvalues_files=None,
+        field_only=False,
+        field_units="mm",
     ):
         """Synb0-SyN distortion correction for diffusion MRI data.
 
@@ -385,11 +388,22 @@ class Synb0SynFlow(Workflow):
         bvalues_files : string or Path, optional
             b-values file of the DWI. If given and volume ``b0_index`` is not
             a b0, the first b0 is used.
+        field_only : bool, optional
+            Save only the field, for ``dipy_correct_eddy`` to apply it with
+            the eddy-current and motion correction. Only volume ``b0_index``
+            is warped.
+        field_units : string, optional
+            Units of the saved field along the phase-encoding axis: 'mm' or
+            'voxels', as ``dipy_correct_sucor`` saves it.
 
         References
         ----------
         .. footbibliography::
         """
+        if field_units not in ("mm", "voxels"):
+            raise ValueError(
+                f"field_units must be 'mm' or 'voxels', not {field_units!r}"
+            )
         if pe_direction:
             pe_axis = phase_encoding_axis(direction=pe_direction)
         b0_index = handle_b0_idx(b0_index, bvalues_files)
@@ -412,12 +426,18 @@ class Synb0SynFlow(Workflow):
                 logger.info(f"Loading T1 mask file {t1_mask_file}")
                 t1_mask, _ = load_nifti(t1_mask_file)
 
+            field_index = b0_index
+            if field_only and dwi_data.ndim == 4:
+                dwi_data, field_index = dwi_data[..., b0_index], 0
+                if dwi_mask is not None and dwi_mask.ndim == 4:
+                    dwi_mask = dwi_mask[..., b0_index]
+
             corrected_dwi, field = synb0_syn(
                 dwi=dwi_data,
                 T1=t1_data,
                 dwi_affine=dwi_affine,
                 T1_affine=t1_affine,
-                b0_index=b0_index,
+                b0_index=field_index,
                 dwi_mask=dwi_mask,
                 T1_mask=t1_mask,
                 pe_axis=pe_axis,
@@ -428,8 +448,11 @@ class Synb0SynFlow(Workflow):
                 num_threads=num_threads,
             )
 
-            logger.info(f"Saving corrected DWI to {ocorrected}")
-            save_nifti(ocorrected, corrected_dwi, dwi_affine)
+            if not field_only:
+                logger.info(f"Saving corrected DWI to {ocorrected}")
+                save_nifti(ocorrected, corrected_dwi, dwi_affine)
 
+            if field_units == "voxels":
+                field = field / nib.affines.voxel_sizes(dwi_affine)[pe_axis]
             logger.info(f"Saving deformation field to {ofield}")
             save_nifti(ofield, field, dwi_affine)

@@ -123,10 +123,14 @@ b-values ``eddy_corrected.bvec`` / ``eddy_corrected.bval``, and
 ``eddy_affine.txt``, the rigid transform of each volume in the layout of
 ``dipy_correct_motion``.
 
-The ``preprocessing`` and ``full`` pipelines of ``dipy_auto`` run the
-susceptibility correction, without ``--eddy``, when an opposite-PE image is
-given, and ``dipy_correct_synb0_syn`` when only a T1 image is. For data without one,
-``dipy_correct_synb0_syn`` corrects the distortion from a T1-weighted image.
+With ``--field_only``, ``dipy_correct_synb0_syn`` saves the field without
+correcting the series, and ``--field_units voxels`` saves it in voxels, as
+``dipy_correct_sucor`` does.
+
+The ``preprocessing`` and ``full`` pipelines of ``dipy_auto`` work this way:
+the field comes from ``dipy_correct_sucor`` when an opposite-PE image is given,
+from ``dipy_correct_synb0_syn`` when only a T1 image is, and
+``dipy_correct_eddy`` applies it with the eddy-current and motion correction.
 
 The outputs are:
 

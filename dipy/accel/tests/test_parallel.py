@@ -184,3 +184,17 @@ def test_blas_single_thread():
         lib.num_threads for lib in controller.select(user_api="blas").lib_controllers
     ]
     assert after == before
+
+
+def test_ray_capacity_threshold():
+    gb = 1_000_000_000
+    # a large disk may fill past Ray's 95 % default while keeping the reserve
+    npt.assert_allclose(para.ray_capacity_threshold(total_bytes=2000 * gb), 0.995)
+    npt.assert_allclose(
+        para.ray_capacity_threshold(total_bytes=2000 * gb, reserve_bytes=100 * gb),
+        0.95,
+    )
+    # never looser than Ray's default on a small disk
+    npt.assert_allclose(para.ray_capacity_threshold(total_bytes=50 * gb), 0.95)
+    with npt.assert_raises(ValueError):
+        para.ray_capacity_threshold(total_bytes=0)

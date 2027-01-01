@@ -320,6 +320,25 @@ def test_bundle_analysis_tractometry_flow_single_subject(tmp_path, rng=None):
 
     assert_true(Path(out_dir / "temp_fa_profile.npy").exists())
 
+    for name in ("md", "rd"):
+        save_nifti(
+            single_sub / "anatomical_measures" / f"{name}.nii.gz",
+            fa,
+            affine=np.eye(4),
+        )
+    picked = tmp_path / "picked"
+    BundleAnalysisTractometryFlow().run(
+        mb, single_sub, metric_names=["fa", "md"], out_dir=picked
+    )
+    npt.assert_equal(
+        sorted(f.name for f in picked.glob("*.npy")),
+        ["temp_fa_profile.npy", "temp_md_profile.npy"],
+    )
+    with pytest.raises(SystemExit):
+        BundleAnalysisTractometryFlow().run(
+            mb, single_sub, metric_names=["s0"], out_dir=tmp_path / "missing"
+        )
+
 
 @pytest.mark.skipif(
     not have_pandas or not have_tables or not have_matplotlib,

@@ -709,6 +709,13 @@ def pipeline_config_from_choices(
         "pipeline": [],
     }
     stages = config["pipeline"]
+    stages.append(
+        {
+            "name": "data_info",
+            "cli": "dipy_info",
+            "input_files": ["${io.dwi}", "${io.bvals}", "${io.bvecs}"],
+        }
+    )
     current_input = "${io.dwi}"
     current_bvecs = "${io.bvecs}"
 
@@ -834,7 +841,7 @@ def pipeline_config_from_choices(
                 "pam_files": f"${{{method}_fit.out_pam}}",
                 "stopping_files": out_fa,
                 "seeding_files": mask_output,
-                "tracking_method": "eudx",
+                "tracking_method": "deterministic",
             }
         )
 

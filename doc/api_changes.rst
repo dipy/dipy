@@ -199,6 +199,19 @@ DIPY 1.13.0 changes
   PyTables column indexes and use zlib level 1 compression. ``where=`` queries
   still work.
 
+- ``dipy_correct_motion`` (``MotionCorrectionFlow``) writes its affines with 6
+  decimals instead of 2, so the saved affines reproduce the reoriented
+  b-vectors.
+
+- ``dipy_fit_force`` (``ReconstForceFlow``) no longer writes kurtosis maps
+  (``mk``, ``ak``, ``rk``, ``kfa``) filled with NaN when they cannot be
+  computed, such as for single-shell data; it logs a warning instead.
+
+- ``dipy_buan_profiles`` (``BundleAnalysisTractometryFlow``) takes
+  ``--metric_names`` to profile only the named metric files of the metric
+  folder, e.g. ``--metric_names fa md``. Every metric file is profiled when it
+  is not given.
+
 **Stats**
 
 - ``dipy.stats.analysis.buan_profile`` takes a new keyword-only ``assignment``

@@ -37,7 +37,7 @@ import time
 
 import numpy as np
 from scipy.linalg import cho_solve, polar
-from scipy.ndimage import gaussian_filter, zoom
+from scipy.ndimage import gaussian_filter, map_coordinates, zoom
 from scipy.optimize import minimize
 from scipy.spatial.transform import Rotation
 from tqdm import tqdm
@@ -52,10 +52,13 @@ from dipy.align.sucor_kernels import (
     rigid_eddy_normal_equations,
 )
 from dipy.core.gradients import extract_b0, mask_non_weighted_bvals
+from dipy.segment.threshold import otsu
 from dipy.utils.logging import logger
 
 __all__ = [
+    "bvec_rotation",
     "eddy_correct_pair",
+    "apply_eddy_correction",
     "eddy_correct_series",
     "estimate_volume_eddy_field",
     "mean_b0_pair",
@@ -309,7 +312,7 @@ def _gp_leave_one_out(S, bvals, bvecs, *, max_fit_voxels=4000, rng_seed=0):
 # ============================================================================
 
 
-def _bvec_rotation(A_vox, affine):
+def bvec_rotation(A_vox, affine):
     """Rotation that takes the b-vector of a raw volume to that of the corrected one.
 
     The head in the raw volume is rotated by the rotation R of ``A_vox``, and
@@ -614,6 +617,8 @@ def _register_low_order_field(a, p, n, edges, order, mask_last, *, n_gn=3, cdf=N
     -------
     field : ndarray, shape (..., n)
         Displacement along PE in voxels.
+    coef : ndarray, shape (k,)
+        Coefficients of ``field`` on the basis of :func:`_poly_basis`.
     """
     sh = a.shape  # (*other, n), PE last
     B = _poly_basis(sh, order)  # (Nvox, k)
@@ -621,7 +626,7 @@ def _register_low_order_field(a, p, n, edges, order, mask_last, *, n_gn=3, cdf=N
     a_lines = a.reshape(-1, n)
     midx = np.flatnonzero(mask_last.reshape(-1))
     if midx.size < k + 1:  # too little brain signal
-        return np.zeros(sh)
+        return np.zeros(sh), np.zeros(k)
     if cdf is None:
         cdf = _S._cdf_batch(a_lines)
     n_lines = a_lines.shape[0]
@@ -681,9 +686,10 @@ def _register_low_order_field(a, p, n, edges, order, mask_last, *, n_gn=3, cdf=N
                     break
             else:
                 break
-        return (
+        field = (
             (B @ coef).reshape(sh) if displacement is None else displacement.reshape(sh)
         )
+        return field, coef
     Bm = B[midx]
     normal, rhs = np.empty((k, k)), np.empty(k)
     for _ in range(n_gn):
@@ -695,7 +701,7 @@ def _register_low_order_field(a, p, n, edges, order, mask_last, *, n_gn=3, cdf=N
         if not np.all(np.isfinite(dcoef)):
             break
         coef = coef + dcoef
-    return (B @ coef).reshape(sh)
+    return (B @ coef).reshape(sh), coef
 
 
 def _fit_volume_eddy_field(acq, pred, pe_axis, *, field_model="linear"):
@@ -716,6 +722,8 @@ def _fit_volume_eddy_field(acq, pred, pe_axis, *, field_model="linear"):
     -------
     field : ndarray
         Estimated PE displacement field in voxels, PE axis last.
+    coef : ndarray, shape (k,)
+        Coefficients of ``field`` on the basis of :func:`_poly_basis`.
     cdf : ndarray, shape (N_lines, n + 1)
         Cumulative distribution functions of the PE lines of ``acq``.
     a_shape : tuple of int
@@ -743,10 +751,10 @@ def _fit_volume_eddy_field(acq, pred, pe_axis, *, field_model="linear"):
     n = a.shape[-1]
     edges = np.arange(n + 1, dtype=np.float64) - 0.5
     cdf = _S._cdf_batch(a.reshape(-1, n))
-    field = _register_low_order_field(
+    field, coef = _register_low_order_field(
         a, p, n, edges, field_model, p > 0.05 * p.max(), cdf=cdf
     )
-    return field, cdf, a.shape
+    return field, coef, cdf, a.shape
 
 
 def estimate_volume_eddy_field(acq, pred, pe_axis, *, field_model="linear"):
@@ -779,7 +787,7 @@ def estimate_volume_eddy_field(acq, pred, pe_axis, *, field_model="linear"):
     eddy_correct_series : Full iterative eddy-current and motion correction.
     """
     pe_axis = _S._check_pe_axis(pe_axis)
-    field, cdf, a_shape = _fit_volume_eddy_field(
+    field, _, cdf, a_shape = _fit_volume_eddy_field(
         acq, pred, pe_axis, field_model=field_model
     )
     n = a_shape[-1]
@@ -1115,15 +1123,64 @@ def _rigid_about(rotvec, shift, center):
     return A
 
 
+def _motion_cost(*, moving, points, affine_inv, motion, shear, pe, center):
+    """Sum of squared differences of the rigid model at the best scale.
+
+    The model is the one of ``rigid_eddy_normal_equations``, on the same
+    static voxels, except that a voxel the model maps outside the moving
+    volume is kept, with the edge value of the moving volume, instead of
+    being left out. Moving the head out of the field of view therefore
+    cannot lower the cost by dropping voxels from the sum.
+
+    Parameters
+    ----------
+    moving : ndarray, shape (X, Y, Z)
+        Volume the model samples.
+    points : tuple of ndarray
+        ``(world, values)``: world coordinates, shape (N, 3), and values of
+        the static volume, shape (N,), at the voxels of the fit.
+    affine_inv : ndarray, shape (4, 4)
+        World-to-voxel affine of the grid.
+    motion : ndarray, shape (4, 4)
+        Rigid motion, in world space.
+    shear : ndarray, shape (3,)
+        Gradient of the PE displacement, in world space.
+    pe, center : ndarray, shape (3,)
+        Unit PE vector and center of the rotation, in world space.
+
+    Returns
+    -------
+    float
+        Cost of the model.
+    """
+    world, values = points
+    sheared = world + ((world - center) @ shear)[:, None] * pe
+    moved = sheared @ motion[:3, :3].T + motion[:3, 3]
+    voxels = moved @ affine_inv[:3, :3].T + affine_inv[:3, 3]
+    model = (1.0 + shear @ pe) * map_coordinates(
+        moving, voxels.T, order=1, mode="nearest"
+    )
+    uu = model @ model
+    scale = (model @ values) / uu if uu > 0 else 1.0
+    return float(np.sum((scale * model - values) ** 2))
+
+
 def _fit_volume_motion(moving, static, affine, pe_axis, *, max_iter=20, tol=1e-3):
     """Rigid head motion that brings ``moving`` onto ``static``.
 
-    Gauss-Newton on the sum of squared differences. A displacement along PE that
-    is linear in position and an intensity scale are fitted jointly with the
-    motion and discarded (``rigid_eddy_normal_equations``), so eddy shear is not
-    mistaken for head rotation. Without the scale, a volume that is brighter or
-    darker than its prediction, such as the only b0 of a series, is misplaced.
-    The fit uses the voxels where ``static`` is above 5% of its maximum.
+    Levenberg-Marquardt on the sum of squared differences. A displacement along
+    PE that is linear in position and an intensity scale are fitted jointly
+    with the motion and discarded (``rigid_eddy_normal_equations``), so eddy
+    shear is not mistaken for head rotation. Without the scale, a volume that
+    is brighter or darker than its prediction, such as the only b0 of a
+    series, is misplaced. The fit uses the voxels where ``static`` is above its
+    Otsu threshold and 5% of its maximum: at high b-values, the noise floor of
+    the background is above 5% of the maximum, and fitting it misplaces the
+    head. A step is kept only when it lowers :func:`_motion_cost`,
+    which keeps the voxels moved out of the field of view, so the motion
+    found never fits worse than no motion. Undamped Gauss-Newton
+    steps diverged on volumes that constrain the motion poorly, such as a
+    slab of a few slices or a low-SNR high b-value shell.
 
     Parameters
     ----------
@@ -1158,20 +1215,41 @@ def _fit_volume_motion(moving, static, affine, pe_axis, *, max_iter=20, tol=1e-3
     for sigma, step in _RIGID_LEVELS:
         mov = gaussian_filter(moving, sigma) if sigma > 0 else moving
         sta = gaussian_filter(static, sigma) if sigma > 0 else static
-        threshold = 0.05 * sta[::step, ::step, ::step].max()
+        sub = sta[::step, ::step, ::step]
+        threshold = max(0.05 * sub.max(), otsu(sub))
+        index = np.argwhere(sub > threshold) * step
+        points = (
+            index @ affine[:3, :3].T + affine[:3, 3],
+            sta[tuple(index.T)],
+        )
+        terms = {"moving": mov, "points": points, "affine_inv": inverse}
+        terms.update(pe=pe, center=center)
+        cost = _motion_cost(motion=A, shear=shear, **terms)
+        damping = 1e-6
         grad = np.ascontiguousarray(np.gradient(mov))
         for _ in range(max_iter):
             rigid_eddy_normal_equations(
                 mov, grad, sta, step, threshold, affine, inverse, A, shear, pe,
                 center, normal, rhs,
             )  # fmt: skip
-            normal[np.diag_indices(9)] *= 1.0 + 1e-6
-            d = np.linalg.solve(normal, rhs)
-            A = _rigid_about(d[:3], d[3:6], center) @ A
-            shear += d[6:]
-            moved = np.linalg.norm(d[:3]) + np.linalg.norm(d[6:])
-            if moved * 60.0 + np.linalg.norm(d[3:6]) < tol:
+            diagonal = np.diag(normal).copy()
+            while damping < 1e6:
+                damped = normal.copy()
+                damped[np.diag_indices(9)] += damping * diagonal
+                d = np.linalg.solve(damped, rhs)
+                A_new = _rigid_about(d[:3], d[3:6], center) @ A
+                shear_new = shear + d[6:]
+                new_cost = _motion_cost(motion=A_new, shear=shear_new, **terms)
+                if new_cost < cost:
+                    break
+                damping *= 10
+            else:
                 break
+            A, shear, cost = A_new, shear_new, new_cost
+            moved = np.linalg.norm(d[:3]) + np.linalg.norm(d[6:])
+            if damping <= 1e-3 and moved * 60.0 + np.linalg.norm(d[3:6]) < tol:
+                break
+            damping = max(damping / 10, 1e-6)
     return A
 
 
@@ -1206,7 +1284,7 @@ def _correct_volume_susceptibility_only(v, *, sh=_POOL, ctx=_VOL_CTX):
     return v
 
 
-def _correct_volume(c, raw_v, pred_v, sc0_d, b0):
+def _correct_volume(c, raw_v, pred_v, sc0_d, b0, *, motion=None):
     """Rigid motion and eddy field of one volume against its prediction.
 
     Parameters
@@ -1219,23 +1297,30 @@ def _correct_volume(c, raw_v, pred_v, sc0_d, b0):
         The downsampled susceptibility-only volume (``correct_motion``).
     b0 : bool
         The volume is a b0: it gets no eddy field.
+    motion : ndarray, shape (4, 4), optional
+        Voxel transform from the output grid to the raw volume to use instead
+        of fitting one, as this function returns it.
 
     Returns
     -------
     corrected : ndarray, shape (X, Y, Z), float64
         Corrected volume.
     rotation : ndarray, shape (3, 3)
-        Rotation of its b-vector (``_bvec_rotation``).
+        Rotation of its b-vector (``bvec_rotation``).
     mean_eddy : float
         Mean absolute eddy displacement, in voxels.
     motion : ndarray, shape (4, 4)
         Voxel transform from the output grid to the raw volume.
+    coef : ndarray or None
+        Coefficients of the eddy field (:func:`_poly_basis`); None for a b0.
     """
     pe, affine, prealign = c["pe_axis"], c["affine"], c["prealign"]
     susc, grad = _context_fields(c)
     raw_v = np.asarray(raw_v, dtype=np.float64)
+    if motion is not None:
+        A_vox = motion
     # a lone b0 has no volume of its contrast to be registered to
-    if c["correct_motion"] and not (b0 and c["n_b0"] == 1):
+    elif c["correct_motion"] and not (b0 and c["n_b0"] == 1):
         # The head motion is one rigid transform in world space, so it is estimated on
         # volumes downsampled by ``_RIGID_DS`` (about 8 times fewer voxels) and applied
         # at full resolution.
@@ -1250,14 +1335,14 @@ def _correct_volume(c, raw_v, pred_v, sc0_d, b0):
             A_vox = prealign @ A_vox
     else:
         A_vox = prealign  # None: identity
-    R = np.eye(3) if A_vox is None else _bvec_rotation(A_vox, affine)
+    R = np.eye(3) if A_vox is None else bvec_rotation(A_vox, affine)
     motion = np.eye(4) if A_vox is None else A_vox
     if b0:  # no diffusion gradient, no eddy field
-        return _joint_resample(raw_v, susc, grad, A_vox, pe), R, 0.0, motion
+        return _joint_resample(raw_v, susc, grad, A_vox, pe), R, 0.0, motion, None
     sc = _joint_resample(
         raw_v, susc, grad, A_vox, pe
     )  # rigid+susceptibility for eddy fit
-    eddy_field, _, _ = _fit_volume_eddy_field(
+    eddy_field, coef, _, _ = _fit_volume_eddy_field(
         sc, pred_v, pe, field_model=c["field_model"]
     )
     eddy_vol = np.ascontiguousarray(np.moveaxis(eddy_field, -1, pe))
@@ -1265,13 +1350,14 @@ def _correct_volume(c, raw_v, pred_v, sc0_d, b0):
     corrected_v = _joint_resample(
         raw_v, susc, grad, A_vox, pe, eddy=eddy_vol, eddy_grad=eddy_grad
     )
-    return corrected_v, R, float(np.abs(eddy_field).mean()), motion
+    return corrected_v, R, float(np.abs(eddy_field).mean()), motion, coef
 
 
 def _correct_volume_in_worker(v, *, sh=_POOL, ctx=_VOL_CTX):
     """Correct volume ``v`` in-place inside a worker or serial loop.
 
-    Reads from and writes to ``sh`` using :func:`_correct_volume`.
+    Reads from and writes to ``sh`` using :func:`_correct_volume`. The
+    motion of the volume is fitted, unless ``sh["motion"][v]`` holds one.
 
     Parameters
     ----------
@@ -1292,13 +1378,21 @@ def _correct_volume_in_worker(v, *, sh=_POOL, ctx=_VOL_CTX):
         Mean absolute eddy displacement in voxels.
     motion : ndarray, shape (4, 4)
         Voxel transform from the output grid to the raw volume.
+    coef : ndarray or None
+        Coefficients of the eddy field of volume ``v``; None for a b0.
     """
     sc0_d = None if sh["sc0_d"] is None else sh["sc0_d"][v]
-    corrected_v, R, mean_u, motion = _correct_volume(
-        ctx, sh["series"][..., v], sh["pred"][v], sc0_d, ctx["is_b0"][v]
+    given = sh["motion"][v]
+    corrected_v, R, mean_u, motion, coef = _correct_volume(
+        ctx,
+        sh["series"][..., v],
+        sh["pred"][v],
+        sc0_d,
+        ctx["is_b0"][v],
+        motion=None if np.isnan(given[0, 0]) else np.array(given),
     )
     sh["corrected"][..., v] = corrected_v  # cast to float32 on assignment
-    return v, R, mean_u, motion
+    return v, R, mean_u, motion, coef
 
 
 def eddy_correct_series(
@@ -1314,6 +1408,7 @@ def eddy_correct_series(
     num_processes=None,
     correct_motion=True,
     field_model="linear",
+    min_motion_correlation=0.5,
     start_method=None,
     verbose=False,
 ):
@@ -1363,6 +1458,12 @@ def eddy_correct_series(
         eddy field is estimated.
     field_model : {'linear', 'quadratic'}, optional
         Form of the eddy field in space.
+    min_motion_correlation : float, optional
+        Below this correlation with its prediction, inside the head, a volume
+        does not constrain its motion: it takes the motion of the closest
+        volume, in acquisition order, that does. At low SNR, such as b=3500
+        on a 3 T scanner, the fit otherwise turns the head to match broad
+        intensity differences with the prediction.
     start_method : {'fork', 'spawn', 'forkserver'}, optional
         How the worker processes are started. If None, they are forked where
         that is safe, and spawned elsewhere.
@@ -1381,9 +1482,15 @@ def eddy_correct_series(
     info : dict
         ``iter_updates`` (mean absolute eddy displacement of every round),
         ``hyper`` (fitted Gaussian-process parameters), ``timing``,
-        ``n_workers``, ``field_model`` and ``affines``, shape (N, 4, 4): the
+        ``n_workers``, ``field_model``, ``affines``, shape (N, 4, 4): the
         world transform of each volume from the corrected grid to the raw
-        series in the last round, as ``motion_correction`` returns them.
+        series in the last round, as ``motion_correction`` returns them, and
+        ``eddy_coefs``, shape (N, k): the polynomial coefficients of the eddy
+        field of each volume in the last round, zeros for the b0s. With the
+        affines they correct another series of the same grid
+        (:func:`apply_eddy_correction`). ``motion_carried``: the volumes
+        whose motion was taken from another one in the last round
+        (``min_motion_correlation``).
 
     See Also
     --------
@@ -1447,6 +1554,7 @@ def eddy_correct_series(
         if n_workers > 1:
             corrected = blocks.new("corrected", series.shape, np.float32)
             pred = blocks.new("pred", (N, X, Y, Z), np.float32)
+            given = blocks.new("motion", (N, 4, 4), np.float64)
             if correct_motion:
                 sc0_d = blocks.new("sc0_d", (N,) + d_shape, np.float64)
             if not use_fork:
@@ -1456,11 +1564,14 @@ def eddy_correct_series(
         else:
             corrected = np.empty(series.shape, dtype=np.float32)
             pred = np.zeros((N, X, Y, Z), dtype=np.float32)
+            given = np.empty((N, 4, 4))
             if correct_motion:
                 sc0_d = np.empty((N,) + d_shape, dtype=np.float64)
         # the serial path keeps its arrays local, so concurrent calls stay apart
         state = _POOL if n_workers > 1 else {}
-        state.update(series=series, corrected=corrected, pred=pred, sc0_d=sc0_d)
+        state.update(
+            series=series, corrected=corrected, pred=pred, sc0_d=sc0_d, motion=given
+        )
         t0 = time.time()
         if n_workers > 1:
             ex = ProcessPoolExecutor(
@@ -1501,34 +1612,61 @@ def eddy_correct_series(
         if prealign is None:
             bvecs_rot = bvecs.copy()
         else:
-            bvecs_rot = _bvec_rotation(prealign, affine) @ bvecs
+            bvecs_rot = bvec_rotation(prealign, affine) @ bvecs
         for it in range(n_iter):
             t0 = time.time()
             with blas_single_thread():
                 loo, hyper = _gp_leave_one_out(
                     _masked_signal(corrected, midx), bvals, bvecs_rot * ~is_b0
                 )
+            correlation = np.ones(N)
             for v in range(N):  # zero outside the mask from the start
                 pred[v].reshape(-1)[midx] = loo[v]
+                correlation[v] = np.corrcoef(
+                    loo[v], corrected[..., v].reshape(-1)[midx]
+                )[0, 1]
             del loo
+            carried = np.zeros(N, dtype=bool)
+            lone_b0 = carried.copy()
+            if correct_motion:
+                carried = ~(correlation >= min_motion_correlation)
+                lone_b0 = is_b0 & (is_b0.sum() == 1)
+                carried &= ~lone_b0
+                if not np.any(~carried & ~lone_b0):
+                    carried[:] = False
+            given[...] = np.nan
             t_gp = time.time() - t0
             t1 = time.time()
             round_name = f"Eddy and motion {it + 1}/{n_iter}"
-            if ex is not None:
-                results = ex.map(_correct_volume_in_worker, range(N), chunksize=1)
-                res = list(progress(results, round_name))
-            else:
-                # one BLAS thread per volume, as in the workers; the caller's setting is
-                # restored
-                volumes = progress(range(N), round_name)
-                with blas_single_thread():
-                    res = [
-                        _correct_volume_in_worker(v, sh=state, ctx=ctx) for v in volumes
-                    ]
+            res = []
+            bar = tqdm(total=N, desc=round_name, disable=not verbose)
+            for todo in (np.flatnonzero(~carried), np.flatnonzero(carried)):
+                if res:
+                    fitted = np.array([r[0] for r in res if not lone_b0[r[0]]])
+                    motions = {r[0]: r[3] for r in res}
+                    for v in todo:
+                        given[v] = motions[fitted[np.argmin(np.abs(fitted - v))]]
+                if ex is not None:
+                    results = ex.map(_correct_volume_in_worker, todo, chunksize=1)
+                else:
+                    # one BLAS thread per volume, as in the workers; the caller's
+                    # setting is restored
+                    with blas_single_thread():
+                        results = [
+                            _correct_volume_in_worker(v, sh=state, ctx=ctx)
+                            for v in todo
+                        ]
+                for result in results:
+                    res.append(result)
+                    bar.update()
+            bar.close()
             upd = 0.0
             affines = np.empty((N, 4, 4))
-            for v, R, mean_u, motion in res:
+            eddy_coefs = np.zeros((N, _poly_basis(sh_last, field_model).shape[1]))
+            for v, R, mean_u, motion, coef in res:
                 affines[v] = affine @ motion @ np.linalg.inv(affine)
+                if coef is not None:
+                    eddy_coefs[v] = coef
                 if np.linalg.norm(bvecs[:, v]) > 1e-6:
                     bvecs_rot[:, v] = R @ bvecs[:, v]
                 upd += mean_u
@@ -1557,6 +1695,8 @@ def eddy_correct_series(
         blocks.release()
     info["hyper"] = hyper
     info["affines"] = affines
+    info["motion_carried"] = np.flatnonzero(carried)
+    info["eddy_coefs"] = eddy_coefs
     return corrected, bvecs_rot, info
 
 
@@ -1595,6 +1735,78 @@ def mean_b0_pair(data_plus, data_minus, bvals_plus, bvals_minus):
             np.float64, copy=False
         ),
     )
+
+
+def apply_eddy_correction(
+    series, susc_field, pe_axis, affines, eddy_coefs, *, affine=None, mask=None
+):
+    """Correct a series with the transforms ``eddy_correct_series`` found.
+
+    Each volume goes through its eddy field, rigid motion and the
+    susceptibility field in one interpolation, as in
+    :func:`eddy_correct_series`. This corrects, for example, the raw series
+    with the transforms estimated on its denoised copy.
+
+    Parameters
+    ----------
+    series : ndarray, shape (X, Y, Z, N)
+        Series on the grid the transforms were estimated on.
+    susc_field : ndarray, shape (X, Y, Z)
+        Displacement along PE in voxels, as given to
+        :func:`eddy_correct_series`.
+    pe_axis : int
+        Phase-encoding axis of the voxel array.
+    affines : ndarray, shape (N, 4, 4)
+        World transform of each volume, ``info["affines"]`` of
+        :func:`eddy_correct_series`.
+    eddy_coefs : ndarray, shape (N, k)
+        Eddy field coefficients of each volume, ``info["eddy_coefs"]``: 4
+        columns for a linear field, 10 for a quadratic one.
+    affine : array, shape (4, 4), optional
+        Voxel-to-world affine of the series. If None, the identity.
+    mask : ndarray of bool, shape (X, Y, Z), optional
+        Voxels to return. If None, the whole grid.
+
+    Returns
+    -------
+    corrected : ndarray, float32
+        Corrected series, shape (X, Y, Z, N), or (n_mask, N) with ``mask``.
+    """
+    series = np.asarray(series)
+    shape, n = series.shape[:3], series.shape[-1]
+    pe_axis = _S._check_pe_axis(pe_axis)
+    affine = np.eye(4) if affine is None else np.asarray(affine, dtype=np.float64)
+    eddy_coefs = np.asarray(eddy_coefs, dtype=np.float64)
+    models = {4: "linear", 10: "quadratic"}
+    if (
+        eddy_coefs.ndim != 2
+        or eddy_coefs.shape[0] != n
+        or (eddy_coefs.shape[1] not in models)
+    ):
+        raise ValueError(
+            f"eddy_coefs must have shape ({n}, 4) or ({n}, 10), not {eddy_coefs.shape}"
+        )
+    susc, grad = _context_fields({"susc_field": susc_field, "pe_axis": pe_axis})
+    sh_last = tuple(np.moveaxis(np.empty(shape, dtype=bool), pe_axis, -1).shape)
+    basis = _poly_basis(sh_last, models[eddy_coefs.shape[-1]])
+    to_vox = np.linalg.inv(affine)
+    out_shape = (int(np.count_nonzero(mask)),) if mask is not None else shape
+    corrected = np.empty((*out_shape, n), dtype=np.float32)
+    for v in range(n):
+        motion = to_vox @ np.asarray(affines[v], dtype=np.float64) @ affine
+        eddy = eddy_grad = None
+        if np.any(eddy_coefs[v]):
+            eddy = np.ascontiguousarray(
+                np.moveaxis((basis @ eddy_coefs[v]).reshape(sh_last), -1, pe_axis)
+            )
+            eddy_grad = np.ascontiguousarray(
+                np.gradient(eddy, axis=pe_axis, edge_order=2)
+            )
+        volume = _joint_resample(
+            series[..., v], susc, grad, motion, pe_axis, eddy=eddy, eddy_grad=eddy_grad
+        )
+        corrected[..., v] = volume if mask is None else volume[mask]
+    return corrected
 
 
 def eddy_correct_pair(
