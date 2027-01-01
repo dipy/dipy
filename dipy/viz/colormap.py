@@ -1,8 +1,7 @@
 """FURY's public colormap functions."""
 
-from dipy.utils.optpkg import optional_package
+from dipy.viz.lib import has_fury
 
-fury, has_fury, _ = optional_package("fury", min_version="2.2.0")
 if has_fury:
     from fury.colormap import (
         boys2rgb,

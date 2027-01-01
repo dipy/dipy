@@ -1,14 +1,7 @@
 """Theme utilities for Skyline UI components."""
 
 from dipy.utils.assets import asset_home, fetch_asset
-from dipy.utils.optpkg import optional_package
-
-fury, has_fury, _ = optional_package("fury", min_version="2.2.0")
-if has_fury:
-    from PIL import Image
-else:
-    Image = fury
-
+from dipy.viz.lib import Image, has_fury
 
 SKYLINE_HOME = asset_home("dipy-skyline")
 if not SKYLINE_HOME.exists():

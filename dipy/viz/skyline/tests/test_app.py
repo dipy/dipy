@@ -24,20 +24,17 @@ from dipy.io.peaks import load_pam, save_pam
 from dipy.io.stateful_tractogram import Space, StatefulTractogram
 from dipy.io.streamline import save_tractogram
 from dipy.reconst.shm import real_sh_descoteaux, real_sh_tournier
-from dipy.utils.optpkg import optional_package
+from dipy.viz.lib import Image, has_fury, has_pygfx
 from dipy.viz.skyline.compute import process_async_callbacks
 
-_, has_pygfx, _ = optional_package("pygfx")
 if has_pygfx:
     from fury.actor import Line
     from fury.window import render_screens
     from pygfx.objects import KeyboardEvent, PointerEvent
 
-_, has_fury, _ = optional_package("fury", min_version="2.2.0")
 if not has_fury:
-    pytest.skip("Requires fury>=2.2.0", allow_module_level=True)
+    pytest.skip("Requires FURY", allow_module_level=True)
 else:
-    from PIL import Image
     from fury.lib import PointerEvent
 
     from dipy.viz import skyline, skyline_from_files

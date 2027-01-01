@@ -3,9 +3,7 @@
 import numpy as np
 import pytest
 
-from dipy.utils.optpkg import optional_package
-
-_, has_fury, _ = optional_package("fury", min_version="2.2.0")
+from dipy.viz.lib import has_fury
 
 
 @pytest.fixture
@@ -18,7 +16,7 @@ def rectangle():
 def draw_stroke():
     """Return a function driving a stroke on an ``Image3D`` through pygfx events."""
     if not has_fury:
-        pytest.skip("Requires fury>=2.2.0")
+        pytest.skip("Requires FURY")
     from fury.lib import PointerEvent, gfx
 
     def draw(image, points, *, axis=2, index=4, window=None, release=True):

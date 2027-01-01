@@ -3,6 +3,7 @@ python_sources = [
   'actor.py',
   'colormap.py',
   'gmem.py',
+  'lib.py',
   'panel.py',
   'plotting.py',
   'projections.py',

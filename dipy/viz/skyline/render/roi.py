@@ -3,23 +3,13 @@
 import numpy as np
 
 from dipy.utils.logging import logger
-from dipy.utils.optpkg import optional_package
+from dipy.viz.lib import fury, has_fury, has_imgui, imgui_bundle
 from dipy.viz.skyline.UI.elements import color_picker, colors_equal, thin_slider
 from dipy.viz.skyline.render.renderer import Visualization, format_affine_info
 
-fury_trip_msg = (
-    "Skyline requires Fury version 2.2.0 or higher."
-    " Please upgrade Fury by `pip install -U fury` to use Skyline."
-)
-fury, has_fury_v2, _ = optional_package(
-    "fury",
-    min_version="2.2.0",
-    trip_msg=fury_trip_msg,
-)
-if has_fury_v2:
+if has_fury:
     from fury.actor import contour_from_roi, set_group_opacity
 
-imgui_bundle, has_imgui, _ = optional_package("imgui_bundle", min_version="1.93.0")
 if has_imgui:
     imgui = imgui_bundle.imgui
 
@@ -278,5 +268,5 @@ class ROI3D(Visualization):
         self._color_picker_open = is_open
 
 
-if not has_fury_v2:
+if not has_fury:
     create_roi_visualization = ROI3D = fury

@@ -6,7 +6,7 @@ import numpy as np
 from dipy.core.geometry import polygon_mask
 from dipy.io.utils import has_rgb_dtype, is_rgb_compatible_data, unpack_rgb_array
 from dipy.utils.logging import logger
-from dipy.utils.optpkg import optional_package
+from dipy.viz.lib import fury, has_fury, has_imgui, imgui_bundle
 from dipy.viz.skyline.UI.elements import (
     dropdown,
     render_group,
@@ -25,16 +25,7 @@ from dipy.viz.skyline.render.renderer import (
     voxel_values_from_slice_state,
 )
 
-fury_trip_msg = (
-    "Skyline requires Fury version 2.2.0 or higher."
-    " Please upgrade Fury by `pip install -U fury` to use Skyline."
-)
-fury, has_fury_v2, _ = optional_package(
-    "fury",
-    min_version="2.2.0",
-    trip_msg=fury_trip_msg,
-)
-if has_fury_v2:
+if has_fury:
     from fury.actor import (
         set_group_opacity,
         set_group_visibility,
@@ -44,7 +35,6 @@ if has_fury_v2:
     from fury.colormap import distinguishable_colormap
     from fury.lib import gfx
 
-imgui_bundle, has_imgui, _ = optional_package("imgui_bundle", min_version="1.93.0")
 if has_imgui:
     imgui = imgui_bundle.imgui
 
@@ -936,5 +926,5 @@ class Image3D(Visualization):
         imgui.spacing()
 
 
-if not has_fury_v2:
+if not has_fury:
     create_image_visualization = Image3D = fury

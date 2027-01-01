@@ -2,14 +2,9 @@ from dipy.desktop.environment import missing_viz_requirements
 from dipy.desktop.registration import setup_app, unregister_app
 from dipy.io.utils import split_filename_extension
 from dipy.utils.logging import logger
-from dipy.utils.optpkg import optional_package
 from dipy.utils.tripwire import TripWire
 from dipy.workflows.workflow import Workflow
 
-fury_pckg_msg = (
-    "Skyline requires FURY version 2.2.0 or higher. "
-    "Please install or upgrade FURY using pip install -U fury."
-)
 missing_viewer_packages = missing_viz_requirements()
 if missing_viewer_packages:
     skyline_from_files = TripWire(
@@ -17,9 +12,8 @@ if missing_viewer_packages:
         f'{", ".join(missing_viewer_packages)}. Run "dipy_skyline --setup".'
     )
 else:
-    fury, has_fury, _ = optional_package(
-        "fury", trip_msg=fury_pckg_msg, min_version="2.2.0"
-    )
+    from dipy.viz.lib import fury, has_fury
+
     if has_fury:
         from dipy.viz import skyline_from_files
     else:

@@ -13,9 +13,9 @@ pytest.skip(
     allow_module_level=True,
 )
 
-from dipy.utils.optpkg import optional_package
 
-_, has_fury, _ = optional_package("fury", min_version="2.2.0")
+from dipy.viz.lib import has_fury
+
 if has_fury:
     from dipy.viz.horizon.app import Horizon, horizon
 

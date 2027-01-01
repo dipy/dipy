@@ -8,30 +8,15 @@ import numpy as np
 
 from dipy.core.gradients import get_orientation_from_affine
 from dipy.utils.logging import logger
-from dipy.utils.optpkg import optional_package
+from dipy.viz.lib import Image, fury, glfw, has_fury, has_imgui, imgui_bundle
 from dipy.viz.skyline.UI.elements import render_section_header
 from dipy.viz.skyline.UI.theme import LOGO_SMALL
 
-fury_trip_msg = (
-    "Skyline requires Fury version 2.2.0 or higher."
-    " Please upgrade Fury by `pip install -U fury` to use Skyline."
-)
-fury, has_fury_v2, _ = optional_package(
-    "fury",
-    min_version="2.2.0",
-    trip_msg=fury_trip_msg,
-)
-
-if has_fury_v2:
-    from PIL import Image
+if has_fury:
     from fury import window
-    import glfw
 else:
     window = fury
-    Image = fury
-    glfw = fury
 
-imgui_bundle, has_imgui, _ = optional_package("imgui_bundle", min_version="1.93.0")
 if has_imgui:
     imgui = imgui_bundle.imgui
 

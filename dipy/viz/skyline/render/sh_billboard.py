@@ -15,19 +15,10 @@ from typing import ClassVar
 import numpy as np
 
 from dipy.utils.logging import logger
-from dipy.utils.optpkg import optional_package
+from dipy.viz.lib import fury, has_fury, wgpu
 from dipy.viz.skyline.wgsl import load_dipy_wgsl
 
-fury_trip_msg = (
-    "Skyline requires Fury version 2.2.0 or higher."
-    " Please upgrade Fury by `pip install -U fury` to use Skyline."
-)
-fury, has_fury_v2, _ = optional_package(
-    "fury",
-    min_version="2.2.0",
-    trip_msg=fury_trip_msg,
-)
-if has_fury_v2:
+if has_fury:
     from fury.actor import Mesh
     from fury.geometry import buffer_to_geometry
     from fury.lib import register_wgpu_render_function
@@ -42,7 +33,6 @@ if has_fury_v2:
         MeshShader,
     )
     from fury.utils import create_sh_basis_matrix, get_lmax, get_n_coeffs
-    import wgpu
 else:
 
     class _FuryBase:
@@ -51,7 +41,7 @@ else:
     SphGlyphMaterial = Mesh = MeshShader = _FuryBase
     Binding = Buffer = buffer_to_geometry = create_sh_basis_matrix = fury
     get_lmax = get_n_coeffs = validate_opacity = fury
-    fp = wgpu = fury
+    fp = fury
 
     def register_wgpu_render_function(*args, **kwargs):
         def decorator(func):
@@ -1183,7 +1173,7 @@ def _register_sliced_sph_glyph_render(wobject):
     return (BillboardSphGlyphShader(wobject),)
 
 
-if not has_fury_v2:
+if not has_fury:
     (
         SlicedSphGlyphMaterial,
         Billboard,

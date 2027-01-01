@@ -5,11 +5,9 @@ import pytest
 from dipy.align.imwarp import DiffeomorphicMap, SymmetricDiffeomorphicRegistration
 from dipy.align.metrics import SSDMetric
 from dipy.testing.decorators import set_random_number_generator
-from dipy.utils.optpkg import optional_package
+from dipy.viz.lib import has_matplotlib
 
-_, have_matplotlib, _ = optional_package("matplotlib")
-
-if have_matplotlib:
+if has_matplotlib:
     import matplotlib
 
     matplotlib.use("Agg")
@@ -17,7 +15,7 @@ if have_matplotlib:
 
     from dipy.viz import regtools
 
-pytestmark = pytest.mark.skipif(not have_matplotlib, reason="Requires Matplotlib")
+pytestmark = pytest.mark.skipif(not has_matplotlib, reason="Requires Matplotlib")
 
 
 @pytest.fixture(autouse=True)
