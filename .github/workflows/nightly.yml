@@ -189,7 +189,7 @@ jobs:
 
   upload_anaconda:
       permissions:
-        contents: write # for softprops/action-gh-release to create GitHub release
+        id-token: write # for trusted publishing to scientific-python-nightly-wheels
       name: Upload to Anaconda
       needs: [check-commit, build_linux_wheels, build_osx_wheels, build_windows_wheels]
       if: github.repository_owner == 'dipy' && github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
@@ -203,7 +203,7 @@ jobs:
           path: ./dist
           merge-multiple: true
       - name: Upload wheel
-        uses: scientific-python/upload-nightly-action@5a74a2a4ec19d7ab8b5317c1cdd356c150d92cd0 # 0.6.6
+        uses: scientific-python/upload-nightly-action@a0bc8cf0654626ea4002ba4f2cbed0667c650c29 # 0.7.0
         if: github.event_name != 'schedule'
         with:
           artifacts_path: dist
@@ -211,10 +211,10 @@ jobs:
           anaconda_nightly_upload_organization: dipy
           anaconda_nightly_upload_labels: dev
       - name: Upload wheel
-        uses: scientific-python/upload-nightly-action@5a74a2a4ec19d7ab8b5317c1cdd356c150d92cd0 # 0.6.6
+        uses: scientific-python/upload-nightly-action@a0bc8cf0654626ea4002ba4f2cbed0667c650c29 # 0.7.0
         if: needs.check-commit.outputs.build-commit == 'master'
         with:
           artifacts_path: dist
-          anaconda_nightly_upload_token: ${{secrets.ANACONDA_SCIENTIFIC_PYTHON_NIGHTLY_TOKEN}}
+          use_trusted_publishing: true
           anaconda_nightly_upload_organization: scientific-python-nightly-wheels
           anaconda_nightly_upload_labels: main
