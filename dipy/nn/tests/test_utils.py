@@ -11,6 +11,7 @@ import numpy.testing as npt
 import pytest
 
 from dipy.nn.utils import (
+    get_bounds,
     get_padded_shape,
     load_state_dict,
     normalize,
@@ -53,6 +54,19 @@ def test_transform(rng=None):
         )
         temp2 = recover_img(temp2, params)
     np.testing.assert_almost_equal(np.array(temp.shape), np.array(temp2.shape))
+
+
+def test_get_bounds_considered_points():
+    shape = (4, 5, 6)
+    for considered_points in ("corners", "all"):
+        min_bounds, max_bounds = get_bounds(
+            shape, np.eye(4), considered_points=considered_points
+        )
+        npt.assert_array_equal(min_bounds, [0, 0, 0])
+        npt.assert_array_equal(max_bounds, [3, 4, 5])
+
+    with pytest.raises(ValueError, match="considered points"):
+        get_bounds(shape, np.eye(4), considered_points="edges")
 
 
 def test_get_padded_shape():
