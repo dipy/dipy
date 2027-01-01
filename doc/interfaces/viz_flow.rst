@@ -195,8 +195,22 @@ The ``mni_template`` dataset includes a brain mask for the 2009c template. ::
 
   dipy_skyline ~/.dipy/mni_template/mni_icbm152_t1_tal_nlin_asym_09c.nii --rois ~/.dipy/mni_template/mni_icbm152_t1_tal_nlin_asym_09c_mask.nii
 
-Each ROI has an *Opacity* slider and a color picker. ROIs must be ``.nii`` or
-``.nii.gz`` files.
+Each ROI has an *Opacity* slider and a color picker, and the square next to its
+visibility toggle tells you which contour it controls. Contours are smoothed for
+display, so their edges do not follow every voxel step of the mask. ROIs must be
+``.nii`` or ``.nii.gz`` files.
+
+An ROI you draw exists only in the viewer until you save it: open its section
+and click *ROI* to write it as ``.nii.gz``. ROIs opened from a file have no save
+button, since they are already on disk. The mask takes the voxel grid and affine
+of the active image, so it lines up voxel for voxel with the data you analyze:
+with several images loaded, click the header of the one you want before saving.
+An ROI drawn on another grid is linearly interpolated onto it and thresholded at
+0.5.
+
+When you draw an ROI, the pencil and the new contour avoid the colors of the
+active image's colormap, so they stay visible: the pencil is yellow on gray
+images and changes on colormaps such as ``Hot`` that contain yellow.
 
 
 --------------------------

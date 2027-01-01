@@ -49,7 +49,12 @@ if has_fury_v2:
         slice_slider_values_from_state,
         slice_state_from_slider_values,
     )
-    from dipy.viz.skyline.render.roi import ROI3D, create_roi_visualization
+    from dipy.viz.skyline.render.roi import (
+        ROI3D,
+        create_roi_visualization,
+        drawn_roi_color,
+        pencil_color,
+    )
     from dipy.viz.skyline.render.sh_slicer import SHGlyph3D, create_shm_visualization
     from dipy.viz.skyline.render.streamline import (
         ClusterStreamline3D,
@@ -395,6 +400,8 @@ class Skyline:
             self.active_image = None
             self._slice_focus_viz = None
             self.roi_drawing = False
+            self._drawing_color = pencil_color()
+            self._drawing_color_source = None
             self._roi_preview = None
             self._drawn_roi_count = 0
 
@@ -683,6 +690,7 @@ class Skyline:
             self._pending_bg_color = None
             self._refresh_requested = True
         self.active_image and self._arrange_image_actors()
+        self._sync_drawing_color()
         if self._refresh_requested:
             self.before_render()
 
@@ -1127,6 +1135,8 @@ class Skyline:
         else:
             raise TypeError("Unsupported visualization type")
         viz._scene_op_callback = self.enqueue_scene_op
+        if isinstance(viz, ROI3D):
+            viz._reference_callback = lambda: self.active_image
         if self.roi_drawing and isinstance(viz, Image3D):
             viz.start_roi_drawing(self._show_roi_preview, self._add_drawn_roi)
         if self.UI_window is not None:
@@ -1159,9 +1169,26 @@ class Skyline:
     def _sync_fury_drawing(self):
         """Match fury's drawing mode, which shows the pencil, to ``roi_drawing``."""
         if self.roi_drawing:
-            self.window.enable_drawing(color=(1, 1, 0))
+            image = self.active_image
+            self._drawing_color_source = (
+                image,
+                image.colormap,
+                image.rgb,
+                image.value_range,
+            )
+            self._drawing_color = pencil_color(background=image.display_colors)
+            self.window.enable_drawing(color=self._drawing_color)
         else:
             self.window.disable_drawing()
+
+    def _sync_drawing_color(self):
+        """Repick the pencil color after the active image or its colors change."""
+        if not self.roi_drawing:
+            return
+        image = self.active_image
+        source = (image, image.colormap, image.rgb, image.value_range)
+        if self._drawing_color_source != source:
+            self._sync_fury_drawing()
 
     def _end_roi_stroke(self, event):
         """Close the stroke on every image and remove the line fury drew for it.
@@ -1195,7 +1222,7 @@ class Skyline:
             scene.remove(self._roi_preview)
             self._roi_preview = None
         if segment is not None:
-            self._roi_preview = line([segment], colors=(1, 1, 0.6))
+            self._roi_preview = line([segment], colors=self._drawing_color)
             self._roi_preview.material.dash_pattern = (1, 2)
             self._roi_preview.material.depth_test = False
             self._roi_preview.render_order = 1
@@ -1221,7 +1248,7 @@ class Skyline:
             f"drawn_roi_{self._drawn_roi_count}",
             mask,
             affine=image.affine,
-            color=next(self._color_gen),
+            color=drawn_roi_color(self._color_gen, self.active_image.display_colors),
             render_callback=self.request_refresh,
             outline=outline,
         )

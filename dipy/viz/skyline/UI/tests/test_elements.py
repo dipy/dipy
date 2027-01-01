@@ -150,13 +150,14 @@ def test_ensure_last_dir_uses_parent_when_last_dir_is_file(tmp_path):
 
 
 @requires_imgui
-def test_set_last_dir_remembers_the_containing_directory(tmp_path):
+@pytest.mark.parametrize("as_list", [False, True])
+def test_set_last_dir_remembers_the_containing_directory(tmp_path, as_list):
     original_last_dir = elements._LAST_DIR
     selected = tmp_path / "scan.nii.gz"
     selected.write_bytes(b"")
 
     try:
-        elements._set_last_dir(str(selected))
+        elements._set_last_dir([str(selected)] if as_list else str(selected))
 
         assert elements._LAST_DIR == tmp_path
         assert elements._ensure_last_dir() == tmp_path
@@ -298,10 +299,16 @@ def test_section_header_arrow_closes_an_open_section(ui):
 
 
 @requires_imgui
-def test_section_header_show_icon_toggles_visibility(ui):
+@pytest.mark.parametrize("swatch_color", [None, (0.0, 1.0, 0.0)])
+def test_section_header_show_icon_toggles_visibility(ui, swatch_color):
     result = ui.click(
         lambda: render_section_header(
-            "Images", is_open=False, is_visible=True, type="image", width=HEADER_WIDTH
+            "Images",
+            is_open=False,
+            is_visible=True,
+            type="image",
+            width=HEADER_WIDTH,
+            swatch_color=swatch_color,
         ),
         at=HEADER_SHOW_ICON,
     )

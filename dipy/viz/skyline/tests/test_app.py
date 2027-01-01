@@ -19,7 +19,7 @@ import pytest
 from dipy.data import default_sphere
 from dipy.desktop.constants import MAX_FILES
 from dipy.direction.peaks import PeaksAndMetrics
-from dipy.io.image import save_nifti
+from dipy.io.image import load_nifti, save_nifti
 from dipy.io.peaks import load_pam, save_pam
 from dipy.io.stateful_tractogram import Space, StatefulTractogram
 from dipy.io.streamline import save_tractogram
@@ -1896,7 +1896,7 @@ def test_roi_preview_is_a_dotted_segment_over_an_opaque_slice(image_skyline):
     npt.assert_allclose(preview.geometry.positions.data, segment)
     render_screens(window.renderer, window.screens)
     pixels = np.asarray(window.snapshot())[..., :3]
-    assert np.sum(np.all(pixels == (255, 255, 153), axis=-1)) > 100
+    assert np.sum(np.all(pixels == (255, 255, 0), axis=-1)) > 100
 
 
 def _scene_lines(viewer):
@@ -2048,3 +2048,52 @@ def test_picked_voxel_does_not_sync_when_either_view_has_sync_off(
 
     assert identity._picked_voxel == (4, 6, 6)
     assert shifted._picked_voxel is None
+
+
+def test_drawn_roi_is_saved_on_the_active_image_grid(two_grids_skyline, tmp_path):
+    viewer, identity, shifted = two_grids_skyline
+    mask = np.zeros(SHAPE, dtype=np.uint8)
+    mask[2:6, 2:6, 2:5] = 1
+    viewer._add_drawn_roi(identity, mask, np.zeros((3, 3)))
+    viewer.active_image = shifted
+
+    viewer._roi_visualizations[0]._save_dialog_closed(rois=str(tmp_path / "roi"))
+
+    data, affine = load_nifti(tmp_path / "roi.nii.gz")
+    np.testing.assert_array_equal(affine, SHIFTED_SCALED_AFFINE)
+    # Voxel (i, j, k) of the shifted grid sits at world (2i + 2, 2j, 2k - 2).
+    expected = np.zeros(SHAPE, dtype=np.uint8)
+    expected[0:2, 1:3, 2:4] = 1
+    np.testing.assert_array_equal(data, expected)
+
+
+def test_roi_is_saved_unchanged_on_the_grid_it_was_drawn_on(make_skyline, tmp_path):
+    dwi = (_volume(shape=(*SHAPE, 4)), SHIFTED_SCALED_AFFINE, "dwi.nii.gz")
+    viewer = make_skyline(images=[dwi])
+    mask = np.zeros(SHAPE, dtype=np.uint8)
+    mask[2:5, 2:5, 3] = 1
+    viewer._add_drawn_roi(viewer.active_image, mask, np.zeros((3, 3)))
+
+    viewer._roi_visualizations[0]._save_dialog_closed(rois=str(tmp_path / "roi"))
+
+    data, saved_affine = load_nifti(tmp_path / "roi.nii.gz")
+    np.testing.assert_array_equal(data, mask)
+    np.testing.assert_array_equal(saved_affine, SHIFTED_SCALED_AFFINE)
+
+
+def test_roi_save_cancelled_or_unwritable_writes_nothing(
+    image_skyline, tmp_path, monkeypatch, caplog
+):
+    monkeypatch.chdir(tmp_path)
+    image_skyline._add_drawn_roi(
+        image_skyline.active_image, _roi_input()[0], np.zeros((3, 3))
+    )
+    roi = image_skyline._roi_visualizations[0]
+
+    with caplog.at_level(logging.ERROR):
+        roi._save_dialog_closed(filenames=None, rois=None, shm_coeffs=None)
+        assert caplog.text == ""
+        roi._save_dialog_closed(rois="missing/roi")
+
+    assert "Could not save" in caplog.text
+    assert not list(tmp_path.rglob("*.nii.gz"))

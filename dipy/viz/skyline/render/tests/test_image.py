@@ -16,7 +16,11 @@ else:
     from fury.lib import PointerEvent
 
     from dipy.viz.skyline.io import load_files
-    from dipy.viz.skyline.render.image import Image3D, create_image_visualization
+    from dipy.viz.skyline.render.image import (
+        Image3D,
+        contrasting_color,
+        create_image_visualization,
+    )
     from dipy.viz.skyline.render.renderer import (
         slice_slider_bounds,
         slice_slider_values_from_state,
@@ -792,3 +796,38 @@ def test_image3d_ignores_strokes_unless_drawing_is_on(rectangle, draw_stroke):
     draw_stroke(image, rectangle)
 
     assert done == []
+
+
+@pytest.mark.parametrize(
+    "background,candidates,expected",
+    [
+        ((0.5, 0.5, 0.5), [(1, 1, 0), (0, 0, 1)], (1, 1, 0)),
+        ((1.0, 1.0, 0.0), [(1, 1, 0), (0, 0, 1)], (0, 0, 1)),
+        # None stands out: the farthest one.
+        ((1.0, 0.0, 0.0), [(1, 0, 0), (0.7, 0, 0), (0.9, 0, 0)], (0.7, 0, 0)),
+    ],
+)
+def test_contrasting_color(background, candidates, expected):
+    assert contrasting_color(candidates, np.array([background])) == expected
+
+
+def test_display_colors_follow_the_colormap():
+    image = _image()
+
+    gray = image.display_colors
+    np.testing.assert_array_equal(gray, np.repeat(gray[:, :1], 3, axis=1))
+    assert (gray.min(), gray.max()) == (0, 1)
+
+    image._apply_colormap("Hot")
+    hot = image.display_colors
+    assert np.linalg.norm(hot - (1, 0, 0), axis=1).min() < 0.05
+    assert np.linalg.norm(hot - (0, 0, 1), axis=1).min() > 0.5
+
+
+def test_display_colors_of_an_rgb_image_are_its_voxel_colors():
+    volume = np.zeros((*SHAPE, 3), dtype=np.float32)
+    volume[..., 2] = 1
+
+    image = Image3D("rgb", volume, affine=AFFINE, rgb=True, value_percentiles=(0, 100))
+
+    np.testing.assert_array_equal(np.unique(image.display_colors, axis=0), [[0, 0, 1]])

@@ -1,10 +1,22 @@
 """Binary ROI masks meshed as translucent contours."""
 
-import numpy as np
+from itertools import islice
+from pathlib import Path
 
+import numpy as np
+from scipy.ndimage import find_objects, label, zoom
+
+from dipy.align.imaffine import AffineMap
+from dipy.io.image import save_nifti
 from dipy.utils.logging import logger
 from dipy.utils.optpkg import optional_package
-from dipy.viz.skyline.UI.elements import color_picker, colors_equal, thin_slider
+from dipy.viz.skyline.UI.elements import (
+    color_picker,
+    colors_equal,
+    downloader,
+    thin_slider,
+)
+from dipy.viz.skyline.render.image import contrasting_color
 from dipy.viz.skyline.render.renderer import Visualization, format_affine_info
 
 fury_trip_msg = (
@@ -17,11 +29,97 @@ fury, has_fury_v2, _ = optional_package(
     trip_msg=fury_trip_msg,
 )
 if has_fury_v2:
-    from fury.actor import contour_from_roi, set_group_opacity
+    from fury.actor import Group, contour_from_roi, set_group_opacity
 
 imgui_bundle, has_imgui, _ = optional_package("imgui_bundle", min_version="1.93.0")
 if has_imgui:
     imgui = imgui_bundle.imgui
+
+
+ROI_STROKE_COLORS = ((1, 1, 0), (1, 0, 1), (0, 1, 1), (0, 1, 0), (1, 0, 0), (1, 1, 1))
+
+
+def pencil_color(*, background=None):
+    """Pick the pencil color for drawing an ROI.
+
+    Parameters
+    ----------
+    background : ndarray, shape (N, 3), optional
+        RGB colors in ``[0, 1]`` to stand out from.
+
+    Returns
+    -------
+    tuple
+        RGB color in ``[0, 1]``; yellow without a background.
+    """
+    if background is None:
+        return ROI_STROKE_COLORS[0]
+    return contrasting_color(ROI_STROKE_COLORS, background)
+
+
+def drawn_roi_color(palette, background, *, tries=10):
+    """Take the next palette color that stands out for a hand-drawn ROI.
+
+    Parameters
+    ----------
+    palette : iterator of array-like
+        RGB(A) colors in ``[0, 1]``; consumed up to the pick.
+    background : ndarray, shape (N, 3)
+        RGB colors in ``[0, 1]`` to stand out from.
+    tries : int, optional
+        Palette colors examined before settling for the farthest one.
+
+    Returns
+    -------
+    array-like
+        The picked color.
+    """
+    return contrasting_color(islice(palette, tries), background)
+
+
+def save_roi(fname, roi, reference_shape, reference_affine, *, affine=None):
+    """Save a binary ROI on the voxel grid of a reference image.
+
+    The mask is linearly interpolated onto that grid, thresholded at 0.5 and
+    written as ``uint8``.
+
+    Parameters
+    ----------
+    fname : str or Path
+        Output path; its extension is set to ``.nii.gz``.
+    roi : ndarray, shape (X, Y, Z)
+        ROI mask; non-zero voxels belong to the ROI.
+    reference_shape : tuple of int
+        Spatial shape of the reference image.
+    reference_affine : ndarray, shape (4, 4) or None
+        Voxel-to-world affine of the reference image; None is the identity.
+    affine : ndarray, shape (4, 4), optional
+        Voxel-to-world affine of ``roi``; identity when omitted.
+
+    Returns
+    -------
+    Path
+        Written file.
+    """
+    affine = np.eye(4) if affine is None else affine
+    reference_affine = np.eye(4) if reference_affine is None else reference_affine
+    path = Path(f"{str(fname).removesuffix('.gz').removesuffix('.nii')}.nii.gz")
+    mask = (roi > 0).astype(np.uint8)
+    if mask.shape != tuple(reference_shape) or not np.allclose(
+        affine, reference_affine
+    ):
+        resampler = AffineMap(
+            None,
+            domain_grid_shape=reference_shape,
+            domain_grid2world=reference_affine,
+            codomain_grid_shape=mask.shape,
+            codomain_grid2world=affine,
+        )
+        mask = (resampler.transform(mask) >= 0.5).astype(np.uint8)
+    if not mask.any():
+        logger.warning(f"{path} is empty: no ROI voxel lands on the reference grid.")
+    save_nifti(path, mask, reference_affine)
+    return path
 
 
 def create_roi_visualization(
@@ -84,7 +182,8 @@ def create_roi_visualization(
 class ROI3D(Visualization):
     """A binary ROI mask rendered as a translucent contour surface.
 
-    Only the first volume along the last axis is used when ``roi`` is 4D.
+    Only the first volume along the last axis is used when ``roi`` is 4D. The
+    contour is centred on the voxel centres, like the image slices.
 
     Parameters
     ----------
@@ -103,7 +202,6 @@ class ROI3D(Visualization):
         Callback used to request a render/update.
     outline : ndarray, optional
         World polygon ``(N, 3)`` of a hand-drawn ROI; the last point joins the first.
-        A hand-drawn ROI is centred on its voxel centres, like the image slices.
 
     Raises
     ------
@@ -141,8 +239,7 @@ class ROI3D(Visualization):
             Callback used to request a render/update.
         outline : ndarray, optional
             World polygon ``(N, 3)`` of a hand-drawn ROI; the last point joins
-            the first. A hand-drawn ROI is centred on its voxel centres, like
-            the image slices.
+            the first.
 
         Raises
         ------
@@ -167,26 +264,59 @@ class ROI3D(Visualization):
         self._draft_color = color
         self._color_picker_open = False
         self._color_picker_popup_id = f"roi_color_picker_popup##{name}"
+        # Set by the viewer: returns the image whose grid a saved ROI adopts.
+        self._reference_callback = None
         self._create_roi_actor()
         super().__init__(name, render_callback)
 
-    def _create_roi_actor(self):
+    def _create_roi_actor(self, *, iterations=10, upsampling=3, max_voxels=100_000):
         """Create the translucent contour actor for the ROI mask.
 
-        Builds the contour with ``fury.actor.contour_from_roi``, sets the
-        alpha blend mode, and disables depth writing when opacity is below
-        100%.
+        Builds a Taubin-smoothed contour with ``fury.actor.contour_from_roi``,
+        sets the alpha blend mode, and disables depth writing when opacity is
+        below 100%.
+
+        Parameters
+        ----------
+        iterations : int, optional
+            Taubin smoothing passes.
+        upsampling : int, optional
+            Factor by which a part is refined before meshing.
+        max_voxels : int, optional
+            Bounding box size of a part above which it is not refined, as meshing
+            would take seconds.
         """
-        affine = self.affine
-        if self.outline is not None:
-            # contour_from_roi spans voxel i over [i, i + 1], image slices over
-            # [i - 0.5, i + 0.5]; shift so a drawn slab is centred on its slice.
-            centred = np.eye(4)
-            centred[:3, 3] = -0.5
-            affine = centred if affine is None else affine @ centred
-        self._roi_surface = contour_from_roi(
-            self.roi, affine=affine, color=self.color, opacity=self.opacity / 100.0
-        )
+        # contour_from_roi spans voxel i over [i, i + 1], image slices over
+        # [i - 0.5, i + 0.5]; shift so the contour is centred on its voxels.
+        centred = np.eye(4)
+        centred[:3, 3] = -0.5
+        affine = centred if self.affine is None else self.affine @ centred
+        labels, _ = label(self.roi > 0)
+        self._roi_surface = Group()
+        for index, box in enumerate(find_objects(labels), start=1):
+            part = labels[box] == index
+            to_roi = np.eye(4)
+            to_roi[:3, 3] = [axis.start for axis in box]
+            if part.size <= max_voxels:
+                to_roi[:3, :3] /= upsampling
+                part = zoom(
+                    part.astype(np.float32),
+                    upsampling,
+                    order=1,
+                    mode="grid-constant",
+                    grid_mode=True,
+                )
+                part = part >= 0.5
+            contour = contour_from_roi(
+                part,
+                affine=affine @ to_roi,
+                color=self.color,
+                opacity=self.opacity / 100.0,
+                iterations=iterations,
+            )
+            meshes = list(contour.children)
+            contour.clear()
+            self._roi_surface.add(*meshes)
         for actor in self._roi_surface.children:
             actor.material.alpha_mode = "blend"
             if self.opacity < 100:
@@ -235,11 +365,50 @@ class ROI3D(Visualization):
         """
         return self._roi_surface
 
-    def render_widgets(self):
-        """Draw the ImGui controls for contour opacity and color.
+    @property
+    def header_color(self):
+        """Color of the square identifying this ROI in its sidebar header.
 
-        Renders an opacity slider and a color picker; committing a new
-        color rebuilds the contour actor via :meth:`_create_roi_actor`.
+        Returns
+        -------
+        array-like
+            RGB(A) color of the contour in ``[0, 1]``.
+        """
+        return self.color
+
+    def _save_dialog_closed(self, *, filenames=None, rois=None, shm_coeffs=None):
+        """Save the ROI on the reference image grid to the chosen path.
+
+        Parameters
+        ----------
+        filenames : None, optional
+            Unused; kept for callback signature compatibility.
+        rois : str or None, optional
+            Path chosen in the save dialog; None when it was cancelled.
+        shm_coeffs : None, optional
+            Unused; kept for callback signature compatibility.
+        """
+        if rois is None:
+            return
+        reference = self._reference_callback()
+        try:
+            path = save_roi(
+                rois,
+                self.roi,
+                reference.dwi.shape[:3],
+                reference.affine,
+                affine=self.affine,
+            )
+        except OSError as err:
+            logger.error(f"Could not save the ROI to {rois}: {err}")
+            return
+        logger.info(f"Saved ROI to {path}")
+
+    def render_widgets(self):
+        """Draw the ImGui controls for contour opacity, color and saving.
+
+        Committing a new color rebuilds the contour actor. The save button
+        appears only for a hand-drawn ROI inside a viewer and needs a loaded image.
         """
         changed, new = thin_slider(
             "Opacity",
@@ -276,6 +445,26 @@ class ROI3D(Visualization):
                 self.render()
             self._draft_color = self.color
         self._color_picker_open = is_open
+
+        if self.outline is None or self._reference_callback is None:
+            return
+        imgui.same_line(0, 16)
+        reference = self._reference_callback()
+        imgui.begin_disabled(reference is None)
+        downloader(
+            "ROI",
+            callback=self._save_dialog_closed,
+            extension="*.nii.gz",
+            type="roi",
+            file_name=f"{self.path}.nii.gz",
+        )
+        imgui.end_disabled()
+        if imgui.is_item_hovered(imgui.HoveredFlags_.allow_when_disabled):
+            imgui.set_tooltip(
+                "Load an image to save the ROI"
+                if reference is None
+                else f"Save on the grid of {reference.name}"
+            )
 
 
 if not has_fury_v2:
