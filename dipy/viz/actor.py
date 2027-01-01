@@ -9,12 +9,11 @@ from dipy.reconst.shm import (
     real_sh_tournier,
     sf_to_sh,
 )
-from dipy.utils.optpkg import optional_package
+from dipy.viz.lib import fury, has_fury
 from dipy.viz.skyline.io import _validate_sh_basis
 from dipy.viz.skyline.render.renderer import affine_voxel_sizes
 from dipy.viz.skyline.render.sh_slicer import SHSlicer
 
-fury, has_fury, _ = optional_package("fury", min_version="2.2.0")
 if has_fury:
     from fury.actor import *
     from fury.lib import PointerEvent
@@ -216,7 +215,7 @@ def gizmo(
     show_manager,
     *,
     screen=0,
-    labels=("L", "R", "P", "A", "S", "I"),
+    labels=("L", "R", "P", "A", "I", "S"),
     size=30,
     thickness=2,
     position=(60, 60),
@@ -230,7 +229,7 @@ def gizmo(
     screen : int
         Index of the screen of ``show_manager`` that hosts the gizmo.
     labels : sequence of str
-        Axis labels for the world directions -X, +X, -Y, +Y, +Z, -Z. The
+        Axis labels for the world directions -X, +X, -Y, +Y, -Z, +Z. The
         defaults are anatomical labels for RAS space.
     size : float
         Gizmo size in pixels.

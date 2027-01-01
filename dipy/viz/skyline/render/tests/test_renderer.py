@@ -6,15 +6,12 @@ import re
 import numpy as np
 import pytest
 
-from dipy.utils.optpkg import optional_package
+from dipy.viz.lib import glfw, has_fury, has_imgui
 
-_, has_fury, _ = optional_package("fury", min_version="2.2.0")
-_, has_imgui, _ = optional_package("imgui_bundle", min_version="1.93.0")
 if not has_fury:
-    pytest.skip("Requires fury>=2.2.0", allow_module_level=True)
+    pytest.skip("Requires FURY", allow_module_level=True)
 else:
     from fury import window
-    import glfw
 
     from dipy.viz.skyline.render.image import Image3D
     from dipy.viz.skyline.render.renderer import (

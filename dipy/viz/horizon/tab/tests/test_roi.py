@@ -10,16 +10,13 @@ pytest.skip(
 )
 
 from dipy.testing.decorators import use_xvfb
-from dipy.utils.optpkg import optional_package
 from dipy.viz.horizon.tab.base import HorizonTab
 from dipy.viz.horizon.tab.roi import ROIsTab
+from dipy.viz.lib import has_fury_legacy
 
-fury, has_fury, setup_module = optional_package(
-    "fury", min_version="0.10.0", max_version="1.0.0"
-)
-skip_it = use_xvfb == "skip" or not has_fury
+skip_it = use_xvfb == "skip" or not has_fury_legacy
 
-if has_fury:
+if has_fury_legacy:
     from fury.actor import contour_from_roi
 
 

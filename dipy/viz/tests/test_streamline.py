@@ -5,10 +5,7 @@ import numpy as np
 import pytest
 
 from dipy.tracking.streamline import Streamlines
-from dipy.utils.optpkg import optional_package
-
-_, has_fury_v2, _ = optional_package("fury", min_version="2.2.0")
-_, has_matplotlib, _ = optional_package("matplotlib")
+from dipy.viz.lib import has_fury, has_matplotlib
 
 if has_matplotlib:
     import matplotlib
@@ -16,11 +13,11 @@ if has_matplotlib:
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-if has_fury_v2:
+if has_fury:
     from dipy.viz import actor, streamline
 
 pytestmark = pytest.mark.skipif(
-    not (has_fury_v2 and has_matplotlib), reason="Requires FURY >= 2.1 and Matplotlib"
+    not (has_fury and has_matplotlib), reason="Requires FURY and Matplotlib"
 )
 
 GIZMO_WIDTH = 150

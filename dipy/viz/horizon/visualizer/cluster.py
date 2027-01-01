@@ -4,13 +4,9 @@ from dipy.segment.clustering import qbx_and_merge
 from dipy.tracking.streamline import length
 from dipy.utils.deprecator import deprecate_with_version, warning_for_keywords
 from dipy.utils.logging import logger
-from dipy.utils.optpkg import optional_package
+from dipy.viz.lib import has_fury_legacy
 
-fury, has_fury, setup_module = optional_package(
-    "fury", min_version="0.10.0", max_version="1.0.0"
-)
-
-if has_fury:
+if has_fury_legacy:
     from fury import actor
     from fury.lib import VTK_OBJECT, calldata_type
     from fury.shaders import add_shader_callback, shader_to_actor

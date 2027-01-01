@@ -2,11 +2,10 @@ import numpy as np
 import numpy.testing as npt
 import pytest
 
-from dipy.utils.optpkg import optional_package
+from dipy.viz.lib import has_fury
 
-_, has_fury, _ = optional_package("fury", min_version="2.2.0")
 if not has_fury:
-    pytest.skip("Requires fury>=2.2.0", allow_module_level=True)
+    pytest.skip("Requires FURY", allow_module_level=True)
 else:
     from fury import window
 
@@ -146,6 +145,7 @@ def test_odf_slicer_all_zero_coefficients_build_empty_group():
         ("L", (1, 0, 0), (0, 0, 1)),
         ("A", (0, -1, 0), (0, 0, 1)),
         ("S", (0, 0, -1), (0, 1, 0)),
+        ("I", (0, 0, 1), (0, 1, 0)),
     ],
 )
 def test_click_gizmo_snaps_camera_to_label_side(label, forward, up):

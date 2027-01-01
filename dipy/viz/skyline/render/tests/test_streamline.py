@@ -9,23 +9,22 @@ import pytest
 from dipy.io.stateful_tractogram import Space, StatefulTractogram
 from dipy.io.streamline import load_tractogram
 from dipy.tracking.streamline import Streamlines
-from dipy.utils.optpkg import optional_package
+from dipy.viz.lib import has_fury
 
-_, has_fury, _ = optional_package("fury", min_version="2.2.0")
 if not has_fury:
-    pytest.skip("Requires fury>=2.2.0", allow_module_level=True)
+    pytest.skip("Requires FURY", allow_module_level=True)
 else:
     from fury import window
     from fury.colormap import line_colors
     from fury.lib import OrthographicCamera
 
     from dipy.viz import colormap
+    from dipy.viz.skyline.UI.theme import DIRECTION_SWATCH
     from dipy.viz.skyline.render.streamline import (
         ClusterStreamline3D,
         Streamline3D,
         _set_line_appearance,
         apply_buan_colors,
-        create_cluster_help,
         create_streamline,
         create_streamline_visualization,
     )
@@ -269,14 +268,6 @@ def test_apply_buan_colors_caps_the_band_count(caplog):
     assert "Limiting assignment to 1000 bands" in caplog.text
 
 
-def test_create_cluster_help_lists_every_shortcut():
-    help_block = create_cluster_help(position=(10, 20), size=(220, 190))
-
-    for shortcut in ("'e' to expand", "'c' to collapse", "'a' to select all"):
-        assert shortcut in help_block.message
-    assert help_block is not None
-
-
 @pytest.mark.parametrize("bad_input", ["not a tuple", (), (1, 2, 3)])
 def test_create_streamline_visualization_rejects_invalid_input(bad_input):
     with pytest.raises(ValueError, match="Input must be a tuple"):
@@ -430,6 +421,21 @@ def test_streamline3d_slider_updates_reuse_the_buan_indices(tmp_path):
     npt.assert_allclose(viz.color, np.full(viz.color.shape, 0.25), atol=1e-6)
 
 
+def test_streamline3d_swatch_follows_its_colors(tmp_path):
+    pvals_path = tmp_path / "pvals.npy"
+    np.save(str(pvals_path), np.linspace(0.0, 1.0, 30))
+    sft = _sft(_polylines(5, n_points=10))
+    viz = Streamline3D("bundle", sft, color="direction")
+    assert viz.swatch == DIRECTION_SWATCH
+
+    viz.handle_color_change([str(pvals_path)])
+    assert len(viz.swatch) == 6
+    for color in viz.swatch:
+        assert np.isclose(viz.color[:, :3], color).all(axis=1).any()
+
+    assert Streamline3D("bundle", sft, color=(0, 0, 1)).swatch == ((0, 0, 1),)
+
+
 @pytest.fixture
 def cluster_viz():
     return ClusterStreamline3D(
@@ -464,6 +470,12 @@ def test_cluster_streamline_reports_cluster_statistics(cluster_viz):
     assert f"Number of clusters: {len(cluster_viz._clusters)}" in info
     assert "Max Cluster Size:" in info
     assert "Min Cluster Length:" in info
+
+
+def test_cluster_streamline_swatch_shows_the_cluster_colors(cluster_viz):
+    colors = [state["color"][:3] for state in cluster_viz._cluster_state.values()]
+
+    npt.assert_allclose(cluster_viz.swatch, colors[:6])
 
 
 def test_cluster_streamline_select_and_deselect_every_cluster(cluster_viz):

@@ -7,9 +7,7 @@ in the running application.
 
 import pytest
 
-from dipy.utils.optpkg import optional_package
-
-_, has_imgui, _ = optional_package("imgui_bundle", min_version="1.93.0")
+from dipy.viz.lib import has_imgui
 
 if has_imgui:
     from imgui_bundle import imgui

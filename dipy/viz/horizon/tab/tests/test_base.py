@@ -11,7 +11,6 @@ pytest.skip(
 
 from dipy.testing import check_for_warnings
 from dipy.testing.decorators import use_xvfb
-from dipy.utils.optpkg import optional_package
 from dipy.viz.horizon.tab.base import (
     build_checkbox,
     build_label,
@@ -19,10 +18,7 @@ from dipy.viz.horizon.tab.base import (
     build_slider,
     build_switcher,
 )
-
-fury, has_fury, setup_module = optional_package(
-    "fury", min_version="0.10.0", max_version="1.0.0"
-)
+from dipy.viz.lib import has_fury_legacy
 
 skip_it = use_xvfb == "skip"
 
@@ -39,7 +35,7 @@ def check_label(label):
     npt.assert_equal(label.color, (0.7, 0.7, 0.7))
 
 
-@pytest.mark.skipif(skip_it or not has_fury, reason="Needs xvfb")
+@pytest.mark.skipif(skip_it or not has_fury_legacy, reason="Needs xvfb")
 def test_build_label():
     horizon_label = build_label(text="Hello")
     npt.assert_equal(horizon_label.obj.message, "Hello")
@@ -48,7 +44,7 @@ def test_build_label():
     check_label(horizon_label.obj)
 
 
-@pytest.mark.skipif(skip_it or not has_fury, reason="Needs xvfb")
+@pytest.mark.skipif(skip_it or not has_fury_legacy, reason="Needs xvfb")
 def test_build_slider():
     single_slider_label, single_slider = build_slider(5, 100)
     npt.assert_equal(single_slider_label.obj.message, "")
@@ -116,7 +112,7 @@ def test_build_slider():
     )
 
 
-@pytest.mark.skipif(skip_it or not has_fury, reason="Needs xvfb")
+@pytest.mark.skipif(skip_it or not has_fury_legacy, reason="Needs xvfb")
 def test_build_checkbox():
     checkbox = build_checkbox(labels=["Hello", "Hi"], checked_labels=["Hello"])
 
@@ -139,7 +135,7 @@ def test_build_checkbox():
         )
 
 
-@pytest.mark.skipif(skip_it or not has_fury, reason="Needs xvfb")
+@pytest.mark.skipif(skip_it or not has_fury_legacy, reason="Needs xvfb")
 def test_build_radio():
     radio = build_radio_button(labels=["Hello", "Hi"], checked_labels=["Hello"])
 
@@ -162,7 +158,7 @@ def test_build_radio():
         )
 
 
-@pytest.mark.skipif(skip_it or not has_fury, reason="Needs xvfb")
+@pytest.mark.skipif(skip_it or not has_fury_legacy, reason="Needs xvfb")
 def test_build_switcher():
     with warnings.catch_warnings(record=True) as l_warns:
         none_switcher = build_switcher()

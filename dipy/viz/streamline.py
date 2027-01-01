@@ -4,9 +4,8 @@ import warnings
 import numpy as np
 
 from dipy.utils.deprecator import warning_for_keywords
-from dipy.utils.optpkg import optional_package
+from dipy.viz.lib import has_fury
 
-fury, has_fury, _ = optional_package("fury", min_version="2.2.0")
 if has_fury:
     from fury import window
     from fury.colormap import line_colors

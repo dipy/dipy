@@ -10,18 +10,15 @@ from dipy.desktop.environment import missing_viz_requirements
 from dipy.io.image import save_nifti
 from dipy.io.stateful_tractogram import Space, StatefulTractogram
 from dipy.io.streamline import save_tractogram
-from dipy.utils.optpkg import optional_package
+from dipy.viz.lib import Image, has_fury
 
-_, has_fury_v2, _ = optional_package("fury", min_version="2.2.0")
 missing_viewer_packages = missing_viz_requirements()
-if not has_fury_v2 or missing_viewer_packages:
+if not has_fury or missing_viewer_packages:
     pytest.skip(
-        "Requires fury>=2.2.0 and the Skyline viewer packages",
+        "Requires FURY and the Skyline viewer packages",
         allow_module_level=True,
     )
 else:
-    from PIL import Image
-
     from dipy.workflows.viz import SkylineFlow
 
 

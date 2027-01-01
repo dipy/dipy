@@ -3,25 +3,12 @@
 import numpy as np
 
 from dipy.utils.logging import logger
-from dipy.utils.optpkg import optional_package
+from dipy.viz.lib import fury, has_fury
 from dipy.viz.skyline.UI.elements import color_picker, colors_equal, thin_slider
 from dipy.viz.skyline.render.renderer import Visualization, format_affine_info
 
-fury_trip_msg = (
-    "Skyline requires Fury version 2.2.0 or higher."
-    " Please upgrade Fury by `pip install -U fury` to use Skyline."
-)
-fury, has_fury_v2, _ = optional_package(
-    "fury",
-    min_version="2.2.0",
-    trip_msg=fury_trip_msg,
-)
-if has_fury_v2:
+if has_fury:
     from fury.actor import contour_from_roi, set_group_opacity
-
-imgui_bundle, has_imgui, _ = optional_package("imgui_bundle", min_version="1.93.0")
-if has_imgui:
-    imgui = imgui_bundle.imgui
 
 
 def create_roi_visualization(
@@ -235,6 +222,17 @@ class ROI3D(Visualization):
         """
         return self._roi_surface
 
+    @property
+    def swatch(self):
+        """Color of the contour.
+
+        Returns
+        -------
+        tuple of tuple of float
+            One RGB color.
+        """
+        return (tuple(self.color[:3]),)
+
     def render_widgets(self):
         """Draw the ImGui controls for contour opacity and color.
 
@@ -255,14 +253,11 @@ class ROI3D(Visualization):
             self.opacity = new
             self.apply_scene_op(self._set_opacity, self.opacity)
 
-        imgui.spacing()
-        color = np.asarray(self.color) * 255
-        color = color.astype(np.uint8)
         selected_color = self._draft_color if self._color_picker_open else self.color
         changed, new_color, is_open = color_picker(
             selected_color=selected_color,
             tooltip="Pick ROI color",
-            label=color,
+            label="Color",
             popup_id=self._color_picker_popup_id,
         )
         if is_open and not self._color_picker_open:
@@ -278,5 +273,5 @@ class ROI3D(Visualization):
         self._color_picker_open = is_open
 
 
-if not has_fury_v2:
+if not has_fury:
     create_roi_visualization = ROI3D = fury

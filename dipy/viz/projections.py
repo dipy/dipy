@@ -11,11 +11,7 @@ import scipy.interpolate as interp
 import dipy.core.geometry as geo
 from dipy.testing.decorators import doctest_skip_parser
 from dipy.utils.deprecator import warning_for_keywords
-from dipy.utils.optpkg import optional_package
-
-matplotlib, has_mpl, setup_module = optional_package("matplotlib")
-plt, _, _ = optional_package("matplotlib.pyplot")
-bm, has_basemap, _ = optional_package("mpl_toolkits.basemap")
+from dipy.viz.lib import bm, has_basemap, matplotlib, plt  # noqa: F401
 
 
 @warning_for_keywords()

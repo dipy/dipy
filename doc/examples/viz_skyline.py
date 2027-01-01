@@ -5,7 +5,7 @@ Interactive Visualization with DIPY Skyline (Python)
 
 This tutorial shows how to use DIPY Skyline programmatically from Python to
 visualize brain images, tractograms, peak directions and ODFs. Skyline is
-DIPY's GPU-based interactive viewer (built on FURY >= 2.2.0) and the successor
+DIPY's GPU-based interactive viewer (built on FURY >= 2.2.1) and the successor
 of Horizon :footcite:p:`Garyfallidis2019`. The ``horizon()`` function is
 deprecated and forwards to Skyline.
 
@@ -25,7 +25,7 @@ Skyline is DIPY's interactive visualization system that allows you to:
 - **Render ODF glyphs from spherical harmonics (SH) coefficients (new
   compared to Horizon)**
 - Display ROIs and brain surfaces (cortical meshes)
-- Draw free-hand ROIs on image slices with the pencil button of the sidebar
+- Draw free-hand ROIs on image slices with the *Draw ROI* button of the sidebar
   (hold the left mouse button and release to close the outline)
 - **Keep slices synchronized across images, peaks and ODFs (new compared to
   Horizon)**
@@ -231,7 +231,7 @@ _skyline = skyline(
 # Synchronized Slices
 # ====================
 #
-# Every image, peaks and ODF layer has a **Synchronize Slices** toggle, which
+# Every image, peaks and ODF layer has a **Synchronize slices** toggle, which
 # is on by default. A synchronized layer hides its own slice sliders; the
 # global slice controls move every synchronized layer.
 #

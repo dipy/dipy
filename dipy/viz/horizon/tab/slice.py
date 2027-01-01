@@ -6,7 +6,6 @@ import numpy as np
 
 from dipy.testing.decorators import is_macOS
 from dipy.utils.deprecator import deprecate_with_version, warning_for_keywords
-from dipy.utils.optpkg import optional_package
 from dipy.viz.horizon.tab import (
     HorizonTab,
     build_checkbox,
@@ -14,12 +13,9 @@ from dipy.viz.horizon.tab import (
     build_slider,
     build_switcher,
 )
+from dipy.viz.lib import has_fury_legacy
 
-fury, has_fury, setup_module = optional_package(
-    "fury", min_version="0.10.0", max_version="1.0.0"
-)
-
-if has_fury:
+if has_fury_legacy:
     from fury import colormap
 
 
