@@ -216,14 +216,14 @@ _skyline = skyline(
 # tracking above, stored as SH coefficients of order 8.
 #
 # SH coefficients are provided as tuples ``(coeffs, affine, name, basis)``;
-# the name and basis are optional. FORCE coefficients use DIPY's legacy
-# ``descoteaux07`` basis, which differs from the ``sh_basis`` default, so we
-# declare it in the fourth tuple element. The glyph scale and opacity can be
-# changed in the ODF panel.
+# the name and basis are optional. FORCE coefficients use the basis DIPY
+# writes today, which is the ``sh_basis`` default, so we leave it out. The
+# glyph scale and opacity, and the input SH basis, can be changed in the ODF
+# panel.
 
 _skyline = skyline(
     images=[(fa_data, affine, "FA")],
-    sh_coeffs=[(force_pam.shm_coeff, affine, "FORCE ODFs", "descoteaux07_legacy")],
+    sh_coeffs=[(force_pam.shm_coeff, affine, "FORCE ODFs")],
     out_stealth_png="skyline_force_odfs.png",
 )
 

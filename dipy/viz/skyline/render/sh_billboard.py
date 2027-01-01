@@ -63,6 +63,7 @@ else:
 _gpu_cache: dict = {}
 
 _MAX_LUT_CHUNKS = 8
+_MAX_BAKE_BATCH_BYTES = 256 * 1024 * 1024
 
 
 def _get_gpu_max_buffer_size():
@@ -820,29 +821,37 @@ def _populate_hermite_lut_cube_gpu(
         coeffs_data = coeffs_data.data
     if not isinstance(coeffs_data, np.ndarray):
         coeffs_data = np.asarray(coeffs_data)
-    coeffs_flat = coeffs_data.astype(np.float32)
+    coeffs_flat = np.asarray(coeffs_data, dtype=np.float32)
 
-    # --- per-chunk bake ---------------------------------------------------
+    # Batches bound the compute scratch and output buffers, which would
+    # otherwise be as large as the LUT itself on top of the LUT's own copy.
+    rows_per_glyph = 6 * s_out * s_out
+    bytes_per_glyph = 6 * s_int * s_int * 4 + rows_per_glyph * 16 + n_coeffs * 4
+    max_batch = max(1, _MAX_BAKE_BATCH_BYTES // bytes_per_glyph)
+    batches = [
+        (chunk_idx, first, min(max_batch, chunk_glyphs - first))
+        for chunk_idx, chunk_glyphs in enumerate(chunk_info["chunk_sizes"])
+        for first in range(0, chunk_glyphs, max_batch)
+    ]
     glyph_offset = 0
-    for chunk_idx, chunk_glyphs in enumerate(chunk_info["chunk_sizes"]):
-        # Upload only this chunk's coefficients (avoids alignment issues)
-        chunk_coeffs = coeffs_flat[
-            glyph_offset * n_coeffs : (glyph_offset + chunk_glyphs) * n_coeffs
+    for chunk_idx, first, batch_glyphs in batches:
+        batch_coeffs = coeffs_flat[
+            glyph_offset * n_coeffs : (glyph_offset + batch_glyphs) * n_coeffs
         ]
         coeff_chunk_gpu = device.create_buffer_with_data(
-            data=chunk_coeffs,
+            data=batch_coeffs,
             usage=wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.COPY_DST,
         )
-        coeff_chunk_size = int(chunk_glyphs) * int(n_coeffs) * 4
-        # Scratch buffer: chunk_glyphs × 6 × s_int × s_int × 4 bytes
-        scratch_count = int(chunk_glyphs) * 6 * s_int * s_int
+        coeff_chunk_size = int(batch_glyphs) * int(n_coeffs) * 4
+        # Scratch buffer: batch_glyphs × 6 × s_int × s_int × 4 bytes
+        scratch_count = int(batch_glyphs) * 6 * s_int * s_int
         scratch_gpu = device.create_buffer(
             size=scratch_count * 4,
             usage=wgpu.BufferUsage.STORAGE,
         )
 
         # Hermite output buffer
-        hermite_count = int(chunk_glyphs) * 6 * s_out * s_out
+        hermite_count = int(batch_glyphs) * 6 * s_out * s_out
         hermite_byte_size = hermite_count * 16  # vec4<f32>
         hermite_gpu = device.create_buffer(
             size=hermite_byte_size,
@@ -867,7 +876,7 @@ def _populate_hermite_lut_cube_gpu(
         uniforms_data = np.array(
             [
                 (
-                    chunk_glyphs,
+                    batch_glyphs,
                     n_coeffs,
                     N,
                     l_max,
@@ -926,7 +935,7 @@ def _populate_hermite_lut_cube_gpu(
         # 2D dispatch to avoid 65535 limit: total_wg = ceil(items/256)
         # wg_y = ceil(total_wg / 65535), wg_x = min(total_wg, 65535)
         wg_size = 256
-        total_p1 = int(chunk_glyphs) * items_per_glyph_p1
+        total_p1 = int(batch_glyphs) * items_per_glyph_p1
         p1_total_wg = ceil(total_p1 / wg_size)
         p1_x = min(p1_total_wg, 65535)
         p1_y = ceil(p1_total_wg / 65535)
@@ -939,7 +948,7 @@ def _populate_hermite_lut_cube_gpu(
         cpass.end()
 
         # --- dispatch pass 2 (finite-difference hermite) ---
-        total_p2 = int(chunk_glyphs) * items_per_glyph_p2
+        total_p2 = int(batch_glyphs) * items_per_glyph_p2
         p2_total_wg = ceil(total_p2 / wg_size)
         p2_x = min(p2_total_wg, 65535)
         p2_y = ceil(p2_total_wg / 65535)
@@ -959,12 +968,38 @@ def _populate_hermite_lut_cube_gpu(
         if use_float16:
             hermite_np = hermite_np.astype(np.float16)
 
-        actor._sh_hermite_lut_buffers[chunk_idx].data[:] = hermite_np
-        actor._sh_hermite_lut_buffers[chunk_idx].update_range()
+        lut_buffer = actor._sh_hermite_lut_buffers[chunk_idx]
+        lut_buffer.data[
+            first * rows_per_glyph : (first + batch_glyphs) * rows_per_glyph
+        ] = hermite_np
+        lut_buffer.update_range()
 
-        glyph_offset += chunk_glyphs
+        del raw, hermite_np
+        for buffer in (coeff_chunk_gpu, scratch_gpu, hermite_gpu, uniform_gpu):
+            buffer.destroy()
+
+        glyph_offset += batch_glyphs
 
     return True
+
+
+def release_gpu_buffers(actor):
+    """Free the GPU memory of a billboard's coefficient and LUT buffers now.
+
+    Pygfx frees a buffer only once Python drops it, which can come after a
+    replacement actor has already allocated its own buffers.
+
+    Parameters
+    ----------
+    actor : SphGlyphBillboard
+        Billboard that is no longer drawn.
+    """
+    buffers = [getattr(actor, "sh_coeffs_buffer", None)]
+    buffers += getattr(actor, "_sh_hermite_lut_buffers", None) or []
+    for buffer in buffers:
+        gpu_buffer = getattr(buffer, "_wgpu_object", None)
+        if gpu_buffer is not None:
+            gpu_buffer.destroy()
 
 
 def bake_hermite_lut(actor, *, lut_res=8, force_rebake=False, use_float16=False):
@@ -1151,7 +1186,7 @@ def sph_glyph_billboard_sliced(
 
     obj.billboard_radii = max_radius * scale
     obj.n_coeff = n_coeff
-    obj.sh_coeffs = coeffs.reshape(-1).astype(np.float32)
+    obj.sh_coeffs = coeffs.reshape(-1)
     obj.sh_coeffs_buffer = Buffer(obj.sh_coeffs)
     obj.coeffs_per_glyph = n_coeff
     obj.color_type = 0 if color_type == "sign" else 1

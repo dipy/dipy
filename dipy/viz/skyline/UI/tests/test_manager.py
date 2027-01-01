@@ -249,7 +249,7 @@ def test_remove_is_a_noop_for_an_unknown_section(ui):
         ("tournier19", [4, 0, -0.1, 0, -0.2, 0], real_sh_tournier, False),
     ],
 )
-def test_file_dialog_closed_imports_odfs_with_declared_basis(
+def test_file_dialog_closed_imports_odfs_with_the_viewer_basis(
     ui, tmp_path, import_viewer, sh_basis, vector, evaluate_basis, legacy
 ):
     data = np.tile(np.array(vector, dtype=np.float32), (2, 2, 2, 1))
@@ -257,20 +257,16 @@ def test_file_dialog_closed_imports_odfs_with_declared_basis(
     save_nifti(path, data, AFFINE)
     existing_coeffs = import_viewer._sh_glyph_visualizations[0]._slicer.coeffs_4d.copy()
     existing_info = import_viewer._sh_glyph_visualizations[0]._info
-    assert "Input SH basis: descoteaux07" in existing_info
+    assert "Input SH basis: descoteaux07_legacy" in existing_info
+    import_viewer._sh_basis = sh_basis
     window = _populate(
-        _window(
-            file_dialog_callback=import_viewer._append_visualization, sh_basis=sh_basis
-        ),
+        _window(file_dialog_callback=import_viewer._append_visualization),
         import_viewer,
     )
     window._is_dialog_open = True
     ui.frame(window.render)
-    window._sh_basis = (
-        "descoteaux07_legacy" if sh_basis == "descoteaux07" else "descoteaux07"
-    )
 
-    window._file_dialog_closed(shm_coeffs=[path], sh_basis=sh_basis)
+    window._file_dialog_closed(shm_coeffs=[path])
     _finish_loading(import_viewer)
     ui.frame(_populate(window, import_viewer).render)
 
@@ -299,6 +295,35 @@ def test_file_dialog_closed_imports_odfs_with_declared_basis(
     assert glyphs["existing_odf"]._info == existing_info
 
 
+def _opens_a_popup(ui, glyph):
+    def render():
+        glyph.render_widgets()
+        return imgui.is_popup_open(
+            "", imgui.PopupFlags_.any_popup_id | imgui.PopupFlags_.any_popup_level
+        )
+
+    ui.draw(render)
+    at = ui.item_center()
+    ui.click(render, at=at)
+    return ui.draw(render, mouse=at)
+
+
+def test_odf_section_offers_the_input_basis_dropdown(ui, import_viewer):
+    assert _opens_a_popup(ui, import_viewer._sh_glyph_visualizations[0]) is True
+
+
+def test_odf_section_in_standard_basis_has_no_input_basis_dropdown(ui, tmp_path):
+    coeffs = np.ones((2, 2, 2, 81), dtype=np.float32)
+    standard_viewer = skyline(
+        visualizer_type="stealth",
+        sh_coeffs=[(coeffs, AFFINE, "standard_odf", "standard")],
+        out_dir=str(tmp_path),
+        out_stealth_png="standard.png",
+    )
+
+    assert _opens_a_popup(ui, standard_viewer._sh_glyph_visualizations[0]) is False
+
+
 def test_file_dialog_closed_imports_non_odf_selections(
     ui, tmp_path, import_viewer, caplog
 ):
@@ -325,7 +350,6 @@ def test_file_dialog_closed_imports_non_odf_selections(
             filenames=[image_path],
             rois=[roi_path],
             peaks=[peak_path],
-            sh_basis="unknown",
         )
         _finish_loading(import_viewer)
     ui.frame(_populate(window, import_viewer).render)
@@ -366,7 +390,6 @@ def test_file_dialog_closed_cancellation_preserves_visualizations(
             rois=selection,
             peaks=selection,
             shm_coeffs=selection,
-            sh_basis="unknown",
         )
         _finish_loading(import_viewer)
     ui.frame(window.render)
