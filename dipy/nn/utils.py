@@ -135,7 +135,7 @@ def get_bounds(shape, affine, *, considered_points="corners"):
         points = np.hstack([points, np.full((points.shape[0], 1), 1)])
         points = points.astype(np.float64)
     else:
-        ValueError('considered points should be "corners" or "all"')
+        raise ValueError('considered points should be "corners" or "all"')
 
     transformed_corners = (affine @ points.T).T
     min_bounds = transformed_corners.min(axis=0)[:3]
