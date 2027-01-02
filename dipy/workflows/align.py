@@ -1568,8 +1568,8 @@ class SUCORFlow(Workflow):
         skip_align_arms : bool, optional
             Skip the removal of rigid motion between the two acquisitions.
         skip_harmonize_gain : bool, optional
-            Skip the removal of the smooth intensity ratio of the two
-            acquisitions.
+            Skip global and spatially varying gain matching between the
+            two acquisitions.
         eddy : bool, optional
             Diffusion MRI only: also correct eddy currents and the motion of
             every volume, together with the susceptibility distortion (see

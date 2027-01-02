@@ -306,6 +306,14 @@ def test_sucor_recovers_the_field_and_the_image():
     assert jac.min() > 0.0 and jac.max() < 2.0
 
 
+def test_sucor_recovers_field_with_unequal_reference_gains():
+    plus, minus, field, gt = _make_pair(motion_mm=(0.0, 2.0, 0.0))
+    _, corrected_minus, estimated = _sucor(plus, minus / 3)
+    head = gt > 0.08 * gt.max()
+    assert np.sqrt(np.mean((estimated[head] - field[head]) ** 2)) < 0.2
+    assert_allclose(corrected_minus.sum(), minus.sum() / 3, rtol=1e-5)
+
+
 def test_sucor_handles_any_pe_axis():
     """The same pair with its PE axis moved gives the same field, moved."""
     plus, minus, _, _ = _make_pair()
