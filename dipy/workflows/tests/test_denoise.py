@@ -7,6 +7,7 @@ from scipy.ndimage import gaussian_filter
 
 from dipy.data import get_fnames
 from dipy.denoise.gibbs import gibbs_removal
+from dipy.denoise.patch2self import patch2self
 from dipy.io.image import load_nifti, load_nifti_data, save_nifti
 from dipy.testing import assert_false, assert_greater, assert_less, assert_true
 from dipy.testing.decorators import set_random_number_generator
@@ -423,3 +424,41 @@ def test_mppca_flow_mask_count_mismatch(tmp_path, rng=None):
             mask_files=mask_path,
             out_dir=tmp_path / "out",
         )
+
+
+@needs_sklearn
+@pytest.mark.filterwarnings("ignore:.*few voxels for this patch_radius:UserWarning")
+@pytest.mark.parametrize("ver", [1, 3])
+def test_patch2self_flows_use_patch_radius(tmp_path, ver):
+    data_path, fbvals, _ = get_fnames()
+    data, bvals = load_nifti_data(data_path), np.loadtxt(fbvals)
+    expected = patch2self(data, bvals, patch_radius=(1, 0, 0), version=ver)
+
+    flow = Patch2SelfFlow()
+    flow.run(data_path, fbvals, patch_radius=[1, 0, 0], ver=ver, out_dir=tmp_path)
+    out = load_nifti_data(flow.last_generated_outputs["out_denoised"])
+    npt.assert_array_equal(out, expected)
+
+    flow = DenoiseFlow()
+    flow.run(
+        data_path,
+        bvalues_files=fbvals,
+        method="patch2self",
+        patch_radius=[1, 0, 0],
+        ver=ver,
+        out_dir=tmp_path,
+    )
+    out = load_nifti_data(flow.last_generated_outputs["out_denoised"])
+    npt.assert_array_equal(out, expected)
+
+
+@needs_sklearn
+def test_denoise_flow_patch2self_default_patch_radius(tmp_path):
+    data_path, fbvals, _ = get_fnames()
+    flow = DenoiseFlow()
+    flow.run(
+        data_path, bvalues_files=fbvals, method="patch2self", ver=1, out_dir=tmp_path
+    )
+    out = load_nifti_data(flow.last_generated_outputs["out_denoised"])
+    expected = patch2self(load_nifti_data(data_path), np.loadtxt(fbvals), version=1)
+    npt.assert_array_equal(out, expected)

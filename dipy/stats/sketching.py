@@ -42,8 +42,9 @@ def count_sketch(matrixa_name, matrixa_dtype, matrixa_shape, sketch_rows, tmp_di
         )
         hashed_indices = np.random.choice(sketch_rows, matrixa.shape[0], replace=True)
         rand_signs = np.random.choice(2, matrixa.shape[0], replace=True) * 2 - 1
-        for i in range(0, matrixa.shape[0], matrixa.shape[0] // 20):
-            end_index = min(i + matrixa.shape[0] // 20, matrixa.shape[0])
+        chunk_size = max(matrixa.shape[0] // 20, 1)
+        for i in range(0, matrixa.shape[0], chunk_size):
+            end_index = min(i + chunk_size, matrixa.shape[0])
             matrixt[i:end_index, :] = (
                 matrixa[i:end_index, :] * rand_signs[i:end_index, np.newaxis]
             )
